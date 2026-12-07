@@ -1,9 +1,10 @@
 /**
- * 极简参数解析：`--k v` 与裸参。零依赖，够用即可。
+ * Minimal argument parser: `--k v` pairs and bare positionals. Zero deps, just enough.
  *
- * `$unknown` 里收集**默认值表里没有**的选项名 —— 不认识的参数一律照收，
- * 但调用方要能拿到它们：0.6 删掉了 `--cells` / `--sheets` / `--need`，
- * 老命令却还在跑，静默忽略会让人以为"参数生效了、只是效果不明显"。
+ * `$unknown` collects option names **missing from the defaults table** — unknown flags
+ * are accepted as-is, but callers must be able to see them: 0.6 removed
+ * `--cells` / `--sheets` / `--need`, while old commands are still out there; silently
+ * ignoring them makes people think "the flag took effect, just with no visible effect".
  */
 export function args(argv, defaults = {}) {
   const out = { ...defaults, _: [] };

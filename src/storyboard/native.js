@@ -1,92 +1,97 @@
 /**
- * native.js — 端到端取帧的**推理实现**（纯 JS、零依赖、浏览器/Node 通用）。
+ * native.js — the **inference implementation** of end-to-end frame extraction
+ * (pure JS, zero dependencies, works in browser/Node).
  *
- * ## 它是什么
+ * ## What it is
  *
- * 输入一串低清帧，输出每帧的"硬切概率"。整个链路只有一次前向：
+ * Takes a run of low-res frames, outputs a per-frame "hard-cut probability". The whole
+ * pipeline is a single forward pass:
  *
  * ```
- * 3 帧 RGB + 两组帧差 = 15 通道 @ 48×27
- *   → 6 层（dw3×3 / pw1×1 + GroupNorm + LeakyReLU）
- *   → 网格池化 6×4（576）
- *   → 线性 576→32                    每帧 32 维嵌入
- *   → [emb ; Δemb]（64）
- *   → CfC 48 单元（带长时记忆）
+ * 3 RGB frames + two frame-difference groups = 15 channels @ 48×27
+ *   → 6 layers (dw3×3 / pw1×1 + GroupNorm + LeakyReLU)
+ *   → grid pooling 6×4 (576)
+ *   → linear 576→32                    per-frame 32-d embedding
+ *   → [emb ; Δemb] (64)
+ *   → CfC 48 units (with long-term memory)
  *   → logit → sigmoid
  * ```
  *
- * 31,072 参数 / 331k MAC / 约 0.75 ms/帧（单线程 Float32）。
+ * 31,072 params / 331k MACs / ~0.75 ms per frame (single-threaded Float32).
  *
- * ## 与训练侧的关系（重要）
+ * ## Relationship to the training side (important)
  *
- * 训练实现在 `bench/eval/train/native/`，**不进 npm 包**。这里是一份独立的推理实现，
- * 只含前向，去掉了训练需要的缓冲管理与反向传播。
+ * The training implementation is in `bench/eval/train/native/`, **not shipped in the npm
+ * package**. This is an independent inference implementation, forward pass only, with the
+ * buffer management and backpropagation required by training removed.
  *
- * 「两份实现」的风险由 `test/native-golden.mjs` 兜底：它用同一份权重和同样输入，
- * 逐层比对训练侧与推理侧的中间结果，要求 `max|Δ| < 1e-5`。改了任何一边都要跑它。
+ * The "two implementations" risk is backstopped by `test/native-golden.mjs`: same weights,
+ * same inputs, layer-by-layer comparison of training-side vs inference-side intermediates
+ * requiring `max|Δ| < 1e-5`. Run it after touching either side.
  *
- * ## 为什么推理侧不直接复用训练代码
+ * ## Why the inference side doesn't just reuse the training code
  *
- * 训练侧为了 BPTT 要保存每帧每层的全部激活（约 147 KB/帧），还要 6 层反向；
- * 推理只需要一遍前向，缓冲区按帧复用即可（约 40 KB/帧，与 T 无关）。
- * 强行合并会让包多背 800 行永远不会执行的代码。
+ * For BPTT the training side must store every activation of every layer for every frame
+ * (~147 KB/frame) and run 6 backward passes; inference needs one forward pass with buffers
+ * reused per frame (~40 KB/frame, independent of T).
+ * Forcing them together would make the package carry 800 lines that never execute.
  */
 
-/* ── 结构常量（顺序即契约，必须与训练侧一致） ─────────────────────── */
+/* ── Structure constants (the order is the contract; must match the training side) ─── */
 
 export const FW = 48;
 export const FH = 27;
-/** 输入通道：3 帧 RGB + 两组帧差 RGB。 */
+/** Input channels: 3 RGB frames + two frame-difference RGB groups. */
 export const CH_IN = 15;
-/** 各层通道数。 */
+/** Channel count per layer. */
 export const CH = Object.freeze({ l1: 15, l2: 16, l3: 16, l4: 16, l5: 24, l6: 24, emb: 32 });
-/** GroupNorm 组数。 */
+/** GroupNorm group counts. */
 export const GN = Object.freeze({ l1: 5, l2: 4, l3: 4, l4: 4, l5: 4, l6: 4 });
-/** 特征图尺寸。 */
+/** Feature-map dimensions. */
 export const W1 = 24; export const H1 = 14;   // 48×27 --s2--> 24×14
 export const W2 = 12; export const H2 = 7;    // 24×14 --s2--> 12×7
 export const N1 = W1 * H1;                    // 336
 export const N4 = W2 * H2;                    // 84
-/** 网格池化格数。 */
+/** Grid-pooling cell count. */
 export const GH = 4; export const GW = 6;
 export const GPOOL = CH.l6 * GH * GW;         // 576
-/** 时序（CfC）。 */
-export const U = 48;                          // 隐状态维度
+/** Temporal stage (CfC). */
+export const U = 48;                          // hidden-state dimension
 export const TIN = CH.emb * 2;                // 64 = [emb ; Δemb]
-/** LeakyReLU 斜率（与训练侧一致）。 */
+/** LeakyReLU slope (matches the training side). */
 const SLOPE = 0.1;
-/** GroupNorm 的 eps。 */
+/** GroupNorm eps. */
 const GN_EPS = 1e-5;
 
-/* ── 模型加载 ────────────────────────────────────────────────────── */
+/* ── Model loading ─────────────────────────────────────────────── */
 
 /**
- * @param {object} json `toJSON()` 的产物（`format: 'native-cfc-v2'`）
- * @returns {object} 参数表，全部 Float32Array
+ * @param {object} json output of `toJSON()` (`format: 'native-cfc-v2'`)
+ * @returns {object} parameter table, all Float32Array
  */
 export function loadModel(json) {
   if (!json || json.format !== 'native-cfc-v2') {
-    throw new Error(`模型格式不认识：${json && json.format}`);
+    throw new Error(`Unknown model format: ${json && json.format}`);
   }
   if (json.fw !== FW || json.fh !== FH) {
-    throw new Error(`分辨率不匹配：模型 ${json.fw}×${json.fh}，本实现 ${FW}×${FH}`);
+    throw new Error(`Resolution mismatch: model ${json.fw}×${json.fh}, this implementation ${FW}×${FH}`);
   }
   const p = {};
   for (const [k, v] of Object.entries(json.params)) p[k] = Float32Array.from(v);
   for (const need of ['l1w', 'l2w', 'l3w', 'l4w', 'l5w', 'l6w', 'l7w', 'cWf', 'cWu', 'hw']) {
-    if (!p[need]) throw new Error(`模型缺少参数 ${need}`);
+    if (!p[need]) throw new Error(`Model missing parameter ${need}`);
   }
   return p;
 }
 
-/** 参数总量（用于日志/自检）。 */
+/** Total parameter count (for logging/self-check). */
 export function paramCount(p) {
   let n = 0;
   for (const k of Object.keys(p)) n += p[k].length;
   return n;
 }
 
-/* ── 缓冲（按帧复用，与序列长度无关） ────────────────────────────── */
+/* ── Buffers (reused per frame, independent of sequence length) ─── */
 
 function createScratch() {
   const F = Float32Array;
@@ -110,11 +115,11 @@ function createScratch() {
   };
 }
 
-/* ── 算子（只前向） ──────────────────────────────────────────────── */
+/* ── Operators (forward only) ───────────────────────────────────── */
 
 const outSize = (w, s) => Math.floor((w + s - 1) / s);
 
-/** depthwise 3×3，stride 可 1/2，same padding。 */
+/** depthwise 3×3, stride 1/2, same padding. */
 function dw3x3(src, w, b, cin, W, H, stride, dst) {
   const wo = outSize(W, stride);
   const ho = outSize(H, stride);
@@ -147,7 +152,7 @@ function dw3x3(src, w, b, cin, W, H, stride, dst) {
   }
 }
 
-/** 1×1 卷积（通道混合）。 */
+/** 1×1 convolution (channel mixing). */
 function pw1x1(src, w, b, cin, cout, n, dst) {
   for (let o = 0; o < cout; o += 1) {
     const ob = o * n;
@@ -163,7 +168,7 @@ function pw1x1(src, w, b, cin, cout, n, dst) {
   }
 }
 
-/** GroupNorm（组内跨通道+跨位置）。 */
+/** GroupNorm (across channels + positions within a group). */
 function groupNorm(src, gamma, beta, C, n, groups, dst, stat) {
   const cg = C / groups;
   const N = cg * n;
@@ -188,12 +193,12 @@ function groupNorm(src, gamma, beta, C, n, groups, dst, stat) {
   }
 }
 
-/** LeakyReLU，原地。 */
+/** LeakyReLU, in place. */
 function leaky(x, n) {
   for (let i = 0; i < n; i += 1) if (x[i] < 0) x[i] *= SLOPE;
 }
 
-/** 自适应网格池化（与训练侧的 span 规则一致）。 */
+/** Adaptive grid pooling (span rule matches the training side). */
 function gridPool(src, C, H, W, gh, gw, dst) {
   const n = H * W;
   for (let c = 0; c < C; c += 1) {
@@ -223,15 +228,15 @@ const sigmoid = (v) => {
   return e / (1 + e);
 };
 
-/* ── 输入拼装 ────────────────────────────────────────────────────── */
+/* ── Input assembly ─────────────────────────────────────────────── */
 
 const K = 0.00392156862745098;   // 1/255
 
 /**
- * 把 t-1 / t / t+1 三帧拼成 15 通道（CHW）。
- * 通道 0-8 = 三帧 RGB；9-11 = I_t − I_{t−1}；12-14 = I_{t+1} − I_t。
+ * Packs the t-1 / t / t+1 three frames into 15 channels (CHW).
+ * Channels 0-8 = the three RGB frames; 9-11 = I_t − I_{t−1}; 12-14 = I_{t+1} − I_t.
  *
- * @param {Uint8Array} raw 整段裸帧（N × 48×27×3，RGB 交织）
+ * @param {Uint8Array} raw the whole run of bare frames (N × 48×27×3, interleaved RGB)
  */
 function buildInput(raw, t, n, dst) {
   const N = FW * FH;
@@ -261,16 +266,16 @@ function buildInput(raw, t, n, dst) {
   }
 }
 
-/* ── 主流程 ──────────────────────────────────────────────────────── */
+/* ── Main flow ──────────────────────────────────────────────────── */
 
 /**
- * 对一段素材跑前向，返回逐帧硬切概率。
+ * Runs the forward pass over one clip; returns per-frame hard-cut probabilities.
  *
- * @param {object} p  `loadModel()` 的结果
- * @param {Uint8Array} raw 裸帧，N × 48×27×3
- * @param {number} n 总帧数
- * @param {{fps?:number}} opt `fps` 决定 CfC 的 Δt，默认 25
- * @returns {Float32Array} 长度 n 的概率
+ * @param {object} p  result of `loadModel()`
+ * @param {Uint8Array} raw bare frames, N × 48×27×3
+ * @param {number} n total frame count
+ * @param {{fps?:number}} opt `fps` determines the CfC's Δt, default 25
+ * @returns {Float32Array} probabilities of length n
  */
 export function predict(p, raw, n, { fps = 25 } = {}) {
   const dt = 1 / fps;
@@ -278,7 +283,7 @@ export function predict(p, raw, n, { fps = 25 } = {}) {
   const embSeq = new Float32Array(CH.emb * n);   // [c][t]
   const probs = new Float32Array(n);
 
-  /* 1) 逐帧空间编码 → 嵌入（每帧独立，可复用缓冲） */
+  /* 1) per-frame spatial encoding → embedding (frames are independent; buffers reusable) */
   for (let t = 0; t < n; t += 1) {
     buildInput(raw, t, n, s.x);
 
@@ -311,7 +316,7 @@ export function predict(p, raw, n, { fps = 25 } = {}) {
     for (let c = 0; c < CH.emb; c += 1) embSeq[c * n + t] = s.emb[c];
   }
 
-  /* 2) 时序：CfC（带长时记忆）+ 输出头 */
+  /* 2) Temporal: CfC (with long-term memory) + output head */
   s.h.fill(0);
   const Z = TIN + U;
   const txc = s.txc;
@@ -345,7 +350,7 @@ export function predict(p, raw, n, { fps = 25 } = {}) {
       s.a[i] = a;
       s.uu[i] = uu;
     }
-    // 输出头：[h ; Δemb] · w + b
+    // Output head: [h ; Δemb] · w + b
     let logit = p.hb[0];
     for (let i = 0; i < U; i += 1) logit += p.hw[i] * s.h[i];
     for (let j = 0; j < CH.emb; j += 1) logit += p.hw[U + j] * txc[CH.emb + j];
@@ -355,14 +360,15 @@ export function predict(p, raw, n, { fps = 25 } = {}) {
 }
 
 /**
- * 概率序列 → 切点时刻（秒）。
+ * Probability sequence → cut times (seconds).
  *
- * 三步：过阈 → 局部极大（±`peakWin`）→ 最小间隔 `minGap`。
- * 与训练侧判卷用的是同一套规则（`decodeCuts`），改这里必须同步改评测。
+ * Three steps: threshold → local maximum (±`peakWin`) → minimum gap `minGap`.
+ * Same rules the training side grades with (`decodeCuts`); changing this requires
+ * updating evaluation in lockstep.
  *
  * @param {Float32Array} probs
  * @param {{fps:number, theta?:number, peakWin?:number, minGap?:number, startFrame?:number}} o
- * @returns {number[]} 绝对秒，升序
+ * @returns {number[]} absolute seconds, ascending
  */
 export function decodeCuts(probs, { fps, theta = 0.97, peakWin = 3, minGap = 0.35, startFrame = 0 }) {
   const n = probs.length;

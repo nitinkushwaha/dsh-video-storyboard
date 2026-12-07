@@ -1,8 +1,10 @@
 /**
- * packed-demo.mjs — 用打包排布拼一张真实分镜图（验证用，不进插件主链路）。
+ * packed-demo.mjs — assembles a real storyboard sheet from the packed layout (validation
+ * only; not part of the plugin's main path).
  *
- * 用法：node scripts/packed-demo.mjs [n] [budget]
- *   自造一段测试视频（ffmpeg testsrc2，自带帧号），按 pack.js 的排布取帧、拼图、烧编号。
+ * Usage: node scripts/packed-demo.mjs [n] [budget]
+ *   Generates a synthetic test video (ffmpeg testsrc2, with burned-in frame numbers), then
+ *   picks frames per pack.js's layout, montages them and burns cell numbers.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -30,14 +32,14 @@ function ensureClip() {
     '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=30',
     '-pix_fmt', 'yuv420p', CLIP,
   ], { encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`生成测试视频失败: ${r.stderr}`);
+  if (r.status !== 0) throw new Error(`failed to generate the test video: ${r.stderr}`);
 }
 
-/** 只允许排进一张图的候选（bins === 1） */
+/** Candidates constrained to a single sheet (bins === 1) */
 function planOneSheet(n) {
   const plan = bestPlan(n);
   if (plan.bins === 1) return plan;
-  // 退一步：全同档里挑能进一张、占用率最高的
+  // Fallback: among uniform tiers, pick the one that fits a single sheet with the highest occupancy
   let best = null;
   for (let k = 2; k <= 8; k += 1) {
     const seq = new Array(n).fill(k);
@@ -54,8 +56,8 @@ function main() {
   const H = Math.round(W / ASPECT);
   const rects = toRects(plan.cells, { width: W, height: H });
 
-  console.log(`n=${N}  seq=${plan.tag}  bins=${plan.bins}  占用率=${(plan.fill * 100).toFixed(2)}%`);
-  console.log(`画布 ${W}×${H}，格子 ${rects.length} 个，尺寸分布 ${
+  console.log(`n=${N}  seq=${plan.tag}  bins=${plan.bins}  occupancy=${(plan.fill * 100).toFixed(2)}%`);
+  console.log(`canvas ${W}×${H}, ${rects.length} cells, size distribution ${
     [...new Set(rects.map((r) => `${r.pw}×${r.ph}`))].join(' / ')}`);
 
   const buf = Buffer.alloc(W * H * 3);
@@ -67,7 +69,8 @@ function main() {
     const at = (dur - 1) * ((i + 0.5) / rects.length);
     const { buffer } = extractFrameRawSync({ at, w: r.pw, h: r.ph });
     blit(buf, W, H, r.px, r.py, r.pw, r.ph, buffer);
-    // 编号：右上角。右边如果有空位（本行没填满）就放到空位里，不压画面
+    // Numbering: top-right. If there is a gap to the right (row not full), place it in
+    // the gap instead of covering the frame
     const rightGap = (W - (r.px + r.pw));
     const sameRow = rects.filter((o) => Math.abs(o.py - r.py) < 2 && o.px > r.px);
     const gap = sameRow.length ? Math.min(...sameRow.map((o) => o.px)) - (r.px + r.pw) : rightGap;
@@ -78,15 +81,15 @@ function main() {
       drawBadge(buf, W, H, r.px + r.pw - badgeW - 4, r.py + 2, r.pw, r.ph, i + 1);
     }
   });
-  console.log(`取帧+拼图 ${Date.now() - t0}ms`);
+  console.log(`frame fetch + montage ${Date.now() - t0}ms`);
 
   const png = encodePngBufferSync(buf, W, H);
   const out = join(OUT, `packed-${N}.png`);
   writeFileSync(out, png);
-  console.log(`写出 ${out}`);
+  console.log(`wrote ${out}`);
 }
 
-/** 同步取一帧 raw RGB（demo 用；插件里用 sheet.extractFrameRaw 的异步版） */
+/** Synchronously grab one raw RGB frame (demo only; the plugin uses the async sheet.extractFrameRaw) */
 function extractFrameRawSync({ at, w, h }) {
   const r = spawnSync(FF, [
     '-hide_banner', '-v', 'error', '-nostdin', '-ss', String(at), '-i', CLIP,
@@ -95,7 +98,7 @@ function extractFrameRawSync({ at, w, h }) {
   ], { maxBuffer: 1 << 28 });
   const need = w * h * 3;
   if (r.status !== 0 || r.stdout.length < need) {
-    throw new Error(`取帧失败 @${at.toFixed(2)}s: ${r.stderr?.toString().slice(0, 200)}`);
+    throw new Error(`frame extraction failed @${at.toFixed(2)}s: ${r.stderr?.toString().slice(0, 200)}`);
   }
   return { buffer: Buffer.from(r.stdout.subarray(0, need)) };
 }
@@ -106,7 +109,7 @@ function encodePngBufferSync(buf, w, h) {
     '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${w}x${h}`, '-i', '-',
     '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-',
   ], { input: buf, maxBuffer: 1 << 28 });
-  if (r.status !== 0) throw new Error(`PNG 编码失败: ${r.stderr?.toString().slice(0, 200)}`);
+  if (r.status !== 0) throw new Error(`PNG encoding failed: ${r.stderr?.toString().slice(0, 200)}`);
   return r.stdout;
 }
 

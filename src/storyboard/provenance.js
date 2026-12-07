@@ -1,5 +1,5 @@
 /**
- * provenance.js — best-effort source and tool provenance.
+ * provenance.js - best-effort source and tool provenance.
  *
  * Both helpers are deliberately failure-tolerant: provenance is metadata, not a
  * reason to fail a render. The version is cached per binary path; hashing a large

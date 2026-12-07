@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
-"""reference-server-sherpa.py — 一个最小可用的本机 ASR 服务（sherpa-onnx 2.x）。
+"""reference-server-sherpa.py — a minimal, working local ASR server (sherpa-onnx 2.x).
 
-这是 `docs/CONFIG.zh.md` §7.1「自己写」那条路的**参考实现**，不是运行时依赖：
-`package.json` 的 `files` 不含 `scripts/`，所以它不会被装进 node_modules，只是给人复制出去用的。
+This is the **reference implementation** of the "roll your own" path in `docs/CONFIG.zh.md`
+§7.1 — not a runtime dependency: the `files` list in `package.json` excludes `scripts/`, so
+it never lands in node_modules; it exists to be copied out and used.
 
-它满足 `docs/asr-contract.md` 的客户端契约：
+It fulfills the client contract of `docs/asr-contract.md`:
 
     GET  /health                     → 200
     GET  /v1/models                  → {"object":"list","data":[{"id":...}]}
-    POST /v1/audio/transcriptions    → OpenAI 兼容，返回 verbose_json
-    POST /shutdown                   → 200 之后退出（插件按 idleMs 调它）
+    POST /v1/audio/transcriptions    → OpenAI-compatible, returns verbose_json
+    POST /shutdown                   → 200 then exits (the plugin calls it after idleMs)
 
-设计上只依赖两样东西：**Python 标准库 + numpy + sherpa-onnx**（不引 web 框架）。
-换模型（paraformer / sense-voice / whisper …）只需要改 `Engine` 里的一行工厂调用。
+By design it depends on only two things: **Python stdlib + numpy + sherpa-onnx** (no web
+framework). Swapping models (paraformer / sense-voice / whisper …) is a one-line change to
+the factory call inside `Engine`.
 
 ---------------------------------------------------------------------------
-装（干净环境，Linux / macOS / Windows 都一样）：
+Install (clean environment; Linux / macOS / Windows alike):
 
     python3 -m venv .venv
     .venv/bin/pip install sherpa-onnx numpy        # Windows: .venv\\Scripts\\pip
 
-拿模型（HuggingFace，约 500 MB）：
+Fetch models (HuggingFace, ~500 MB):
 
     base=https://huggingface.co/csukuangfj
     curl -LO $base/sherpa-onnx-paraformer-zh-2024-03-09/resolve/main/model.int8.onnx
@@ -29,32 +31,36 @@
     mkdir -p punct
     curl -L  $base/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12/resolve/main/model.onnx -o punct/model.onnx
 
-跑（模型路径可配置 —— 目录里按已知文件名自动发现，也可逐个显式指定）：
+Run (model paths are configurable — auto-discovered by known file names in the directory,
+or specified explicitly one by one):
 
     .venv/bin/python reference-server-sherpa.py --models ~/asr/models-sherpa
-    .venv/bin/python reference-server-sherpa.py --models . --port 8000 --check   # 只验模型能加载
+    .venv/bin/python reference-server-sherpa.py --models . --port 8000 --check   # only verifies the models load
 
-验：
+Verify:
 
     curl -s localhost:8000/health
     curl -s -X POST localhost:8000/shutdown
 
-配 `~/.dsh/asr.json`（本机地址不需要 key）：
+Configure `~/.dsh/asr.json` (local addresses need no key):
 
     { "baseUrl": "http://127.0.0.1:8000/v1", "model": "paraformer-zh-2024-03-09", "language": "zh",
       "manage": { "start": ["/path/to/.venv/bin/python", "/path/to/reference-server-sherpa.py"],
                   "idleMs": 5000, "waitMs": 60000 } }
 
 ---------------------------------------------------------------------------
-两条「降级但不断链」的边界（review 口径）：
+Two "degraded but never broken" boundaries (the review position):
 
-1. **标点失败 → 照常 200 + 不带标点的文本。** ct-transformer 是可选的装饰环节，
-   它挂了不该让整条台词链变成 `asr-failed`，更不该返回 500。
-2. **VAD 失败 → 退回整段一次识别。** 没有 VAD 只是时间码变粗（一段覆盖整个请求），
-   不是没有台词。
+1. **Punctuation failure → still 200 + text without punctuation.** ct-transformer is an
+   optional cosmetic stage; its failure must not turn the whole transcript pipeline into
+   `asr-failed`, let alone return a 500.
+2. **VAD failure → fall back to one whole-clip recognition pass.** Without VAD only the
+   timecodes get coarser (one segment covering the whole request); it is not a missing
+   transcript.
 
-另：`/shutdown` 不实现也不会让客户端卡住（插件等不到就退回杀进程），但这里实现了，
-并且在 SIGINT / SIGTERM 下也会干净退出。
+Also: even unimplemented, `/shutdown` would never hang the client (the plugin falls back
+to killing the process when it can't reach it) — but it is implemented here, and the server
+also exits cleanly on SIGINT / SIGTERM.
 """
 
 from __future__ import annotations
@@ -74,13 +80,14 @@ from pathlib import Path
 
 import numpy as np
 
-SAMPLE_RATE = 16000          # 插件永远发 16 kHz 单声道 16-bit
-MAX_UPLOAD_MB = 200          # 45 秒 @16k mono ≈ 1.4 MB；留足余量，防误传大文件占内存
+SAMPLE_RATE = 16000          # the plugin always sends 16 kHz mono, 16-bit
+MAX_UPLOAD_MB = 200          # 45s @16k mono ≈ 1.4 MB; ample headroom so a stray large upload can't hog memory
 
 log_lock = threading.Lock()
 
-# 日志一律走 stderr，并且显式设成 UTF-8：Windows 控制台默认 cp936，
-# 非中文环境下打印带 accent 的路径会直接 UnicodeEncodeError 把服务带崩。
+# Logs always go to stderr, with UTF-8 set explicitly: the Windows console defaults to cp936,
+# and on non-Chinese locales printing a path with accents raises UnicodeEncodeError, taking
+# the whole service down.
 try:
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):
@@ -92,14 +99,15 @@ def log(msg: str) -> None:
         print(f"[asr] {msg}", file=sys.stderr, flush=True)
 
 
-# --------------------------------------------------------------------- 模型发现
+# --------------------------------------------------------------------- model discovery
 def discover(models_dir: Path) -> dict[str, Path | None]:
-    """在一个模型目录里按已知文件名找四件套。
+    """Find the four model files in a models directory by their known file names.
 
-    兼容两种摆法（都是文档里实际出现过的）：
+    Two layouts are supported (both have actually appeared in the docs):
       models/  model.int8.onnx | model.onnx, tokens.txt, silero_vad.onnx, punct/model.onnx
       models/  paraformer-zh/model.int8.onnx, paraformer-zh/tokens.txt, punct/model.onnx …
-    也就是：先看根目录，再看一层子目录，谁的目录里同时有 onnx + tokens.txt 就认谁。
+    i.e. check the root directory first, then one level of subdirectories; whichever
+    directory holds both onnx + tokens.txt wins.
     """
     def first(*cands: Path) -> Path | None:
         for c in cands:
@@ -127,21 +135,22 @@ def discover(models_dir: Path) -> dict[str, Path | None]:
     return {"paraformer": para, "tokens": tokens, "vad": vad, "punct": punct}
 
 
-# --------------------------------------------------------------------- 引擎
+# --------------------------------------------------------------------- engine
 class Engine:
-    """三件模型 + 一把锁。
+    """Three models + one lock.
 
-    sherpa-onnx 的 pybind 对象不是线程安全的，而 HTTP 服务是多线程的 ——
-    用一把锁把「解码」整段串起来，比给每个请求建一个 recognizer 省内存得多。
+    sherpa-onnx's pybind objects are not thread-safe, while the HTTP server is threaded —
+    serializing the whole "decode" stage behind one lock saves far more memory than
+    building a recognizer per request.
     """
 
     def __init__(self, paths: dict[str, Path | None], model_name: str, threads: int | None = None):
         try:
             import sherpa_onnx
-        except ImportError as exc:  # 最可能的原因：忘了在 venv 里装
+        except ImportError as exc:  # most likely cause: forgot to install it in the venv
             raise SystemExit(
                 f"import sherpa_onnx failed: {exc}\n"
-                "  fix: pip install sherpa-onnx numpy   (装进你给 asr.json 的那个解释器)"
+                "  fix: pip install sherpa-onnx numpy   (into the interpreter you point asr.json at)"
             ) from exc
 
         self.so = sherpa_onnx
@@ -171,7 +180,8 @@ class Engine:
             provider="cpu",
         )
 
-        # 标点：可选。装不上就记一笔，后面逐句跳过后处理（不 raise）。
+        # Punctuation: optional. If it won't load, note it and skip post-processing per
+        # segment later (no raise).
         self.punct = None
         punct = paths.get("punct")
         if punct:
@@ -184,13 +194,14 @@ class Engine:
                         )
                     )
                 )
-            except Exception as exc:                       # noqa: BLE001 —— 装饰环节，绝不致命
+            except Exception as exc:                       # noqa: BLE001 — cosmetic stage, never fatal
                 log(f"punctuation model failed to load, continuing without it: {exc}")
                 self._punct_broken = True
         else:
             log("no punctuation model -- transcripts come back unpunctuated (still HTTP 200)")
 
-        # VAD：可选。坏了就整段识别（时间码变粗，但不是没有台词）。
+        # VAD: optional. If broken, recognize the whole clip (coarser timecodes, but not a
+        # missing transcript).
         self.vad = None
         self.vad_window = 512
         vad = paths.get("vad")
@@ -219,7 +230,7 @@ class Engine:
 
         log("engine ready")
 
-    # -- 切句 --------------------------------------------------------------
+    # -- speech spans --------------------------------------------------------
     def speech_spans(self, samples: np.ndarray) -> list[tuple[int, int]]:
         if self.vad is None:
             return [(0, len(samples))]
@@ -238,31 +249,33 @@ class Engine:
                 self.vad.pop()
             return spans
         except Exception as exc:                            # noqa: BLE001
-            # 只降级一次：之后这个进程都不再用 VAD，免得每个请求都炸一遍
+            # degrade once: after this the process stops using VAD entirely, so each request
+            # doesn't blow up again
             log(f"vad failed at runtime, disabling it for this process: {exc}")
             self._vad_broken = True
             self.vad = None
             return [(0, len(samples))]
 
-    # -- 识别 --------------------------------------------------------------
+    # -- recognition -----------------------------------------------------------
     def _add_punct(self, text: str) -> str:
         if self.punct is None or self._punct_broken:
             return text
         try:
-            # sherpa-onnx 2.x 叫 add_punctuation；1.x 叫 add_punct。
-            # 网上能搜到的示例几乎全是 1.x 的，照抄会 AttributeError —— 两个都认。
+            # sherpa-onnx 2.x calls it add_punctuation; 1.x called it add_punct.
+            # Nearly every example findable online is the 1.x one, and copying it raises
+            # AttributeError — accept both.
             fn = getattr(self.punct, "add_punctuation", None) or getattr(self.punct, "add_punct", None)
             if fn is None:
                 raise AttributeError("OfflinePunctuation has neither add_punctuation nor add_punct")
             return (fn(text) or "").strip() or text
         except Exception as exc:                            # noqa: BLE001
             log(f"punctuation failed (continuing without it): {exc}")
-            self._punct_broken = True                       # 只报一次，别刷屏
+            self._punct_broken = True                       # report once, don't spam the log
             return text
 
     def _decode(self, samples: np.ndarray, start: int, end: int) -> dict | None:
         part = samples[start:end]
-        if len(part) < SAMPLE_RATE * 0.12:                  # <120ms 基本是噪声
+        if len(part) < SAMPLE_RATE * 0.12:                  # under 120ms is basically noise
             return None
         stream = self.recognizer.create_stream()
         stream.accept_waveform(SAMPLE_RATE, part)
@@ -271,7 +284,8 @@ class Engine:
         if not text:
             return None
         return {
-            # 时间相对**本次上传的音频**，不是整片 —— 客户端自己加窗口偏移。
+            # times are relative to **this uploaded audio**, not the full video — the client
+            # adds its own window offset.
             "start": round(start / SAMPLE_RATE, 2),
             "end": round(end / SAMPLE_RATE, 2),
             "text": self._add_punct(text),
@@ -285,7 +299,8 @@ class Engine:
                 seg = self._decode(samples, start, min(end, len(samples)))
                 if seg:
                     segments.append(seg)
-            # 兜底：VAD 判定全静音，但这段确实有声音（纯音乐里的轻语、气声）
+            # fallback: VAD says all-silent, but the clip does contain sound (whispers or
+            # breath in pure music)
             if not segments and len(samples) > SAMPLE_RATE * 0.3:
                 seg = self._decode(samples, 0, len(samples))
                 if seg:
@@ -293,9 +308,9 @@ class Engine:
             return segments
 
 
-# --------------------------------------------------------------------- 上传解析
+# --------------------------------------------------------------------- upload parsing
 def parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
-    """用标准库解 multipart/form-data —— 只为一个 endpoint 引 Flask/FastAPI 不划算。"""
+    """Parse multipart/form-data with the stdlib — pulling in Flask/FastAPI for one endpoint isn't worth it."""
     header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode()
     msg = email.message_from_bytes(header + body, policy=email.policy.default)
     fields: dict[str, str] = {}
@@ -314,7 +329,7 @@ def parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], dic
 
 
 def wav_to_float(raw: bytes) -> np.ndarray:
-    """16-bit PCM WAV → float32 mono 16 kHz。插件永远发这个格式，其余情况尽量容忍。"""
+    """16-bit PCM WAV → float32 mono 16 kHz. The plugin always sends this format; other cases are tolerated where possible."""
     with wave.open(io.BytesIO(raw), "rb") as wf:
         channels, width, rate = wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
         frames = wf.readframes(wf.getnframes())
@@ -324,7 +339,8 @@ def wav_to_float(raw: bytes) -> np.ndarray:
     if channels > 1:
         data = data.reshape(-1, channels).mean(axis=1)
     if rate != SAMPLE_RATE:
-        # 客户端本来就会先转成 16 kHz；真走到这里就线性重采样，宁可略糊也别报错
+        # the client is supposed to resample to 16 kHz first; if we do end up here,
+        # linear-resample — slightly blurry beats an error
         n = max(1, int(round(len(data) * SAMPLE_RATE / rate)))
         idx = np.linspace(0, len(data) - 1, n)
         data = np.interp(idx, np.arange(len(data)), data).astype(np.float32)
@@ -337,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
     httpd: ThreadingHTTPServer | None = None
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):                      # 默认会往 stdout 打，改走 stderr
+    def log_message(self, fmt, *args):                      # would print to stdout by default; route through stderr
         log(fmt % args)
 
     def _json(self, code: int, payload: dict) -> None:
@@ -348,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):                                       # noqa: N802 —— BaseHTTPRequestHandler 的约定
+    def do_GET(self):                                       # noqa: N802 — BaseHTTPRequestHandler's convention
         if self.path.startswith("/health"):
             self._json(200, {"status": "ok", "model": self.engine.model_name})
         elif self.path.startswith("/v1/models"):
@@ -361,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):                                      # noqa: N802
         if self.path.startswith("/shutdown"):
             self._json(200, {"status": "shutting down"})
-            # 在另一个线程里收摊：这里直接 shutdown() 会和当前请求线程互相等
+            # shut down from another thread: calling shutdown() here would deadlock with the current request thread
             threading.Thread(target=self.httpd.shutdown, daemon=True).start()
             return
 
@@ -381,10 +397,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             samples = wav_to_float(files["file"][1])
             segments = self.engine.transcribe(samples)
-        except (ValueError, wave.Error, EOFError) as exc:   # 客户端给的不是 16-bit WAV
+        except (ValueError, wave.Error, EOFError) as exc:   # the client didn't send a 16-bit WAV
             self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
             return
-        except Exception as exc:                            # noqa: BLE001 —— 失败必须是真失败
+        except Exception as exc:                            # noqa: BLE001 — a failure must be a real failure
             log(f"transcription failed: {exc!r}")
             self._json(500, {"error": {"message": str(exc), "type": "server_error"}})
             return
@@ -455,7 +471,7 @@ def main() -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             signal.signal(sig, _stop)
-        except (ValueError, AttributeError):                # 某些平台/线程场景下装不上，不影响服务
+        except (ValueError, AttributeError):                # not installable on some platforms/thread contexts; harmless
             pass
 
     log(f"listening on http://{args.host}:{args.port}  (POST /shutdown to exit)")

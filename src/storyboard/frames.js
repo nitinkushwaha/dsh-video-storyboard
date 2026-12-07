@@ -1,12 +1,15 @@
 /**
- * frames.js — **取像素**：本地 / 高清直链两条路、固定并发。
+ * frames.js — **pixel extraction**: local / HD direct-link paths, fixed concurrency.
  *
- * 从 pipeline.js 拆出来的。这一层只做一件事：给定时刻和格子像素，交出 RGB buffer。
- * 它不知道转写、不知道排布、不知道清单 —— 所以能单独压测。
+ * Split out of pipeline.js. This layer does exactly one thing: given a timestamp and cell
+ * dimensions, hand back an RGB buffer.
+ * It knows nothing about the transcript, layout, or sheet manifest — so it can be
+ * load-tested in isolation.
  *
- * 2026-11-01 砍掉的东西：`chooseSubGrid` / `subTileTimes` / `splitByWeight` / `extractSubTile`
- * —— 格内摊开（一格拼 k×k 个小帧）整个方案被"档位"取代：**一个镜头就是一格**，
- * 快的地方档位高、格子小，靠排布器一张图里塞几十格，不再在格内再切一次。
+ * 2026-11-01 removals: `chooseSubGrid` / `subTileTimes` / `splitByWeight` / `extractSubTile`
+ * — the in-cell expansion scheme (packing k×k small frames into one cell) was replaced by
+ * "tiers": **one shot = one cell**. Fast regions get a higher tier and smaller cells; the
+ * layouter packs dozens of cells per sheet, with no further subdivision inside a cell.
  */
 
 import { execFile } from 'node:child_process';
@@ -18,21 +21,27 @@ import { DEFAULT_FFMPEG } from './probe.js';
 const runFile = promisify(execFile);
 
 /**
- * 取一帧：有高清直链就先走远程，失败回落本地低清。
+ * Grab one frame: if an HD direct link exists, go remote first; on failure fall back to
+ * the local low-res copy.
  *
- * **默认 pick='mid'**：新架构里每格只有 100~800 像素宽，锐度挑选那 3 倍开销
- * （每格 3 次解码）换不来可见收益；真需要时显式传 `pick:'sharp'`。
+ * **Default pick='mid'**: in the new architecture each cell is only 100–800 px wide, so
+ * the 3× cost of sharpest-frame selection (3 decodes per cell) buys no visible gain;
+ * pass `pick:'sharp'` explicitly only when actually needed.
  *
- * 远程时把候选帧降到 1：一次 HTTP seek 实测 1.92 s，3 候选即使并发也要 3–4 s/格。
+ * The remote path drops candidate frames to 1: one HTTP seek measured at 1.92 s; even
+ * concurrent, 3 candidates cost 3–4 s per cell.
  *
- * ## 两个裁剪框，不是同一个
+ * ## Two crop rectangles, not the same one
  *
- * `crop` 是**本地扫描副本坐标系**里的黑边框（pipeline 用扫描副本的宽高算出来的）。
- * `remoteCrop` 是**高清流自己坐标系**里的框，只能由高清流上重新检测得到。
- * 早先两条路径共用 `crop`，等于拿 640×360 的框去裁 1920×1080 —— 画面只剩左上角一块
- * （见 bug 报告：竖版 2.25×、横版 3.00× 放大）。
+ * `crop` is the letterbox rect in **the local scan copy's coordinate system** (computed by
+ * pipeline from the scan copy's dimensions). `remoteCrop` is a rect in **the HD stream's
+ * own coordinate system** and can only be re-detected on the HD stream itself.
+ * Sharing `crop` across both paths — as an earlier version did — meant cropping
+ * 1920×1080 with a 640×360 rect: only the top-left corner survived
+ * (see bug report: portrait 2.25×, landscape 3.00× magnification).
  *
- * `remoteFit='contain'` 表示高清流上没法验证黑边：不裁，等比缩进格子后补黑边。
+ * `remoteFit='contain'` means the letterbox cannot be verified on the HD stream: don't
+ * crop; scale proportionally into the cell and pad with black.
  */
 export async function extractFrameWithFallback({
   input, remote, at, dur, cellW, cellH, ffmpegPath, pick = 'mid', crop = null,
@@ -53,7 +62,7 @@ export async function extractFrameWithFallback({
     try {
       return { ...(await grab(remote.uri, remote.http, 1, remoteCrop, remoteFit)), via: 'remote' };
     } catch {
-      /* 直链过期或 CDN 抖动：不整次失败，落到本地那份低清 */
+      /* Expired direct link or CDN jitter: don't fail the whole call, fall back to the local low-res copy */
     }
   }
   return {
@@ -63,8 +72,10 @@ export async function extractFrameWithFallback({
 }
 
 /**
- * 固定并发数的 map：保持输出顺序，任何一个失败就整体失败（取帧失败不能静默跳过，否则图会缺格）。
- * 为什么不用 Promise.all：一次起 16 个 ffmpeg 会把机械硬盘打到爬行，也会把内存顶上去。
+ * Fixed-concurrency map: preserves output order; any failure fails the whole run (frame
+ * extraction failures must not be silently skipped, or cells would go missing from the sheet).
+ * Why not Promise.all: spawning 16 ffmpeg instances at once drives an HDD to a crawl and
+ * pushes memory usage up.
  */
 export async function mapPool(items, limit, fn) {
   const out = new Array(items.length);
@@ -80,66 +91,78 @@ export async function mapPool(items, limit, fn) {
   return out;
 }
 
-/* ---------------------------------------------------------------- 批量取帧 */
+/* ---------------------------------------------------------------- batch extraction */
 
 /**
- * **一次 ffmpeg 取多帧**（`select='eq(n,k)+…'`），返回该块内所有目标帧。
+ * **Extract many frames per ffmpeg run** (`select='eq(n,k)+…'`), returning every target
+ * frame in the block.
  *
- * ## 为什么值
+ * ## Why it pays off
  *
- * Windows 上起一次 ffmpeg 是 **240 ms**（85 MB 的可执行文件，实测 `-version` 跑 30 次
- * 都在 236–248 ms），而解一帧 133×63 几乎不花时间。于是"一帧一进程"的耗时
- * **几乎全在进程启动上**：154 帧串行 = 36 s，12 路并发才压到 5.8 s。
- * 一次进程解 20 秒出 14 帧，把这笔启动费摊掉，实测 5.8 s → 1.6 s。
+ * On Windows a single ffmpeg spawn costs **240 ms** (85 MB executable; measured `-version`
+ * over 30 runs all landed at 236–248 ms), while decoding one 133×63 frame is nearly free.
+ * So with "one process per frame" the cost **is almost all process startup**: 154 frames
+ * serially = 36 s; only 12-way concurrency got it down to 5.8 s.
+ * One process decoding a 20 s span emits 14 frames, amortizing that startup cost:
+ * measured 5.8 s → 1.6 s.
  *
- * ## 帧号怎么算（这里错一帧，整张图的编号就全错位）
+ * ## How frame numbers are computed (one frame off here misnumbers the entire sheet)
  *
- * `-ss T -frames:v 1` 取的是**第一个 ≥ T 的帧**，等价于帧号 `ceil(T*fps)`；
- * 而 `select='eq(n,k)'` 的 `n` 是 `-ss lo` 之后从 0 开始数的。两者必须用同一套语义，
- * 所以 k = `ceil((at - lo) * fps)`，并且减一个极小量吃掉浮点误差
- * （实测 `(103.3-95)*25` 在 JS 里是 207.49999999999994，`Math.round` 会算成 207，
- * 差一帧 → select 少输出一帧 → 后面每一帧都错位）。
+ * `-ss T -frames:v 1` grabs **the first frame ≥ T**, i.e. absolute frame number
+ * `ceil(T*fps)`; whereas `n` in `select='eq(n,k)'` counts from 0 after `-ss lo`. Both must
+ * use the same semantics, so k = `ceil((at - lo) * fps)` with a tiny epsilon subtracted to
+ * absorb float error (measured: `(103.3-95)*25` is 207.49999999999994 in JS, and
+ * `Math.round` turns that into 207 — one frame off → select emits one fewer frame → every
+ * later frame shifts).
  *
- * ## 为什么统一输出尺寸
+ * ## Why a single output size
  *
- * 一格一个尺寸（1/2 档 400×225、1/3 档 267×150…），而一次过滤链只能给一个尺寸。
- * 所以统一取**本块里最大的格子尺寸**，再由 JS 用 `boxResize` 缩到各自的格子，
- * 两次盒式平均 ≈ 一次盒式平均，肉眼无差。多出来的只有管道里的字节数。
+ * Each cell has its own size (1/2 tier 400×225, 1/3 tier 267×150…), but one filter chain
+ * can only emit one size. So we take **the largest cell size in the block**, then shrink
+ * to each cell with `boxResize` in JS: two box averages ≈ one box average, visually
+ * identical. The only extra is bytes in the pipe.
  *
- * 输出帧数一旦对不上就**整块回落到逐帧路径** —— 宁可慢，不能让编号错位。
+ * If the output frame count doesn't match, **the whole block falls back to the per-frame
+ * path** — slow is acceptable; shifted numbering is not.
  */
 
 const MAX_SPAN_SEC = 20;
 const MAX_FRAMES_PER_CALL = 40;
 
-/** 帧号换算：`-ss T` 取的是**第一个 ≥ T 的帧**，即绝对帧号 `ceil(T*fps)` */
+/** Frame-number conversion: `-ss T` grabs **the first frame ≥ T**, i.e. absolute frame number `ceil(T*fps)` */
 export function frameAt(sec, fps) {
   return Math.max(0, Math.ceil(Number(sec) * fps - 1e-9));
 }
 
 /**
- * `select='eq(n,k)'` 里的 k：**绝对帧号之差**，不是"从 lo 起算的秒数×fps"。
+ * k in `select='eq(n,k)'`: the **difference of absolute frame numbers**, not "seconds
+ * since lo × fps".
  *
- * 这两个算法在 lo 落在两帧之间时会差一帧，而差一帧在快剪段就是"整格画面全错"
- * （实测 `lo=12.345, at=16.0`：相对算法给 92（帧 401 / 16.04s），
- * 绝对差给 91（帧 400 / 16.00s），只有后者和 `-ss 16.0` 一致）。
+ * The two formulas differ by one frame when lo lands between frames, and in fast-cut
+ * spans that means "the entire cell shows the wrong picture"
+ * (measured `lo=12.345, at=16.0`: the relative formula gives 92 (frame 401 / 16.04s),
+ * the absolute difference gives 91 (frame 400 / 16.00s); only the latter matches `-ss 16.0`).
  */
 export function frameIndexOf(at, lo, fps) {
   return frameAt(at, fps) - frameAt(lo, fps);
 }
 
 /**
- * 盒式平均缩小，**带 cover 裁切**：先按目标宽高比居中裁掉多余的一边，再缩放。
+ * Box-average downscale **with cover cropping**: center-crop the excess side to the
+ * target aspect ratio first, then scale.
  *
- * 只缩不裁会**把画面拉变形** —— 格子比例不统一（规则格是 16:9，补位用的自由尺寸帧
- * 宽高比另算），而批量路径的源尺寸是"本块最大的那个格子"，和目标格的比例通常不同。
- * 这条也正是 batck ≈ 逐帧的验收判据：漏了裁切，平均像素差会到 7/255（肉眼就是歪的）。
+ * Scaling without cropping **stretches the image** — cell aspect ratios are not uniform
+ * (regular cells are 16:9; the free-size frames used as fillers have their own ratio),
+ * and the batch path's source size is "the largest cell in this block", usually a
+ * different ratio from the target cell. This is also the acceptance criterion for
+ * batch ≈ per-frame: skip the crop and mean pixel error hits 7/255 (visibly skewed).
  *
- * `dw × dh` 必须 ≤ 源尺寸的对应边（批量路径只缩小：源是最大格子）。
+ * `dw × dh` must be ≤ the corresponding source dimension (the batch path only
+ * downscales: its source is the largest cell).
  */
 export function boxResize(src, sw, sh, dw, dh) {
   if (sw === dw && sh === dh) return src;
-  // cover：以目标比例为准，居中裁切源
+  // cover: target ratio wins; center-crop the source
   const targetAspect = dw / dh;
   const srcAspect = sw / sh;
   let cx = 0; let cy = 0; let cw = sw; let ch = sh;
@@ -151,7 +174,7 @@ export function boxResize(src, sw, sh, dw, dh) {
     cy = Math.floor((sh - ch) / 2);
   }
   const out = Buffer.allocUnsafe(dw * dh * 3);
-  // 每个目标像素覆盖的源区间（预计算，避免内层乘法）
+  // source intervals covered by each target pixel (precomputed to avoid inner-loop multiplication)
   const xs = new Int32Array(dw + 1);
   for (let x = 0; x <= dw; x += 1) xs[x] = cx + Math.floor((x * cw) / dw);
   const ys = new Int32Array(dh + 1);
@@ -178,7 +201,7 @@ export function boxResize(src, sw, sh, dw, dh) {
   return out;
 }
 
-/** 一个块：`[lo, hi)` 时间窗里的若干帧（都按同一次解码取） */
+/** One block: the frames inside a `[lo, hi)` time window (all taken from the same decode) */
 function planBatches(jobs, { maxSpan, maxFrames }) {
   const sorted = [...jobs].sort((a, b) => a.at - b.at);
   const batches = [];
@@ -194,10 +217,11 @@ function planBatches(jobs, { maxSpan, maxFrames }) {
 }
 
 /**
- * 批量取帧。`jobs` = `[{ at, cellW, cellH, key }]`，返回 `Map<key, {buffer, t}>`。
+ * Batch frame extraction. `jobs` = `[{ at, cellW, cellH, key }]`; returns `Map<key, {buffer, t}>`.
  *
- * 任何一块解不出期望帧数，就把它退给 `fallback`（逐帧）—— 这一层的正确性
- * 只有一条判据：**交出和逐帧路径一模一样的帧**。
+ * Any block that cannot decode the expected frame count is handed back to `fallback`
+ * (per-frame) — this layer has exactly one correctness criterion: **deliver frames
+ * identical to the per-frame path**.
  *
  * @returns {Promise<Map<any, {buffer:Buffer, t:number, via:string}>>}
  */
@@ -209,12 +233,14 @@ export async function extractFramesBatched({
   const out = new Map();
   if (!jobs.length) return out;
   const batches = planBatches(jobs, { maxSpan, maxFrames });
-  // 每块的平均帧数太少（稀疏长片），批量反而比逐帧慢 —— 一次进程解 20 秒只出 1 帧，
-  // 那 240 ms 的启动费一点没摊薄。密度低于 4 帧/块时整体走逐帧。
+  // Too few frames per block on average (sparse long videos): batching is then slower
+  // than per-frame — one process decoding a 20 s span emits just 1 frame, so the 240 ms
+  // startup cost never amortizes. Below 4 frames/block, go per-frame entirely.
   //
-  // **但必须并发跑**：这里写成 `for … await fallback()` 的话，`--frames 12` 这种稀疏场景
-  // 会变成 12 次串行 ffmpeg（实测 extract 5.3s，比批量的 2.0s 还慢一倍），
-  // 而逐帧路径本来就是按并发设计的。
+  // **But it must run concurrently**: writing this as `for … await fallback()` would turn
+  // sparse scenarios like `--frames 12` into 12 serial ffmpeg runs (measured extract
+  // 5.3s, twice the batched 2.0s), while the per-frame path was designed for
+  // concurrency in the first place.
   if (jobs.length / batches.length < 4) {
     const shots = await mapPool(jobs, Math.max(2, concurrency * 3), (j) => fallback(j));
     for (let i = 0; i < jobs.length; i += 1) out.set(jobs[i].key, { ...shots[i], via: shots[i]?.via ?? 'local' });
@@ -222,34 +248,40 @@ export async function extractFramesBatched({
   }
 
   await mapPool(batches, concurrency, async (batch) => {
-    // ---- 第一步的尺寸：**保持源宽高比，一次都不裁**
+    // ---- Step 1 size: **preserve the source aspect ratio, crop nothing**
     //
-    // 这里是整条批量路径唯一容易错的地方。第一版写成"缩到本块最大格 = `scale=W:H:
-    // force_original_aspect_ratio=increase,crop=W:H`"，结果第一步就把画面按**最大格的比例**
-    // 裁了一圈，第二步 `boxResize` 再 cover 到目标格时又裁一圈 —— 画面被裁掉两次。
-    // 实测 213×100 这一档（目标比例 1.6，最大格 400×225 是 1.78）平均像素差 38.6/255，
-    // 就是上下各少了 8% 的画面。
+    // This is the one easy-to-botch spot in the whole batch path. The first version wrote
+    // "scale to this block's largest cell = `scale=W:H:
+    // force_original_aspect_ratio=increase,crop=W:H`", which made step 1 crop the image to
+    // **the largest cell's ratio**, and then `boxResize` cropped again when covering to
+    // the target cell — the image got cropped twice. Measured on the 213×100 tier
+    // (target ratio 1.6; largest cell 400×225 is 1.78): mean pixel error 38.6/255 — the
+    // top and bottom each lost 8% of the picture.
     //
-    // 正确做法：第一步只缩放不裁（`scale=W:-2`，-2 = 高按比例取偶数），
-    // 让 `boxResize` 的 cover 成为**唯一一次裁切**，几何就和逐帧路径完全一致。
+    // Correct approach: step 1 scales only and never crops (`scale=W:-2`, -2 = even
+    // height at proportional scale), so `boxResize`'s cover is the **only crop** and the
+    // geometry matches the per-frame path exactly.
     //
-    // 宽取够大，保证任何目标格都能被 cover 住：W ≥ max(cellW) 且 W ≥ max(cellH × 源比例)。
+    // Take W large enough that every target cell can be covered:
+    // W ≥ max(cellW) and W ≥ max(cellH × source ratio).
     const srcAspect = crop
       ? crop.w / crop.h
       : ((srcW && srcH) ? srcW / srcH : 16 / 9);
     const needW = Math.max(...batch.map((j) => Math.max(j.cellW, Math.ceil(j.cellH * srcAspect))));
-    // 偶数：yuv 系编码器要偶数，rgb24 不要求但统一取偶数省得记两套规则
+    // Even: yuv-family encoders need even dimensions; rgb24 doesn't, but always-even avoids keeping two rule sets in mind
     const W = Math.max(2, needW + (needW % 2));
-    // **lo 对齐到帧边界**：让 n=0 确定地等于帧 K0，不依赖 ffmpeg 在两帧之间的丢弃策略
+    // **Align lo to a frame boundary**: n=0 deterministically equals frame K0, without
+    // depending on ffmpeg's between-frames drop policy
     const K0 = frameAt(batch[0].at, fps);
     const lo = K0 / fps;
     const hi = batch[batch.length - 1].at;
     const span = Math.max(0.5, hi - lo + 1);
     const ks = batch.map((j) => Math.max(0, frameIndexOf(j.at, lo, fps)));
-    // 两个格子可能落在**同一帧**（极短段的相邻中点）：select 对同一个 n 只吐一次，
-    // 所以按唯一帧号去取，再把同一份 buffer 分给这几格。
+    // Two cells may land on **the same frame** (adjacent midpoints of a very short span):
+    // select emits each n only once, so query by unique frame number and share one
+    // buffer among those cells.
     const uniq = [...new Set(ks)].sort((a, b) => a - b);
-    // 裁黑边放在**最前面**：后面的 `scale=W:-2` 仍然只缩放不裁，boxResize 仍是唯一一次 cover
+    // Letterbox crop goes **first**: the later `scale=W:-2` still scales without cropping, so boxResize remains the single cover
     const cropPrefix = crop
       ? `crop=${Math.max(2, Math.round(crop.w))}:${Math.max(2, Math.round(crop.h))}`
         + `:${Math.max(0, Math.round(crop.x))}:${Math.max(0, Math.round(crop.y))},`
@@ -260,8 +292,10 @@ export async function extractFramesBatched({
     try {
       ({ stdout } = await runFile(ffmpegPath, [
         '-hide_banner', '-v', 'error', '-nostdin',
-        // 批量块是**连续解码**（一块 20 秒、几百帧），和扫描同性质，所以硬件解码在这里
-        // 也是赚的；单帧 seek 那种"每次新建 CUDA 上下文"的场景才不适合（见 hwaccel.js）。
+        // A batch block is **continuous decoding** (a 20 s block, hundreds of frames),
+        // same nature as scanning, so hardware decoding pays off here too; it is the
+        // single-frame seek case ("a new CUDA context every time") that doesn't fit (see
+        // hwaccel.js).
         ...(hwaccel ? ['-hwaccel', hwaccel] : []),
         '-ss', String(lo), '-t', String(span), '-i', input,
         '-an', '-sn', '-vf', filter, '-vsync', '0',
@@ -270,7 +304,7 @@ export async function extractFramesBatched({
     } catch {
       stdout = null;
     }
-    // 帧数/行宽不对 = 帧号语义和 ffmpeg 的实际行为不一致。整块退回逐帧，不让编号错位。
+    // Wrong frame count / row width = frame-number semantics disagree with ffmpeg's actual behavior. Fall back to per-frame for the whole block; never let numbering shift.
     const H = stdout ? Math.round(stdout.length / uniq.length / (W * 3)) : 0;
     if (!stdout || H <= 0 || stdout.length !== W * H * 3 * uniq.length) {
       for (const j of batch) out.set(j.key, { ...(await fallback(j)), via: 'local' });
@@ -282,7 +316,7 @@ export async function extractFramesBatched({
       const src = stdout.subarray(atK.get(ks[i]) * W * H * 3, (atK.get(ks[i]) + 1) * W * H * 3);
       out.set(j.key, {
         buffer: boxResize(src, W, H, j.cellW, j.cellH),
-        // 批量路径能算出**真实帧时间**（逐帧路径上报的是 seek 位置，差半帧）
+        // The batch path can compute the **true frame time** (the per-frame path reports the seek position, off by half a frame)
         t: lo + ks[i] / fps,
         via: 'local',
       });

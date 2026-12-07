@@ -1,18 +1,21 @@
 #!/usr/bin/env node
 /**
- * probe — 只读容器头，不出图、不扫描、不转写。
+ * probe — reads the container header only: no rendering, no scanning, no transcription.
  *
- * 为什么单独一个 bin：这是**最便宜的一步**。本地文件几毫秒，链接只解析不下载。
- * 先 probe 再决定「要不要 9 格 / 要不要分段 / 有没有音轨」，能省掉一次盲试的全片扫描，
- * 也就省掉那几张图的 vision token（实测一张 ≈222 token，文字索引另算）。
+ * Why a separate bin: this is the **cheapest step**. Local files take milliseconds; URLs
+ * are resolved but not downloaded. Probing first to decide "9 cells or not / segment or
+ * not / is there an audio track" saves one blind full-video scan, and with it the vision
+ * tokens for those images (~222 tokens each in practice; the text index is billed apart).
  *
  *   node bin/probe.mjs <video-or-url> [--json] [--cookies <cookies.txt>] [--allow-anonymous]
  *
- * 对应工具层的 `video_probe`（src/tools/probe.js）。逻辑一行不抄，直接调同一批函数：
- * 本地走 probeVideo()，链接走 probeUrl()（**只解析直链，不下载**）。
+ * Mirrors the tool layer's `video_probe` (src/tools/probe.js). No logic is copied — it
+ * calls the same functions directly: local goes through probeVideo(), URLs through
+ * probeUrl() (**resolves direct links only, no download**).
  *
- * ⚠️ 这里**没有** `--quality`：probe 不下载，清晰度是下载时才要决定的事。
- * 工具层的 video_probe 也没有这个参数 —— 加了就是个静默无效的开关。
+ * ⚠️ There is deliberately **no `--quality`** here: probe does not download; quality is
+ * decided at download time. The tool layer's video_probe has no such parameter either —
+ * adding one would just be a silently useless switch.
  */
 import { args as parse } from './_args.mjs';
 import { probeVideo } from '../src/storyboard/probe.js';
@@ -25,15 +28,16 @@ const opt = parse(process.argv.slice(2), {
 });
 
 if (opt.$unknown.length) {
-  // 与 storyboard 的约定一致：不认识的开关要当场说出来，别静默忽略
-  console.error(`[warn] 未识别的参数：${opt.$unknown.map((k) => '--' + k).join(' ')}（已忽略）`);
+  // Same convention as storyboard: unknown flags must be called out on the spot, never
+  // silently ignored
+  console.error(`[warn] unrecognized flags: ${opt.$unknown.map((k) => '--' + k).join(' ')} (ignored)`);
 }
 
 const input = opt._[0];
 if (!input) {
-  console.error('用法: node bin/probe.mjs <video-or-url> [--json] [--cookies <file>] [--allow-anonymous]');
+  console.error('usage: node bin/probe.mjs <video-or-url> [--json] [--cookies <file>] [--allow-anonymous]');
   console.error('');
-  console.error('  只读容器头：时长 / 分辨率 / 帧率 / 有无音轨 / 链接的标题与格式。不上传、不出图、不下载。');
+  console.error('  Reads the container header only: duration / resolution / fps / audio track presence / title and formats of a URL. No upload, no rendering, no download.');
   process.exit(1);
 }
 
@@ -52,17 +56,18 @@ try {
   }
 
   if (opt.json) {
-    // --json 给脚本/管道用：字段名与工具层返回的一致，方便对拍
+    // --json is for scripts/pipes: field names match the tool layer's return value, for easy comparison
     console.log(JSON.stringify({ ...info, remote }, null, 2));
   } else {
-    // formatRemoteProbe 是同步函数，await 无害但也别让人以为它是异步的
+    // formatRemoteProbe is synchronous; the await is harmless but don't mistake it for async
     console.log(remote ? formatRemoteProbe(info) : await formatProbe(info));
   }
 } catch (e) {
-  // 报错只打一句人话 + 原始信息，不打整段栈（CLI 场景他自己会看命令行）
-  console.error(`probe 失败：${e?.message || e}`);
+  // Errors print one plain sentence plus the raw message, never a full stack (in a CLI
+  // context users can rerun and read the command line)
+  console.error(`probe failed: ${e?.message || e}`);
   if (!isHttpUrl(input)) {
-    console.error('  本地文件的话，先确认路径存在、并且 ffmpeg 能读（`ffmpeg -i <file>` 能看到时长）。');
+    console.error('  For a local file, first make sure the path exists and ffmpeg can read it (`ffmpeg -i <file>` should show a duration).');
   }
   process.exit(1);
 }

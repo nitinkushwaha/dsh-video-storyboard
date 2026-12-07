@@ -1,21 +1,21 @@
 /**
- * transcript-pass.js — "这一段的字从哪来"，从 pipeline 里抽出来的**一次独立调用**。
+ * transcript-pass.js — "where the words for a segment come from", split out of pipeline as one standalone call.
  *
- * 为什么单独成文件：它有两个完全不同的调用方。
+ * Why its own file: it has two completely different callers.
  *
- *   1. `runStoryboard`（pipeline.js）：照旧，转写和扫描并行，最后一起用；
- *   2. 陪看的**字幕轨**（dsh-watch-together）：只要字，不要图。
- *      字幕的生产速度是画面的 10 倍以上（实测 ASR RTF 0.019），所以它可以先跑，
- *      跑到"未来五分钟"就停 —— 用户下一次提问时，模型手上已经有一整段台词了。
+ *   1. `runStoryboard` (pipeline.js): as before, transcript and scan run in parallel and are consumed together;
+ *   2. the watch-together **subtitle track** (dsh-watch-together): wants words only, no images.
+ *      Subtitles are produced 10x+ faster than frames (measured ASR RTF 0.019), so this track can run ahead
+ *      and stop at "five minutes into the future" — by the user's next question, the model already holds a full stretch of dialogue.
  *
- * 抽出来的只有"决定用哪一路"，取哪几个字的判断一条都没改（四条优先级：
- * 显式 transcriptFile > 站点 CC 字幕 > 内嵌字幕轨 > 本地 ASR）。
+ * Only "which source to use" was extracted; not one segment-slicing judgment changed (four-level priority:
+ * explicit transcriptFile > site CC subtitles > embedded subtitle track > local ASR).
  *
- * ## 为什么 `prefetchTranscript` 要自己 resolve 一遍输入
+ * ## Why `prefetchTranscript` resolves the input itself
  *
- * 陪看手里可能是一个页面 URL。转写要读音频，所以必须先把媒体落到本地 —— 走的是
- * 同一个 `resolveInput`（下载缓存按 mediaKey 复用）。第一次由画面轨下载、字幕轨直接命中，
- * 不会重复下载：陪看的第一段一定在起钟之前就建好了。
+ * Watch-together may hold nothing but a page URL. Transcription reads audio, so the media must land locally first — via
+ * the same `resolveInput` (download cache reused by mediaKey). The frame track downloads first, the subtitle track hits that cache,
+ * so nothing is downloaded twice: watch-together's first segment is always ready before its clock starts.
  */
 
 import {
@@ -31,23 +31,23 @@ import { fetchRemoteSubtitles } from './subtitles.js';
 import { loadTranscriptFile } from './transcript-file.js';
 import { cachedTranscript, rememberTranscript } from './transcript-cache.js';
 
-/** 预取时多要 10 秒：段边界常落在句子中间，宽一点让"完整覆盖"判据吸收掉 */
+/** Prefetch asks for 10 extra seconds: segment boundaries often land mid-sentence; the wider span lets the "full coverage" test absorb them */
 const PREFETCH_TAIL_SEC = 10;
 
 const cutRange = (segments, from, to) => (Array.isArray(segments) ? segments : [])
   .filter((s) => Number(s.to) > from && Number(s.from) < to);
 
 /**
- * 站点字幕没拿到、又不会跑 ASR 时，`source` 该写什么（纯函数，好测）。
+ * What `source` should say when site subtitles weren't fetched and ASR won't run either (pure function, easy to test).
  *
- * `no-key` 的含义是"**没尝试**"（没配 ASR）。而 `no-ytdlp` / `failed` 是"**尝试了、但抓字幕
- * 这一步坏了**"—— 两者对用户是完全相反的动作：一个去配听音服务，一个去修 yt-dlp。
- * 以前它们长得一模一样，只能靠猜（issue #86）。
+ * `no-key` means "**not attempted**" (ASR not configured). By contrast, `no-ytdlp` / `failed` mean "**attempted, but the
+ * subtitle-fetch step broke**" — they demand opposite user actions: configure a speech service vs repair yt-dlp.
+ * They used to look identical and could only be guessed at (issue #86).
  *
- * `no-subs` 不算坏：那确实是"这条片子没有站点字幕"，写 `no-key` 是对的。
+ * `no-subs` is not a failure: the video genuinely has no site subtitles, so writing `no-key` there is right.
  *
  * @param {{remote?:{ok?:boolean,reason?:string,detail?:string}|null, willTranscribe?:boolean}} o
- * @returns {{source:string, reason?:string, detail?:string}|null} `null` = 交给 ASR，别下结论
+ * @returns {{source:string, reason?:string, detail?:string}|null} `null` = leave it to ASR, don't conclude yet
  */
 export function subtitleMissSource({ remote = null, willTranscribe = false } = {}) {
   if (willTranscribe) return null;
@@ -63,38 +63,38 @@ export function subtitleMissSource({ remote = null, willTranscribe = false } = {
 }
 
 /**
- * **站点字幕是不是这条片子的**（issue #99）。
+ * **Are the site subtitles actually from this video** (issue #99).
  *
- * ## 为什么需要这道闸
+ * ## Why this gate exists
  *
- * 报告人实拍：137 秒的片子，`x/player/wbi/v2` 报了一条 `ai-zh` 轨，取回来的却是
- * 229 条、止于 421 秒的**手机评测**字幕（另一次是 20 条 / 51 秒的完全无关内容）。
- * 而清单里写着 `transcript-model="site-cc:ai-zh"`，看起来一切正常 —— 模型于是照着
- * **别人的台词**讲这条片子。
+ * Reporter's real case: a 137-second video where `x/player/wbi/v2` advertised an `ai-zh` track, but what came back
+ * was 229 lines of **phone-review** subtitles ending at 421s (another time: 20 lines / 51s of entirely unrelated content).
+ * The manifest said `transcript-model="site-cc:ai-zh"` and everything looked fine — so the model narrated
+ * this video off **someone else's lines**.
  *
- * 静默的错误数据比"没有字幕"危险得多：后者会让人去配 ASR，前者只会让人抄错。
+ * Silently wrong data is far more dangerous than "no subtitles": the latter sends people off to configure ASR, the former just has them copy the wrong thing.
  *
- * ## 判据只用时长和条数，不做内容匹配
+ * ## Criteria use only duration and line count, never content matching
  *
- * 时长和线密度是最硬的量：137 秒的片子不可能有 421 秒的字幕；一段 683 秒的片子
- * 只给 5 句（平均两分钟一句）也不可能是正常字幕轨。片名/关键词匹配是**猜**
- * —— 片名和台词本来可以毫无字面关系，误伤比漏判更糟。
+ * Duration and line density are the hardest signals: a 137s video cannot carry 421s of subtitles; a 683s video
+ * yielding only 5 lines (one every two minutes on average) cannot be a normal subtitle track either. Title/keyword matching is **guessing**
+ * — a title and its dialogue may share no literal relation at all, so false positives hurt more than misses.
  *
- * ## 三档，不是一刀切（#99 追评）
+ * ## Three tiers, not one blunt rule (#99 follow-up)
  *
- * | 档 | 判据 | 处置 |
+ * | Tier | Criteria | Action |
  * |---|---|---|
- * | `wrong`（硬拒） | 止于 >1.3×片长，或 片长≥180s 且 平均 >60s 才一句 | 不采用，换 URL 重试，仍不行就退回内嵌轨/ASR |
- * | `suspect`（软提示） | 止于 <0.5×片长，或 平均 >30s 才一句 | **采用但明说**"很可能不完整"，不替用户做拒绝 |
- * | 干净 | 其余 | 正常采用 |
+ * | `wrong` (hard reject) | ends past >1.3x runtime, or runtime≥180s and on average >60s per line | don't use it; retry with a new URL, then fall back to embedded track/ASR |
+ * | `suspect` (soft flag) | ends before <0.5x runtime, or on average >30s per line | **use it but say so** — "may well be incomplete"; don't reject on the user's behalf |
+ * | clean | everything else | use normally |
  *
- * 为什么 `suspect` 不拒：覆盖率低有正当情形（只有片头有人说话、正片无对白），
- * 拒掉它等于把真的字幕换成 ASR，还可能写出一句"这不是本片台词"的假话。密度低于
- * 1/60 才硬拒 —— 正常样本是 2–4 秒一句，余量 15 倍以上；报告人那条 5 句/683 秒
- * 是 1/136。
+ * Why `suspect` isn't rejected: low coverage has legitimate causes (only the intro has speech, the film itself has no dialogue);
+ * rejecting it swaps real subtitles for ASR and may even produce a false claim that "these aren't this video's lines". Density
+ * below 1/60 is required for a hard reject — the normal sample is one line every 2–4s, over 15x margin; the reporter's case of 5 lines / 683s
+ * is 1/136.
  *
  * @param {Array<{to?:number}>} segments
- * @param {number} duration 本片时长（秒）。`0` / 未知 → **不判断**（宁可放行，不做无根据的拒绝）
+ * @param {number} duration this video's runtime (seconds). `0` / unknown → **no judgment** (prefer letting it through over an unfounded rejection)
  * @param {{tolerance?:number, minCoverage?:number, sparseDensity?:number,
  *   brokenDensity?:number, densityFloorSec?:number}} [o]
  * @returns {{ok:boolean, judged:boolean, wrong:boolean, suspect:boolean,
@@ -131,7 +131,7 @@ export function siteSubtitlesBelong(segments, duration, {
   const density = list.length / dur;
   const reasons = [];
   if (ratio > tolerance) reasons.push('overrun');
-  // 只有长片才用密度下界：几十秒的片段里"一条都没有"很正常，不该当坏数据
+  // The density floor applies only to long videos: in a clip lasting tens of seconds, "no line at all" is normal, not bad data
   if (dur >= densityFloorSec && density < brokenDensity) reasons.push('too-sparse');
   const soft = [];
   if (ratio < minCoverage) soft.push('short-coverage');
@@ -152,16 +152,16 @@ export function siteSubtitlesBelong(segments, duration, {
   };
 }
 
-/** 判据的一句话人话（进清单/日志用）。 */
+/** One-line plain-language rendering of the verdict (goes into manifest/log). */
 export function describeSiteVerdict(v) {
   if (!v?.judged) return '';
   const gap = v.density > 0 ? (1 / v.density).toFixed(1) : '∞';
-  return `止于 ${v.lastTo.toFixed(1)}s / 本片 ${v.duration.toFixed(1)}s（${v.ratio.toFixed(2)}x），`
-    + `平均 ${gap}s 一条`;
+  return `ends at ${v.lastTo.toFixed(1)}s / video ${v.duration.toFixed(1)}s (${v.ratio.toFixed(2)}x), `
+    + `avg ${gap}s per line`;
 }
 
 /**
- * 这一窗口的字从哪来（**决定，不扫图、不取帧**）。
+ * Where the words for this window come from (**decides only; no image scan, no frame grab**).
  *
  * @returns {Promise<{transcriptInfo:object|null, textInSilence:number,
  *   asrSeconds:number|null, asrCached:boolean|null, asrLife:object|null}>}
@@ -172,24 +172,24 @@ export async function resolveTranscript({
   winStart = 0, winDur = 0, silences = [],
   ffmpegPath, hotwords, asrKey, asrMaxChunk = 45, cache = true, hostAsr = null,
 }) {
-  // 这次调用到底会不会真的转写：宿主 speechToText / 本机 HTTP 服务 / 云端 key 都算。
-  // 判据必须和实际要走的门同源（见 asr.js 的 canTranscribe），否则清单会和实际行为相反。
+  // Whether this call will actually transcribe: host speechToText / local HTTP service / cloud key all count.
+  // The test must come from the same gate as what actually runs (see canTranscribe in asr.js), or manifest and behavior will contradict each other.
   const willTranscribe = () => Boolean(hostAsr) || canTranscribe(resolveAsrConfig(), asrKey);
   let transcriptInfo = null;
-  // 站点有字幕轨但要登录 —— 清单要说明"现在用的是 ASR，不是这视频没字幕"
+  // Site has a subtitle track but it needs login — the manifest must say "ASR is in use", not "this video has no subtitles"
   let subtitleNeedsLogin = false;
-  /** 站点字幕被判为"不是这条片子的"（issue #99）时的一句人话，进 transcriptInfo 给清单用 */
+  /** Plain-language note for when site subtitles are judged "not from this video" (issue #99); goes into transcriptInfo for the manifest */
   let siteRejectNote = null;
-  /** 站点字幕被判为"可疑但可能是真的"（#99 追评）时的一句人话 —— 采用，但要让模型知道 */
+  /** Plain-language note for when site subtitles are judged "suspect but plausibly real" (#99 follow-up) — used, but the model must know */
   let siteSuspectNote = null;
   let asrSeconds = null;
   let asrCached = null;
   let asrLife = null;
 
   if (transcriptFile) {
-    // 显式给了转写就只用它：不查字幕轨、不跑 ASR。
-    // 接 B 站时这一步最省 —— 字幕本来就有，没必要再识别一遍（10 分钟口播省 60–120 秒）。
-    // 也**不跑幻觉过滤**：那是给 ASR 兜底的，用户递进来的文件按可信处理。
+    // Explicit transcript given: use only it — no subtitle-track lookup, no ASR.
+    // Cheapest path when wiring up Bilibili — the subtitles already exist there, no point re-recognizing them (a 10-min talking head saves 60–120s).
+    // Also **no hallucination filtering**: that exists as a safety net for ASR; a user-supplied file is treated as trusted.
     try {
       const loaded = await loadTranscriptFile(transcriptFile);
       const { segments: fixed, replaced } = applyTermMap(loaded.segments, resolveAsrConfig().terms);
@@ -209,21 +209,21 @@ export async function resolveTranscript({
       };
     }
   } else if (transcript !== 'off' && info.hasAudio) {
-    // **先试站点字幕轨**（B 站 CC）：作者写的文本比 ASR 准，还不烧 CPU。
-    // 以前只看"下载下来的 mp4 里有没有内嵌字幕流"，而 B 站的字幕是单独轨道，
-    // 于是永远判成"没有字幕"，白白退回 ASR。
-    // 站点字幕默认开（准、且省掉一次 ASR）；想省钱/想只走 ASR 时可以显式关：
+    // **Try the site subtitle track first** (Bilibili CC): author-written text beats ASR and burns no CPU.
+    // Previously we only checked "does the downloaded mp4 contain an embedded subtitle stream", but Bilibili keeps subtitles in a separate track,
+    // so we always concluded "no subtitles" and fell back to ASR for nothing.
+    // Site subtitles default on (accurate, and saves one ASR run); turn them off explicitly to save cost / go ASR-only:
     //   fetchOptions: { siteSubtitles: false }
     /**
-     * **站点字幕可能根本不是这条片子的**（issue #99）。取回来先用时长/线密度验一下。
+     * **Site subtitles may not belong to this video at all** (issue #99). Validate by duration/line density as soon as they are fetched.
      *
-     * 判据有两档（见 `siteSubtitlesBelong`）：`wrong` 不采用、退回内嵌轨/ASR；
-     * `suspect` 采用但在清单里明说"很可能不完整"。
+     * Two verdict tiers (see `siteSubtitlesBelong`): `wrong` is rejected, falling back to embedded track/ASR;
+     * `suspect` is used but the manifest states outright "may well be incomplete".
      *
-     * **被拒/可疑就换一条新 URL 再取**（#99 追评）：坏内容绑在具体那条 `auth_key`
-     * URL 上，而 `player/v2` 每次都发新 URL —— 报告人就是靠反复取，第 6 次拿到正确那份。
-     * 所以重试有实际收益，但必须有上限：每次 yt-dlp 约 5 秒，这里最多再来 2 次
-     * （只在这一轨被判可疑时才付这个钱，干净的一份取到就停）。
+     * **On reject/suspect, refetch with a fresh URL** (#99 follow-up): the bad content is tied to that specific `auth_key`
+     * URL, and `player/v2` issues a new one each time — the reporter got the correct copy on the 6th fetch.
+     * So retrying has real value but needs a cap: each yt-dlp run is ~5s, at most 2 extra attempts here
+     * (paid only while this track is suspect; a clean fetch stops immediately).
      */
     const wantSite = Boolean(sourceInfo?.url && fetchOptions?.siteSubtitles !== false);
     const maxAttempts = 1 + Math.max(0, Math.trunc(fetchOptions?.siteSubtitleRetries ?? 2));
@@ -234,14 +234,14 @@ export async function resolveTranscript({
       remote = await fetchRemoteSubtitles({
         url: sourceInfo.url,
         cookies: fetchOptions?.cookies ?? null,
-        // 第 2 次起绕开 memo：否则拿回来的还是缓存里那个错的（`fetchRemoteSubtitles` 的注释）
+        // From the 2nd attempt on, bypass the memo cache: otherwise we'd get back the same wrong cached copy (see `fetchRemoteSubtitles` note)
         refresh: attempt > 0,
       });
       siteAttempts = attempt + 1;
       siteVerdict = remote?.ok ? siteSubtitlesBelong(remote.segments, info?.duration) : null;
-      // 干净、或压根没字幕/环境失败 → 重试没意义，停
+      // Clean verdict, or no site subtitles at all / environment failure → retrying is pointless, stop
       if (!siteVerdict || (!siteVerdict.wrong && !siteVerdict.suspect)) break;
-      // 可疑但不确定的，只多取一次就够了；硬判为别人的，多给一次机会
+      // Suspect but uncertain: one extra fetch suffices; hard-judged as someone else's: grant one more chance
       if (!siteVerdict.wrong && attempt >= 1) break;
     }
     const siteRejected = siteVerdict && siteVerdict.wrong ? siteVerdict : null;
@@ -250,62 +250,62 @@ export async function resolveTranscript({
       ? remote.segments
       : (info.hasSubtitle ? await extractSubtitleTrack({ input, ffmpegPath }) : null);
     if (remote && !remote.ok && remote.reason === 'needs-login') {
-      // 有字幕但要登录：这个事实必须让用户看到，否则会以为"这视频没字幕"
+      // Subtitles exist but need login: the user must see this fact, or they'll assume "this video has no subtitles"
       subtitleNeedsLogin = true;
     }
     if (siteRejected) {
-      // 只在进程日志里留一条：清单里由 format.js 说话（模型才需要看）
-      siteRejectNote = `站点字幕被判为不属于本片：${describeSiteVerdict(siteVerdict)}`
-        + `（判据：${siteRejected.reasons.join('+')}；已换 URL 取 ${siteAttempts} 次，容限 ${siteVerdict.tolerance}x）`;
+      // Leave one line in the process log only; format.js speaks in the manifest (that's what the model reads)
+      siteRejectNote = `Site subtitles judged not to belong to this video: ${describeSiteVerdict(siteVerdict)}`
+        + ` (criteria: ${siteRejected.reasons.join('+')}; refetched with a fresh URL ${siteAttempts} time(s), tolerance ${siteVerdict.tolerance}x)`;
     }
     if (siteSuspect && !siteRejected) {
       /**
-       * **可疑 ≠ 拒**。覆盖率低有正当情形（只有片头有人说话、正片无对白），
-       * 拒掉它等于把真字幕换成 ASR，还可能写出一句"这不是本片台词"的假话。
-       * 但也不能一声不响地当完整台词交出去 —— 所以采用 + 明说。
+       * **Suspect ≠ reject**. Low coverage has legitimate causes (only the intro has speech, the film itself has no dialogue);
+       * rejecting it swaps real subtitles for ASR and may produce a false claim that "these aren't this video's lines".
+       * But handing them over silently as complete dialogue is wrong too — hence: use + say so.
        */
-      siteSuspectNote = `站点字幕可能不完整：${describeSiteVerdict(siteSuspect)}`
-        + `（判据：${siteSuspect.soft.join('+')}；取 ${siteAttempts} 次仍如此）`;
+      siteSuspectNote = `Site subtitles may be incomplete: ${describeSiteVerdict(siteSuspect)}`
+        + ` (criteria: ${siteSuspect.soft.join('+')}; still the same after ${siteAttempts} fetch(es))`;
     }
     /**
-     * **抓字幕这一步自己坏了**（跟"这视频没字幕"是两件事）。
+     * **The subtitle-fetch step itself broke** (a different thing from "this video has no subtitles").
      *
-     * `fetchOnce` 的四种 reason 里，只有 `needs-login` 以前会被单独提示；
-     * `no-ytdlp` / `failed` 全都一路掉到 `no-key`，而 `no-key` 的含义是
-     * "没配 ASR、压根没尝试转写" —— 用户看到它就去配 ASR，方向完全错（issue #86）。
-     * 判定收在 `subtitleMissSource()` 里（纯函数，单测直接咬）。
+     * Of `fetchOnce`'s four reasons, only `needs-login` used to be surfaced separately;
+     * `no-ytdlp` / `failed` all fell through to `no-key`, which means
+     * "ASR not configured, transcription never even attempted" — the user goes off to configure ASR, entirely the wrong direction (issue #86).
+     * The decision now lives in `subtitleMissSource()` (pure function, unit-tested directly).
      */
     if (subtitle) {
       transcriptInfo = {
         segments: subtitle,
         source: 'subtitle',
-        // 站点那份被判为别人的时，这里只剩内嵌轨 —— **不能写成 site-cc**
-        // （否则清单说"这份是站点 AI 字幕"，而它其实是内嵌轨，又是一次静默说谎）
+        // When the site copy was judged someone else's, only the embedded track remains here — **must not be labeled site-cc**
+        // (otherwise the manifest claims "this is the site's AI subtitle" when it is actually embedded — yet another silent lie)
         model: (remote?.ok && !siteRejected) ? `site-cc${remote.lang ? `:${remote.lang}` : ''}` : 'embedded',
       };
     } else if (!willTranscribe()) {
-      // 压根不会转写（云端没配 key）—— 跟"跑了但没听懂"是两码事。
-      // 旧代码走的是 withCache → null 空壳 → asr.empty → 'asr-empty'，清单于是写
-      // "ASR ran and found no speech here"，一个字都没听过却说"这片子没人说话"。
+      // Transcription cannot happen at all (no cloud key configured) — a different thing from "ran but heard nothing".
+      // The old code went withCache → null shell → asr.empty → 'asr-empty', so the manifest said
+      // "ASR ran and found no speech here" — never having heard a single word, it claimed the video has no speech.
       /**
-       * 站点字幕被判为"不是这条片子的"、又没有内嵌轨 —— **这一档必须自己说话**（issue #99）。
-       * 写 `no-key` 会把人引去配 ASR，而配了也解决不了"站点给了别人字幕"这件事。
+       * Site subtitles judged "not from this video", and no embedded track either — **this tier must speak for itself** (issue #99).
+       * Writing `no-key` sends people off to configure ASR, which cannot fix "the site served someone else's subtitles".
        */
       transcriptInfo = siteRejected
         ? { segments: [], source: 'subtitle-mismatch', reason: 'site-subtitles-wrong-video' }
         : { segments: [], ...subtitleMissSource({ remote, willTranscribe: false }) };
     } else {
       try {
-        // 切片调用：单次请求过长会让时间码整体压早（实测 299s 压早 13s）。
-        // 结果按 (文件, 窗口, 后端, 切片长度) 缓存 —— 否则 textOnly 分页每翻一页都要重跑 ASR。
+        // Chunked calls: one overlong request drags the whole set of timecodes earlier (measured: 299s arrived ~13s early).
+        // Results are cached by (file, window, backend, chunk length) — otherwise textOnly pagination re-ran ASR on every page turn.
         //
-        // **后端身份必须和实参同源**（issue #38）：没传 hotwords 时，实际用的是 asr.json 里的值，
-        // 旧键却写 '' —— 改了热词仍命中旧缓存。现在先把 hotwords/language 解析成这一次真正要用的值，
-        // 键和 `transcribeLong()` 的入参都用它。
-        // 前缀 `asr2|` 让旧缓存（以及 transcript-cache 里的旧后端身份）自然作废，不需要用户手清。
+        // **Backend identity must match the actual arguments** (issue #38): when hotwords aren't passed, asr.json's value is what actually runs,
+        // yet the old key wrote '' — changing hotwords still hit stale cache. Now hotwords/language are resolved into the values this run will use,
+        // and both the key and `transcribeLong()`'s arguments take them.
+        // The `asr2|` prefix invalidates old caches (and the old backend identity in transcript-cache) naturally, no manual cleanup needed.
         const asrCfg = resolveAsrConfig();
         const asrHotwords = hotwords !== undefined ? hotwords : asrCfg.hotwords;
-        // 宿主本地 provider 与云端 HTTP 必须使用不同缓存身份，否则会串用彼此的句子。
+        // Host-local provider and cloud HTTP must use different cache identities, or they would borrow each other's sentences.
         const asrBackend = hostAsr
           ? `asr2|host:speechToText|${asrCfg.language}|${asrMaxChunk}`
           : asrBackendId({
@@ -315,24 +315,24 @@ export async function resolveTranscript({
         const asrCacheKey = await cacheKey({
           input, start: winStart, end: winStart + winDur, threshold: asrBackend,
         });
-        // **先看按片缓存**：只要已有一段完整覆盖这个窗口，就直接切出来用。
-        // 这一层和上面的 cacheKey 不重复：那个键含窗口，zoom 到已转写段里的 20 秒会 miss；
-        // 这里存的是绝对时间，覆盖住就给，不再把同一段语音转第二遍。
+        // **Check the per-media cache first**: if a stored stretch fully covers this window, slice it out and use it directly.
+        // This layer does not duplicate the cacheKey above: that key includes the window, so zooming into 20s inside an already-transcribed stretch would miss;
+        // this one stores absolute times — covered means served, never transcribing the same audio twice.
         const covered = cache
           ? await cachedTranscript(input, { from: winStart, to: winStart + winDur, backend: asrBackend })
             .catch(() => null)
           : null;
-        // 本地 ASR 可能要临时拉起（用完就停）—— 只在 asr.json 配了 manage.start 时才托管。
-        // 命中按片缓存时**不拉起**：省一次模型加载，也不会白占几 GB。
+        // Local ASR may need to be spun up temporarily (stopped after use) — managed only when asr.json sets manage.start.
+        // **Not spun up** on a per-media cache hit: saves one model load and keeps GBs of memory free.
         if (!covered && !hostAsr) {
-          // `spawnImpl` 不要在这里传：这个文件从来没导入过 spawn，
-          // 传 `spawnImpl: spawn` 等于每跑一次就 ReferenceError 一次，被下面的 catch 吞成
-          // "asr-failed · spawn is not defined" —— 转写于是永远是空的。默认值在 asr-lifecycle 里。
+          // Do not pass `spawnImpl` here: this file never imports spawn,
+          // so `spawnImpl: spawn` means a ReferenceError on every run, swallowed by the catch below into
+          // "asr-failed · spawn is not defined" — transcripts would stay empty forever. The default lives in asr-lifecycle.
           asrLife = await ensureAsr({ baseUrl: asrCfg.baseUrl, config: asrCfg })
             .catch((e) => { if (process.env.DSH_ASR_DEBUG) console.error('[asr-lifecycle]', e.message); return null; });
         }
-        // 记下 ASR 花了几秒：清单要报"这次转写花了 3 分 12 秒 / 命中缓存 0 秒"。
-        // 只报 CPU 秒数没有意义（用户原话：成本该报成"图数×token + ASR 秒数"）。
+        // Record how many seconds ASR took: the manifest reports "this transcription took 3m12s / cache hit, 0s".
+        // CPU seconds alone are meaningless (user's words: cost should read "image count × tokens + ASR seconds").
         const asrStart = Date.now();
         const asr = covered
           ? { segments: covered.segments, empty: covered.segments.length === 0, cached: true }
@@ -343,29 +343,29 @@ export async function resolveTranscript({
             })
             : transcribeLong({
               input, ffmpegPath, start: winStart, end: winStart + winDur,
-              // apiKey 必须传：否则关掉 ASR 只能靠"没 key"，而本机服务不需要 key
+              // apiKey must be passed: otherwise turning ASR off hinges on "no key", yet a local service needs no key
               silences, maxChunk: asrMaxChunk, apiKey: asrKey,
-              // 显式传解析后的值：不传的话 transcribe 会再解析一次，键和实参可能不是同一份
+              // Pass the resolved values explicitly: otherwise transcribe re-resolves, and key and arguments may diverge
               hotwords: asrHotwords, language: asrCfg.language,
             })), { enabled: cache });
         asrSeconds = covered ? 0 : +((Date.now() - asrStart) / 1000).toFixed(1);
         asrCached = asr?.cached === true;
         if (asr && !covered && cache && asr.segments?.length) {
-          // 落盘成"绝对时间的一段"，下次任何子窗口都能切出来（不用再跑 ASR）
+          // Persist as one "absolute-time stretch" so any future sub-window can be sliced out (no ASR re-run)
           await rememberTranscript(input, {
             from: winStart, to: winStart + winDur, segments: asr.segments, backend: asrBackend,
           }).catch(() => {});
         }
         if (asr) {
-          // 音乐段的幻觉句会命中多个格子、被复制好几遍，先过滤（结果里报出来，不静默丢）
+          // Hallucinated lines from music segments hit several cells and get copied multiple times; filter first (reported in the result, not silently dropped)
           const { kept, dropped } = filterSuspectSegments(asr.segments);
-          // 用户词典校正（确定性替换，替换次数会报出来）
+          // User dictionary correction (deterministic replacements; the replacement count is reported)
           const { segments: fixed, replaced } = applyTermMap(kept, resolveAsrConfig().terms);
           transcriptInfo = {
             ...(replaced > 0 ? { termsFixed: replaced } : {}),
             ...asr,
-            // 空结果（整片纯音乐 / 服务在跑但没听到话）不该自称 asr —— 见 PR #3。
-            // "没配 key 所以没跑" 已经在上面被 willTranscribe() 分流成 no-key，走不到这里。
+            // Empty results (all-music video / service up but nothing heard) must not claim to be asr — see PR #3.
+            // "Didn't run because no key" is already diverted to no-key by willTranscribe() above and never reaches here.
             source: asr.empty || fixed.length === 0 ? 'asr-empty' : 'asr',
             segments: fixed,
             suspect: dropped.length,
@@ -379,7 +379,7 @@ export async function resolveTranscript({
         transcriptInfo = {
           segments: [],
           source: 'asr-failed',
-          // 把真实原因带出来 —— 只写 "ASR call failed" 会让每次故障都得重新猜
+          // Surface the real cause — writing just "ASR call failed" would make every failure a fresh guessing game
           error: `${explainFetchError(error).slice(0, 300)}  [${hostAsr ? 'host speechToText' : describeAsrTarget()}]`,
         };
       }
@@ -387,11 +387,11 @@ export async function resolveTranscript({
   } else if (transcript !== 'off' && !info.hasAudio) {
     transcriptInfo = { segments: [], source: 'no-audio' };
   } else if (transcript === 'off') {
-    // **主动关掉**也要有自己的标签。旧版这里什么都不留，清单于是和"没字幕轨、ASR 没跑成"
-    // 长得一模一样，模型只能猜"这片子是不是没人说话"。
+    // **Deliberately turned off** deserves its own label too. The old version left nothing here, so the manifest looked identical to
+    // "no subtitle track and ASR didn't run", leaving the model to guess whether anyone speaks in this video.
     transcriptInfo = { segments: [], source: 'off' };
   }
-  // 一致性检查：台词落在"被判静音"的区间里 = 两种可能，轻声被吞了，或者 ASR 编的。
+  // Consistency check: dialogue falling inside "judged silent" spans = two possibilities — soft speech got swallowed, or ASR made it up.
   const textInSilence = transcriptInfo?.source === 'asr'
     ? countTextInSilence(transcriptInfo.segments, silences)
     : 0;
@@ -402,14 +402,14 @@ export async function resolveTranscript({
         ...transcriptInfo,
         ...(subtitleNeedsLogin ? { subtitleNeedsLogin: true } : {}),
         /**
-         * 站点字幕被拒这件事**必须跟着结果走**（issue #99）。挂在最后统一加，
-         * 是因为它同时适用于三种结局：用了内嵌轨、走了 ASR、以及什么都没拿到。
-         * 只在其中一处加，另外两条路上这个事实就会蒸发 —— 那就又回到"静默"了。
+         * The site-subtitle rejection **must travel with the result** (issue #99). Attached once at the end,
+         * because it applies to all three outcomes: embedded track used, ASR run, or nothing obtained.
+         * Attached in only one place, the fact would evaporate on the other two paths — back to silence again.
          */
         ...(siteRejectNote ? { siteSubtitleRejected: siteRejectNote } : {}),
         /**
-         * 可疑但采用了的那一档（#99 追评）：只在**确实用的是站点这份**时挂 ——
-         * 退了内嵌轨/ASR 的时候它已经不成立了，挂上去等于说错话。
+         * The suspect-but-used tier (#99 follow-up): attach only when **the site copy is actually the one in use** —
+         * once embedded track/ASR took over, the claim no longer holds and attaching it would misstate things.
          */
         ...(siteSuspectNote && String(transcriptInfo.model ?? '').startsWith('site-cc')
           ? { siteSubtitleSuspect: siteSuspectNote } : {}),
@@ -423,13 +423,13 @@ export async function resolveTranscript({
 }
 
 /**
- * **只转写、不扫图**：陪看的字幕轨用。
+ * **Transcribe only, no image scanning**: for the watch-together subtitle track.
  *
- * 和 `resolveTranscript` 的区别只有两点：
- *   · 自己做一次 `resolveInput`（页面 URL 要先落成本地媒体），并 probe 一次拿 hasAudio；
- *   · 窗口往后多要 10 秒（`PREFETCH_TAIL_SEC`），段边界落在句子中间时也能被"完整覆盖"判据吸收。
+ * Differs from `resolveTranscript` in exactly two ways:
+ *   · does its own `resolveInput` (a page URL must land as local media first), plus one probe for hasAudio;
+ *   · asks 10 extra seconds past the window (`PREFETCH_TAIL_SEC`), so mid-sentence segment boundaries get absorbed by the "full coverage" test.
  *
- * **不写 media/transcript 之外的东西**：不建图、不碰 cells、不占内存里的帧。
+ * **Writes nothing beyond media/transcript**: no graph, no cells touched, no in-memory frames held.
  *
  * @returns {Promise<{ok:boolean, source:string, segments:Array, seconds:number,
  *   reason?:string, cached?:boolean}>}
@@ -445,7 +445,7 @@ export async function prefetchTranscript({
   const t0 = Date.now();
   const done = (r) => ({ ...r, seconds: +((Date.now() - t0) / 1000).toFixed(1) });
 
-  // 1) 站点字幕：有就是秒回，还比 ASR 准
+  // 1) Site subtitles: instant when present, and more accurate than ASR
   if (siteSubtitles && /^https?:/i.test(String(input ?? ''))) {
     const remote = await fetchRemoteSubtitles({ url: input, cookies }).catch(() => null);
     if (remote?.ok && remote.segments?.length) {
@@ -456,17 +456,17 @@ export async function prefetchTranscript({
     }
   }
 
-  // 2) 本地媒体（页面 URL 会在这里下载/复用，和画面轨同一个 mediaKey）
-  // cookies 是 prefetch 的独立参数（站点 CC 已经用了）；下载也要用它，否则登录片在
-  // 这一步退成匿名请求，可能直接失败或拿到低清源。
+  // 2) Local media (a page URL is downloaded/reused here, same mediaKey as the frame track)
+  // cookies is prefetch's own parameter (site CC already used it); the download needs it too, or login-required videos
+  // fall back to anonymous requests at this step, which can fail outright or land a low-res source.
   const fetchOpts = { ...(fetchOptions ?? {}) };
   if (cookies) fetchOpts.cookies = cookies;
   const { path: media } = await resolveInput(input, fetchOpts);
   const info = await probeVideo(media, { ffprobePath });
   if (!info.hasAudio) return done({ ok: false, source: 'no-audio', segments: [], reason: 'no-audio' });
 
-  // 3) 内嵌字幕：和 resolveTranscript 同一级（站点 CC → 内嵌字幕 → 缓存 → ASR）。
-  // 以前这里直接跳去 canTranscribe()，本地带字幕的片子因此在没有 ASR key 时被误报 no-key。
+  // 3) Embedded subtitles: same tier as in resolveTranscript (site CC → embedded subs → cache → ASR).
+  // Previously it jumped straight to canTranscribe(), so videos with embedded subtitles were misreported as no-key when no ASR key was configured.
   if (info.hasSubtitle) {
     const subtitle = await extractSubtitleTrack({ input: media, ffmpegPath }).catch(() => null);
     if (subtitle) {
@@ -490,7 +490,7 @@ export async function prefetchTranscript({
     maxChunk: asrMaxChunk, transcript: 'auto',
     hotwords: hotwords !== undefined ? hotwords : asrCfg.hotwords,
   });
-  // 窗口往后多要 10 秒，存的是**宽的那一段**；之后任何子窗口都能被它覆盖
+  // Ask for 10 extra seconds past the window and store **the wider stretch**; any later sub-window is then covered by it
   const asrTo = end + PREFETCH_TAIL_SEC;
 
   const covered = cache
@@ -501,16 +501,16 @@ export async function prefetchTranscript({
   if (!raw) {
     await ensureAsr({ baseUrl: asrCfg.baseUrl, config: asrCfg }).catch(() => null);
     const key = cache ? await cacheKey({ input: media, start, end: asrTo, threshold: backend }) : null;
-    // **异常必须在这里收住**：调用方（陪看的字幕轨）靠 `ok:false + reason` 决定要不要重试、
-    // 要不要把这一段拉黑。让它往上抛的话，循环只能 `.catch(()=>null)`，失败原因就没了，
-    // 于是一个挂掉的 ASR 服务会被每一拍重新撞一次（"连续失败 3 次拉黑"永远数不到 3）。
+    // **Exceptions must be contained here**: the caller (watch-together subtitle track) uses `ok:false + reason` to decide whether to retry
+    // or blacklist this segment. Let it propagate and the loop can only `.catch(()=>null)`, losing the failure reason,
+    // so a dead ASR service gets rammed again on every tick (the "blacklist after 3 consecutive failures" counter never reaches 3).
     let asr = null;
     let failure = null;
     try {
-      // **总时限**：`transcribe` 里的 AbortSignal 只管单次请求，而"端口能连上、就是不回话"
-      // 会让 fetch 在 socket 上卡很久（实测 bad port 60 s）。字幕轨的全部价值就是"比画面先到"，
-      // 卡 60 秒等于这一轨失效 —— 而且这 60 秒是**每一拍**都要付的。
-      // 超时按"这次没转成"处理：不拉黑、不算错，下一拍还能再试。
+      // **Overall deadline**: the AbortSignal inside `transcribe` only bounds a single request, while "port connects but never answers"
+      // can leave fetch stuck on the socket for a long time (measured: bad port, 60s). The subtitle track's whole value is "arrives before the frames",
+      // so a 60s stall means that track is dead — and those 60s would be paid **on every tick**.
+      // Treat a timeout as "this transcription didn't happen": no blacklisting, not an error; the next tick can retry.
       asr = await withCache(key, () => Promise.race([
         transcribeLong({
           input: media, ffmpegPath, start, end: asrTo,
@@ -536,8 +536,8 @@ export async function prefetchTranscript({
       await rememberTranscript(media, { from: start, to: asrTo, segments: raw, backend }).catch(() => {});
     }
   }
-  // 和 pipeline 同一套后处理：幻觉句过滤 + 用户词典。缓存里存的是**原始**句子，
-  // 所以两条路径读出来之后各过滤一次，结果一致。
+  // Same post-processing as pipeline: hallucination filtering + user dictionary. The cache stores **raw** sentences,
+  // so both paths filter after reading them, and the results agree.
   const { kept } = filterSuspectSegments(raw);
   const { segments: fixed } = applyTermMap(kept, asrCfg.terms);
   const segments = cutRange(fixed, start, end);

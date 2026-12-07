@@ -12,11 +12,11 @@ import { DEFAULT_FFMPEG } from '../src/storyboard/probe.js';
 
 const run = promisify(execFile);
 let hasFfmpeg = false;
-try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* 无 ffmpeg 就跳过 */ }
+try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* skip when ffmpeg is missing */ }
 
 /**
- * 复刻宿主的 `validateWave()`（dsh-experimental-speech-to-text/lib/types/wave.js）。
- * 这些断言就是那道门 —— 只要它绿，宿主那边就不会再报
+ * Recreates the host's `validateWave()` (dsh-experimental-speech-to-text/lib/types/wave.js).
+ * These assertions are that gate — as long as they stay green, the host never again throws
  * "Audio must be a canonical 16 kHz mono PCM16 WAV recording"。
  */
 function canonicalWavProblem(a, maxSeconds = 60) {
@@ -35,10 +35,10 @@ function canonicalWavProblem(a, maxSeconds = 60) {
   return null;
 }
 
-test('canonicalizeWav：管道头（0xFFFFFFFF + LIST/INFO）改成 44 字节 canonical', () => {
-  // 复刻 `ffmpeg … -f wav -` 的实际输出：RIFF/data 长度都是 0xFFFFFFFF，中间夹一个 LIST/INFO
+test('canonicalizeWav: piped header (0xFFFFFFFF + LIST/INFO) becomes a 44-byte canonical WAV', () => {
+  // recreates actual `ffmpeg … -f wav -` output: RIFF/data sizes are 0xFFFFFFFF with a LIST/INFO wedged in between
   const pcm = Buffer.alloc(3200, 7);
-  const info = Buffer.from('INFOISFT\r\0\0\0Lavf61.100', 'latin1');   // 20 字节
+  const info = Buffer.from('INFOISFT\r\0\0\0Lavf61.100', 'latin1');   // 20 bytes
   const piped = Buffer.alloc(12 + 24 + 8 + info.length + 8 + pcm.length);
   let p = 0;
   const chunk = (id, body) => {
@@ -57,33 +57,33 @@ test('canonicalizeWav：管道头（0xFFFFFFFF + LIST/INFO）改成 44 字节 ca
   fmt.writeUInt16LE(2, 12); fmt.writeUInt16LE(16, 14);
   chunk('fmt ', fmt);
   chunk('LIST', info);
-  // data：长度字段故意写 0xFFFFFFFF，模拟流式无法回填
+  // data: the size field is deliberately 0xFFFFFFFF, mimicking a stream that cannot backfill
   piped.write('data', p, 'latin1'); p += 4;
   piped.writeUInt32LE(0xFFFFFFFF, p); p += 4;
   pcm.copy(piped, p);
 
-  assert.notEqual(canonicalWavProblem(piped), null, '管道原样必须过不了宿主校验（这就是那个 bug）');
+  assert.notEqual(canonicalWavProblem(piped), null, 'the raw pipe must fail host validation (that is the bug)');
   const fixed = canonicalizeWav(piped);
-  assert.equal(canonicalWavProblem(fixed), null, '改写后必须原样通过宿主的 validateWave');
-  assert.deepEqual(fixed.subarray(44), pcm, '音频数据一个字节都不能动');
+  assert.equal(canonicalWavProblem(fixed), null, 'after rewriting it must pass the host\'s validateWave unchanged');
+  assert.deepEqual(fixed.subarray(44), pcm, 'not a single audio byte may change');
 });
 
-test('canonicalizeWav：不是 WAV 就明确报错，不静默放行', () => {
+test('canonicalizeWav: non-WAV input fails loudly, never silently passes', () => {
   assert.throws(() => canonicalizeWav(Buffer.alloc(100, 1)), /not a RIFF\/WAVE/);
 });
 
-test('没有宿主 speechToText 时返回 null', () => {
+test('returns null when the host has no speechToText', () => {
   assert.equal(hostSpeechToText(null), null);
   assert.equal(hostSpeechToText({ get: () => undefined }), null);
   assert.equal(hostSpeechToText({ get: () => ({}) }), null);
 });
 
-test('有 resolve/transcribe 的宿主服务才启用', () => {
+test('enabled only for a host service with resolve/transcribe', () => {
   const service = { resolve() {}, transcribe() {} };
   assert.equal(typeof hostSpeechToText({ get: (name) => name === 'speechToText' ? service : null }), 'function');
 });
 
-test('resolveTranscript：有 hostAsr 时优先本地，不再要求 ASR key', async () => {
+test('resolveTranscript: prefers local via hostAsr, no longer requires an ASR key', async () => {
   let called = null;
   const hostAsr = async (opts) => {
     called = opts;
@@ -102,7 +102,7 @@ test('resolveTranscript：有 hostAsr 时优先本地，不再要求 ASR key', a
     cache: false,
     hostAsr,
   });
-  assert.ok(called, 'hostAsr 必须被调用');
+  assert.ok(called, 'hostAsr must be called');
   assert.equal(called.start, 0);
   assert.equal(called.end, 5);
   assert.equal(r.transcriptInfo.source, 'asr');
@@ -110,7 +110,7 @@ test('resolveTranscript：有 hostAsr 时优先本地，不再要求 ASR key', a
   assert.equal(r.transcriptInfo.segments[0].text, '本地转写成功');
 });
 
-test('hostSpeechToText：切出 16k WAV，并把服务文本按窗口返回', async (t) => {
+test('hostSpeechToText: slices 16k WAV and returns the service text per window', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'host-asr-'));
   const media = join(dir, 'with-audio.mp4');
@@ -136,11 +136,12 @@ test('hostSpeechToText：切出 16k WAV，并把服务文本按窗口返回', as
   try {
     const bridge = hostSpeechToText({ get: (name) => name === 'speechToText' ? service : null });
     const r = await bridge({ input: media, start: 1, end: 4, ffmpegPath: DEFAULT_FFMPEG });
-    assert.equal(seen.length, 1, '一个窗口应调用一次宿主 transcribe');
-    assert.ok(seen[0].bytes > 1024, '要交出真正的 WAV 字节');
-    // 这一条是回归网：0.6.2 之前交出去的是管道 WAV，宿主三条校验全灭、只报 asr-failed
-    assert.equal(seen[0].problem, null, `交给宿主的必须是 canonical WAV：${seen[0].problem}`);
-    assert.equal(seen[0].signal, true, '必须给宿主 transcribe 一个 AbortSignal');
+    assert.equal(seen.length, 1, 'one window means exactly one host transcribe call');
+    assert.ok(seen[0].bytes > 1024, 'real WAV bytes must be handed over');
+    // regression net: before 0.6.2 the raw pipe WAV was handed over, all three host checks
+    // failed, and it only reported asr-failed
+    assert.equal(seen[0].problem, null, `what reaches the host must be a canonical WAV: ${seen[0].problem}`);
+    assert.equal(seen[0].signal, true, 'the host transcribe must receive an AbortSignal');
     assert.deepEqual(r.segments.map((s) => [s.from, s.to, s.text]), [[1, 4, '本地一句话']]);
   } finally {
     await rm(dir, { recursive: true, force: true });

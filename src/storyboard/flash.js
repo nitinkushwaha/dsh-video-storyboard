@@ -1,38 +1,43 @@
 /**
- * flash.js — 给每个切点**打标签**，不删除任何一个。
+ * flash.js — **labels** every cut point; removes none of them.
  *
- * 为什么是"打标签"不是"过滤"：删掉误检会让这段在插件眼里变成"完全静止的连续镜头"，
- * 反而丢了「这里一直在动」的信息。实测三个一镜到底的素材（体积雾/瀑布/手持），
- * 误报的切点删不删对分格影响很小，但**留着它们**能让密度曲线知道"这附近有变化"。
+ * Why "label" and not "filter": deleting false positives would make these spans look like
+ * perfectly static continuous shots to the plugin, losing the "something is always moving
+ * here" information. Measured on three one-take shots (volumetric fog / waterfall /
+ * handheld): whether or not false-positive cuts are removed barely affects the sheet, but
+ * **keeping them** lets the density curve know "there is change around here".
  *
- * 所以这里的产出是 `{...cut, type, evidence}`：
- *   flash    亮度脉冲（闪电、闪白）—— 画面没换，只是亮了一下
- *   white    白闪**转场** —— 闪完画面换了，这是真剪辑
- *   black    黑场转场
- *   hardcut  硬切 —— 一帧完成
- *   dissolve 溶解 —— 摊在好几帧
- *   motion   疑似运动 —— 前后都不安静，这个"切点"可能压根不是切点
+ * So this module's output is `{...cut, type, evidence}`:
+ *   flash    luminance pulse (lightning, white flash) — picture unchanged, just got brighter
+ *   white    white-flash **transition** — the picture changes after the flash; a real edit
+ *   black    fade-to-black transition
+ *   hardcut  hard cut — done in one frame
+ *   dissolve dissolve — spread over several frames
+ *   motion   suspected motion — both sides are non-quiet; this "cut" may not be a cut at all
  *
- * 判据（三条 AND，缺一不可，理由见 docs/看视频插件-闪光误判-方案.md）：
- *   pulse > PULSE_MIN   整帧亮度确实冲高过
- *   nv    < NV_MAX      冲高之后**回到了原样**（净位移极小）
- *   corr  > CORR_MIN    而且**结构没变**（只是变亮，不是换了画面）
+ * Criteria (three ANDed conditions, all required; rationale in
+ * docs/看视频插件-闪光误判-方案.md):
+ *   pulse > PULSE_MIN   whole-frame luminance really did spike
+ *   nv    < NV_MAX      after the spike it **returned to normal** (net displacement tiny)
+ *   corr  > CORR_MIN    and the **structure is unchanged** (just brighter, not a new picture)
  *
- * 真实素材实测：闪电 pulse=151/nv=3.9/corr=0.996；真切点 pulse=36/nv=72.7/corr=0.49。
- * 白闪转场 nv 大（画面换了）所以不会被误判成 flash。
+ * Real-footage measurements: lightning pulse=151/nv=3.9/corr=0.996; true cut
+ * pulse=36/nv=72.7/corr=0.49.
+ * White-flash transitions have large nv (picture changed) so they won't be mislabeled
+ * as flash.
  */
 
 import { FP_W, FP_H } from './scan.js';
 
-/** 亮度脉冲下限：真实弱闪电实测 30，真切点最高 36（靠 nv 挡住，不靠这条） */
+/** Luminance pulse lower bound: real faint lightning measured 30; true cuts top out at 36 (nv is what gates them, not this) */
 export const PULSE_MIN = 20;
-/** 净位移上限：闪电 1.3–3.9（真实素材），真切点 72.7–74.8。阈值 8 落在中间，余量 20 倍 */
+/** Net displacement upper bound: lightning 1.3–3.9 (real footage), true cuts 72.7–74.8. Threshold 8 sits in the middle, 20× headroom */
 export const NV_MAX = 8;
-/** 结构相关度下限：闪电 0.996–0.999，真切 0.49–0.50 */
+/** Structure correlation lower bound: lightning 0.996–0.999, true cuts 0.49–0.50 */
 export const CORR_MIN = 0.85;
-/** 窗口半宽（秒）。不写死帧数：6fps 素材上 6 帧是 1 秒，早就不是"闪一下"了 */
+/** Window half-width (seconds). Not hardcoded in frames: on 6fps footage 6 frames is 1 second, long past "a brief flash" */
 export const DELTA_SEC = 0.24;
-/** 全局平移补偿的搜索半径（16×9 指纹上的格数） */
+/** Search radius for global shift compensation (cells on the 16×9 fingerprint) */
 export const DX_RANGE = 8;
 
 const mean = (arr, from = 0, to = arr.length) => {
@@ -57,7 +62,7 @@ function shiftFp(a, dx) {
   return out;
 }
 
-/** 结构相关度：各自去均值、除以标准差后的余弦相似度（对整帧提亮免疫） */
+/** Structure correlation: cosine similarity after de-meaning and dividing by std each (immune to whole-frame brightening) */
 function structCorr(a, b) {
   const ma = mean(a);
   const mb = mean(b);
@@ -76,10 +81,10 @@ function structCorr(a, b) {
 }
 
 /**
- * 单个切点处的证据。
+ * Evidence gathered at a single cut point.
  *
  * @param {{prints:Uint8Array[], means:number[], t:number, fps:number, deltaSec?:number}} opts
- *   t：切点时刻（秒）；prints/means 的下标是帧号
+ *   t: cut time (seconds); prints/means are indexed by frame number
  */
 export function flashEvidence({ prints, means, t, fps, deltaSec = DELTA_SEC, scores }) {
   const delta = Math.max(1, Math.round(deltaSec * fps));
@@ -88,7 +93,7 @@ export function flashEvidence({ prints, means, t, fps, deltaSec = DELTA_SEC, sco
   const hi = Math.min(prints.length - 1, center + delta);
   if (hi <= lo) return null;
 
-  // ① 亮度脉冲：相对两端基线的最大正向偏离
+  // ① luminance pulse: max positive deviation from the two-end baseline
   const base = (means[lo] + means[hi]) / 2;
   let pulse = 0;
   let minV = 255;
@@ -99,7 +104,7 @@ export function flashEvidence({ prints, means, t, fps, deltaSec = DELTA_SEC, sco
     maxV = Math.max(maxV, means[i]);
   }
 
-  // ② 净位移：先做全局平移补偿，再取残差（挡快速甩镜）
+  // ② net displacement: global shift compensation first, then residual (blocks fast whip pans)
   let nv = Infinity;
   let dx = 0;
   let shifted = prints[lo];
@@ -109,14 +114,14 @@ export function flashEvidence({ prints, means, t, fps, deltaSec = DELTA_SEC, sco
     if (v < nv) { nv = v; dx = k; shifted = s; }
   }
 
-  // ③ 结构相关度（用补偿后的那一对帧，和 nv 同一个对齐点）
+  // ③ structure correlation (uses the shift-compensated frame pair, same alignment as nv)
   const corr = structCorr(shifted, prints[hi]);
 
-  // ④ 过渡集中度：窗口内的分数是不是集中在少数几帧（硬切高、溶解低）
+  // ④ transition concentration: are the scores within the window concentrated in a few frames (high for hard cuts, low for dissolves)
   let conc = 0;
   if (Array.isArray(scores) && scores.length) {
     const seg = [];
-    // scores 的第 i 项是「第 i 帧相对第 i-1 帧」的分数，所以下标要减一
+    // scores[i] is the score of "frame i relative to frame i-1", so the index shifts down by one
     for (let i = lo; i <= hi; i++) {
       const s = scores[i - 1];
       if (Number.isFinite(s)) seg.push(s);
@@ -139,20 +144,22 @@ export function flashEvidence({ prints, means, t, fps, deltaSec = DELTA_SEC, sco
 }
 
 /**
- * 给一批切点打标签。**不删除任何一个**，只补 `type` 和 `evidence`。
+ * Label a batch of cut points. **Removes none of them**; only fills in `type` and `evidence`.
  *
- * 护栏（防止把一镜到底的素材全判成 flash）：只有"前后 2δ 内没有真切锚点"的切点
- * 才允许判 flash —— 一段连续闪光里每一刀都会满足判据，但那不是"误检"，是这段本身在闪。
- * 反过来，如果附近有真切锚点（nv 大），说明画面真的换了，这一刀不该被压成 flash。
+ * Guardrail (prevents judging a whole one-take shot as flash): only cut points with "no
+ * real-cut anchor within 2δ on either side" may be labeled flash — inside a stretch of
+ * continuous flashing every cut satisfies the criteria, but that is not "false detection",
+ * the shot itself is flashing. Conversely, a nearby real-cut anchor (large nv) means the
+ * picture really changed, so such a cut must not be flattened into flash.
  *
  * @param {Array<{t:number}>} cuts
  * @param {{prints?:Uint8Array[], means?:number[], fps?:number, scores?:number[]}} data
- * @returns {Array<object>} 新数组，元素是 {...cut, type, evidence}
+ * @returns {Array<object>} new array, elements are {...cut, type, evidence}
  */
 export function tagCuts(cuts, { prints, means, fps = 25, scores } = {}) {
   if (!Array.isArray(cuts)) return [];
   if (!Array.isArray(prints) || !Array.isArray(means) || prints.length === 0) {
-    // 没有逐帧数据（例如复用缓存）：保持原样，只补一个中性标签
+    // No per-frame data (e.g. reusing cache): keep as-is, just attach a neutral label
     return cuts.map((c) => ({ ...c, type: null, evidence: null }));
   }
 
@@ -165,10 +172,12 @@ export function tagCuts(cuts, { prints, means, fps = 25, scores } = {}) {
   for (const r of rows) {
     const ev = r.evidence;
     if (!ev) { r.type = 'unknown'; continue; }
-    // **不再加"附近有没有真切锚点"的护栏**：早先的版本要求「前后 2δ 内没有真切点」
-    // 才允许判 flash，实测会把"闪一下紧接着真剪辑"这种正常素材也挡掉（两个切点隔 0.4s，
-    // 比 2δ=0.48s 还近）。既然现在只打标签、不删切点，标签错的代价只是表述不准，
-    // 而漏标会让模型误以为"这里没有闪"。所以直接按证据说话。
+    // **No "real-cut anchor nearby" guardrail anymore**: an earlier version required "no real
+    // cut within 2δ on either side" before flash was allowed, and in practice that blocked
+    // normal footage like "a flash immediately followed by a real edit" (two cuts 0.4s
+    // apart, closer than 2δ=0.48s). Since we now only label and never delete cuts, a wrong
+    // label costs only imprecise wording, while a missing flash label would make the model
+    // believe "there was no flash here". So follow the evidence directly.
     if (ev.isFlash) r.type = 'flash';
     else if (ev.minV < 12) r.type = 'black';
     else if (ev.maxV > 245 && ev.nv > 10) r.type = 'white';

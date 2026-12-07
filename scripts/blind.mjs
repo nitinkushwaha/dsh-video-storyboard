@@ -1,7 +1,9 @@
 /**
- * blind.mjs — 编号盲测：标签从固定池里随机取、随机分配，脚本**不打印答案**。
- * 用法：node scripts/blind.mjs <N> <scale> <seed>
- *   产出 out-packed/blind-<scale>.png 与 blind-<scale>.truth.json（答案，读图后再看）
+ * blind.mjs — numbered blind test: labels are drawn randomly from a fixed pool and assigned
+ * at random; the script **does not print the answers**.
+ * Usage: node scripts/blind.mjs <N> <scale> <seed>
+ *   Writes out-packed/blind-<scale>.png and blind-<scale>.truth.json (the answers —
+ *   read them only after studying the image)
  */
 
 import { spawnSync } from 'node:child_process';
@@ -13,7 +15,7 @@ import { BACKGROUND, blit, drawBadge, drawBadgePlain, fillRect } from '../src/st
 
 const FF = process.env.DSH_FFMPEG_PATH || 'ffmpeg';
 const OUT = join(process.cwd(), 'out-packed');
-const DIR = process.env.DSH_KEYFRAME_DIR || '20.2_关键帧';
+const DIR = process.env.DSH_KEYFRAME_DIR || '20.2_keyframes';
 const ASPECT = 16 / 9;
 
 const N = Number(process.argv[2] || 16);
@@ -30,7 +32,7 @@ function rawOf(file, w, h) {
     '-vf', `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`,
     '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 1 << 28 });
   const need = w * h * 3;
-  if (r.status !== 0 || r.stdout.length < need) throw new Error(`取帧失败 ${file}`);
+  if (r.status !== 0 || r.stdout.length < need) throw new Error(`frame extraction failed for ${file}`);
   return Buffer.from(r.stdout.subarray(0, need));
 }
 
@@ -38,20 +40,20 @@ function encodePng(buf, w, h) {
   const r = spawnSync(FF, ['-hide_banner', '-v', 'error', '-y',
     '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${w}x${h}`, '-i', '-',
     '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-'], { input: buf, maxBuffer: 1 << 28 });
-  if (r.status !== 0) throw new Error('PNG 编码失败');
+  if (r.status !== 0) throw new Error('PNG encoding failed');
   return r.stdout;
 }
 
 function main() {
   mkdirSync(OUT, { recursive: true });
   const r = rng(SEED);
-  // 标签池：13..99 里随机取 N 个不重复的
+  // label pool: draw N unique values at random from 13..99
   const pool = [];
   while (pool.length < N) {
     const v = 13 + Math.floor(r() * 87);
     if (!pool.includes(v)) pool.push(v);
   }
-  // 打乱分配（位置和数值无关）
+  // shuffle the assignment (positions are uncorrelated with values)
   for (let i = pool.length - 1; i > 0; i -= 1) {
     const j = Math.floor(r() * (i + 1));
     [pool[i], pool[j]] = [pool[j], pool[i]];
@@ -101,7 +103,7 @@ function main() {
   const tag = process.env.TIER_LIST ? 'mix' : 'flat';
   writeFileSync(join(OUT, `blind-${SCALE}${tag === 'mix' ? '-m' : ''}.png`), encodePng(buf, W, H));
   writeFileSync(join(OUT, `blind-${SCALE}${tag === 'mix' ? '-m' : ''}.truth.json`), JSON.stringify(pool));
-  console.log(`已出图 blind-${SCALE}.png（${N} 格，scale=${SCALE}，答案另存，未打印）`);
+  console.log(`wrote blind-${SCALE}.png (${N} cells, scale=${SCALE}; answers saved separately, not printed)`);
 }
 
 main();

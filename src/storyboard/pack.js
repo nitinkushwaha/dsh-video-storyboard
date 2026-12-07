@@ -1,63 +1,76 @@
 /**
- * pack.js — 可变尺寸的分镜排布：把 N 个格子按 1/k 档位排进方形画布，最大化占用率。
+ * pack.js — variable-size storyboard packing: lay N cells onto a square canvas at 1/k tiers,
+ * maximizing occupancy.
  *
- * 每格可以不同大小（1/1…1/8，可连续缩放到相邻一档），按行流式排布，
- * 最后一行不满也不会留整格空槽。**帧的时序一格不动**：格子 i 放第 i 帧。
+ * Each cell may take a different size (1/1…1/8, continuously scalable to an adjacent tier), laid out
+ * row by row in a streaming fashion; the last row can end short without wasting whole cell slots.
+ * **Frame timing never moves**: cell i holds frame i.
  *
- * 几何约定（与 Python 原型 pack_squares/ 完全一致）：
- *   - 在**归一化方形容器** [0,1]² 里排方块，格子边长 s 就是"占容器宽度的比例"
- *   - 行高 = 该行最大边长；行内上沿对齐
- *   - 档位 k 的边长 1/k，可缩放到 [1/(k+1), 1/(k-1)]；1/2 不许放大，1 只许缩到 1/2
+ * Geometry conventions (identical to the Python prototype pack_squares/):
+ *   - squares are packed inside a **normalized square container** [0,1]²; a cell's side s is its
+ *     "share of the container width"
+ *   - row height = the largest side in that row; cells align to the row's top edge
+ *   - tier k has side 1/k, scalable within [1/(k+1), 1/(k-1)]; 1/2 never grows, 1 only shrinks to 1/2
  *
- * 换回像素时：格子是正方形 → 直接乘 width/height 就变成 width:height 的矩形。
- * 所以**源画面比例 = 画布比例**时格子不变形；要别的比例就换 width/height 即可。
+ * Back to pixels: cells are squares → multiplying by width/height turns them into width:height
+ * rectangles. So as long as **source aspect = canvas aspect**, cells stay undistorted; any other
+ * ratio is just a different width/height away.
  *
- * ## 为什么竖屏也一样成立（#91 实测）
+ * ## Why portrait works too (measured in #91)
  *
- * 排布全程在**归一化方形**里做，画布比例只在最后一步 `toRects` 乘进去：格子是方形的、
- * 整个方形容器被拉伸成 width:height —— 所有格子被同一个线性变换作用，比例守恒。
- * 所以任意画布比例下：格子的像素比例恒 = 画布比例（= 源画面比例，不变形），
- * 占用率与箱数只由档位序列决定。64 秒 8 帧、档位 1/2×8 的合成素材实测：
+ * Packing happens entirely inside a **normalized square**; the canvas ratio is only multiplied in at
+ * the last step, `toRects`: cells are square and the whole square container is stretched to
+ * width:height — every cell goes through the same linear transform, so aspect ratios are conserved.
+ * Hence at any canvas ratio: each cell's pixel aspect always equals the canvas ratio (= source
+ * aspect, no distortion), and occupancy/bin count depend only on the tier sequence. Measured on
+ * synthetic footage of a 64s clip, 8 frames at tier 1/2 ×8:
  *
- *   16:9 → 798×443，1 张，占用 97.4%，最小格 399×222
- *   9:16 → 420×738，1 张，占用 97.4%，最小格 210×369   ← 只看比例互换
+ *   16:9 → 798×443, 1 bin, 97.4% occupancy, smallest cell 399×222
+ *   9:16 → 420×738, 1 bin, 97.4% occupancy, smallest cell 210×369   ← aspect ratios simply swap
  *
- * 反过来说，**非方形网格在这里不可能**：m 列 × n 行排 9:16 的格子，只有 m=n 时
- * 格子才是 9:16（否则得裁画面）。所以"行流式 + 方形格子"不是偷懒，是唯一不变的解。
- * 真正跟比例有关的是**画布尺寸**（计费网格怎么落），那在 `tiers.fitCanvas` 里。
+ * Conversely, a **non-square grid is impossible here**: laying 9:16 cells out as m columns × n rows
+ * gives 9:16 cells only when m=n (otherwise the frame must be cropped). So "row-streaming + square
+ * cells" is not laziness — it is the only aspect-preserving solution.
+ * What actually depends on aspect ratio is **canvas size** (how the billing grid lands), and that
+ * lives in `tiers.fitCanvas`.
  */
 
 import { DEFAULT_BIN_COST } from './tiers.js';
 
 
-/** 允许"升"的档位（1 和 1/2 一律不许升：它们已经是"满格"了）。 */
+/** Tiers allowed to "grow" (1 and 1/2 never grow: they are already "full-frame"). */
 export const DEFAULT_GROW = Object.freeze([3, 4, 5, 6, 7, 8]);
-/** 高度网格精度：容器宽度分成多少份。840 = lcm(1..8)，让所有档位都是整数。 */
+/** Height-grid precision: how many shares the container width is split into. 840 = lcm(1..8) so every tier stays integral. */
 export const UNIT = 840;
 
 /**
- * 宽高比容差：一行里最宽的格压到 `1/(1+τ)`、最窄格拉到 `1/(1−τ)` 还算"同一个格子"。
+ * Aspect-ratio tolerance: the widest cell in a row may be squeezed to `1/(1+τ)` and the narrowest
+ * stretched to `1/(1−τ)` while still counting as "the same cell".
  *
- * 0.3 是实测定的：混合档位素材上，0.2 → 0.3 张数 -4.7%、0.35 能到 -15%，
- * 而 0.3 时格子最扁是 1.3:1（肉眼几乎看不出）。再往上（0.5 / 0.6）张数还能降，
- * 但格子会扁到 1.5~1.6:1，开始明显走形 —— 那是调用方该自己选的事。
+ * 0.3 was set from measurement: on mixed-tier footage, going 0.2 → 0.3 cuts the bin count by 4.7%
+ * and 0.35 can reach -15%, while at 0.3 the flattest cell is 1.3:1 (barely noticeable to the eye).
+ * Going further (0.5 / 0.6) would cut bins more, but cells flatten to 1.5~1.6:1 and visibly distort —
+ * that trade-off belongs to the caller.
  */
 export const DEFAULT_STRETCH = 0.3;
 
 /**
- * 档位 k 的边长区间（UNIT 单位）。
+ * Side-length interval for tier k (in UNIT units).
  *
- *   k=1  [1/2, 1]     —— 整幅只许缩到一半（两张 1 档正好并排）
- *   k=2  [1/3, 1/2]   —— 只许缩小（1/2 已经是"能看清"的上限）
- *   k≥3  [1/(k+1), 1/(k-1)] —— 相邻一档之间连续取值
+ *   k=1  [1/2, 1]     — the full frame may only shrink to half (two tier-1 cells sit exactly side by side)
+ *   k=2  [1/3, 1/2]   — may only shrink (1/2 is the "still legible" ceiling)
+ *   k≥3  [1/(k+1), 1/(k-1)] — continuous values between adjacent tiers
  */
-/** 自由尺寸（补位帧用）：边长可以在 1/12 ~ 1/1 之间任意取，由排布器决定。 */
+/** Free size (for filler cells): the side may take any value between 1/12 and 1/1, decided by the packer. */
 export const FREE = 0;
 
 export function bounds(k, grow = DEFAULT_GROW) {
-  // FREE 档：没有"档位"这回事，只给物理下限（再小就认不出画面）和上限（整幅）
-  // 下限给得很小：补位帧就是来填缝的，剩多窄就填多窄（1/24 ≈ 33px，再小就认不出画面了）。
-  // 上限锁在 1/2：允许它长到整幅时会被排布器挪去别处占地盘（实测跑掉）。
+  // FREE tier: there is no "tier" here — only a physical floor (smaller and the picture becomes
+  // unreadable) and a ceiling (the whole frame).
+  // The floor is set very small: filler cells exist to plug gaps, filling whatever sliver remains
+  // (1/24 ≈ 33px; any smaller and the picture is unreadable).
+  // The ceiling is capped at 1/2: a free cell allowed to grow full-frame grabs space elsewhere in
+  // the layout (observed in practice).
   if (k === FREE) return [UNIT / 24, UNIT / 2];
   const lo = UNIT / (k + 1);
   const up = k >= 3 && grow.includes(k) ? UNIT / (k - 1) : UNIT / k;
@@ -65,27 +78,31 @@ export function bounds(k, grow = DEFAULT_GROW) {
 }
 
 /**
- * 一行（连续若干格）的候选方案。
- * @param {number[]} tiers 这一行各格的档位
- * @param {number[]} grow 允许升档的档位
- * @param {number} stretch 逐格拉伸系数（只在 `cropX/cropY` 允许的范围内才生效）
- * @param {boolean} fillRows 不填满剩余宽度
- * @param {{cropX:number, cropY:number}} crop 允许的**裁切**预算（占单格的比例）
- * @returns {Array<{c:number, A:number, s:number[]}>} c=行高(UNIT)，A=行内面积，s=各格边长
+ * Candidate layouts for one row (a run of consecutive cells).
+ * @param {number[]} tiers tier of each cell in this row
+ * @param {number[]} grow tiers allowed to grow one step up
+ * @param {number} stretch per-cell stretch factor (only takes effect within the `cropX/cropY` budget)
+ * @param {boolean} fillRows when false, do not force-fill the remaining width
+ * @param {{cropX:number, cropY:number}} crop allowed **cropping** budget (as a fraction of one cell)
+ * @returns {Array<{c:number, A:number, s:number[]}>} c=row height (UNIT), A=in-row area, s=side of each cell
  */
 const ROW_CACHE = new Map();
 const ROW_CACHE_MAX = 20000;
 
 export function rowOptions(tiers, grow = DEFAULT_GROW, stretch = DEFAULT_STRETCH, fillRows = true,
   crop = DEFAULT_CROP) {
-  // **先把 stretch 夹进裁切预算**，再进缓存键：同一个 stretch 配不同预算不是同一份候选。
-  // （这套映射和 see-now 的 pack.js 完全一致 —— 两个包各有一份实现，语义必须一字不差。）
+  // **Clamp stretch into the crop budget first**, then build the cache key: the same stretch with a
+  // different budget is not the same candidate.
+  // (This mapping matches see-now's pack.js exactly — both packages carry their own copy, and the
+  // semantics must stay identical word for word.)
   const st = effectiveStretch(stretch, crop);
-  // **键必须覆盖所有影响结果的参数**（#64）：以前只编码 "stretch > 0.15" 这个布尔，
-  // `grow` 完全没编 —— 于是「允许升档」和「不允许升档」两次调用会命中同一份候选，
-  // 拿到别的情况下算出来的行高（flat 行高直接依赖精确的 stretch 值）。
-  // 顺带：原来的数值键是 `key = key * 9 + tiers[i]` 累乘，60 档时早就越过
-  // Number 的安全整数范围了，碰撞是迟早的事。改成字符串键，正确性优先。
+  // **The key must cover every parameter that affects the result** (#64): it used to encode only
+  // the boolean "stretch > 0.15" and left `grow` out entirely — so a call allowing growth and one
+  // disallowing it hit the same cached candidate and got a row height computed for other settings
+  // (flat row height depends directly on the exact stretch value).
+  // Incidentally: the old numeric key `key = key * 9 + tiers[i]` kept multiplying, and at 60 cells
+  // it blew past Number's safe-integer range long before — collisions were only a matter of time.
+  // Switched to a string key; correctness first.
   const key = `${tiers.join(',')}|${grow.join(',')}|${st}|${fillRows ? 1 : 0}`;
   const hit = ROW_CACHE.get(key);
   if (hit !== undefined) return hit;
@@ -95,25 +112,27 @@ export function rowOptions(tiers, grow = DEFAULT_GROW, stretch = DEFAULT_STRETCH
   return val;
 }
 
-/** 默认：一格都不许裁。拉伸想生效，必须由调用方给出"能裁多少"的预算。 */
+/** Default: no cell may be cropped at all. For stretching to apply, the caller must provide a "how much may be cropped" budget. */
 export const DEFAULT_CROP = Object.freeze({ cropX: 0, cropY: 0 });
 
 /**
- * 裁切预算 → 允许的拉伸系数。
+ * Crop budget → allowed stretch factor.
  *
- * 一格被拉高 `s` 倍，cover 就裁掉 `1 − 1/(1+s)`。所以"最多裁 c"⇔"最多拉 c/(1−c)"：
- * 0.1 → 0.111，0.3 → 0.429。**预算 0 时结果恒为 0**，这就是默认的"一格不裁"。
+ * Stretching a cell `s`× taller means cover-cropping `1 − 1/(1+s)`. So "crop at most c" ⇔ "stretch
+ * at most c/(1−c)": 0.1 → 0.111, 0.3 → 0.429. **A budget of 0 always yields 0** — that is the
+ * default "never crop a cell".
  *
- * 为什么用"换算"而不是"先生成再丢弃超预算的行"：丢弃会让整行作废（连它没超预算的
- * 布局一起没了），于是同样的档位序列在 0.1 预算下反而只能装 7 帧、比不裁（9 帧）还差。
- * 换成先把 stretch 夹小，行还在、只是拉得少 —— 单调、可解释。
+ * Why convert instead of "generate rows, then discard over-budget ones": discarding kills the whole
+ * row (its within-budget layouts included), so with a 0.1 budget the same tier sequence fits only
+ * 7 frames — worse than not cropping at all (9). Clamping stretch up front keeps the row and just
+ * stretches it less — monotonic and explainable.
  */
 export function stretchForCrop(crop) {
   const c = Math.max(0, Math.min(0.9, Math.max(Number(crop?.cropX) || 0, Number(crop?.cropY) || 0)));
   return c / (1 - c);
 }
 
-/** **crop 是硬上限**：不管调用方传多大的 stretch，实际拉伸都不许超过预算。 */
+/** **crop is a hard ceiling**: however large a stretch the caller passes, actual stretching never exceeds the budget. */
 export function effectiveStretch(stretch, crop = DEFAULT_CROP) {
   return Math.max(0, Math.min(Number(stretch) || 0, stretchForCrop(crop)));
 }
@@ -127,14 +146,15 @@ function rowOptionsRaw(tiers, grow, stretch, fillRows = true) {
 
   const out = [];
   if (sum(cs) <= UNIT) out.push({ c: Math.max(...cs), A: sum(cs.map((x) => x * x)), s: cs });
-  // `fillRows=false`：**不强行把这一行填满**。格子按自己的档位尺寸放，剩下多少空多少，
-  // 换行就行（用户要的"从上到下、从左到右"流式排法）。这时只剩"原尺寸"这一个候选。
+  // `fillRows=false`: **do not force this row to fill the width**. Cells keep their tier sizes and
+  // whatever width is left stays empty; just wrap to the next row (the top-to-bottom, left-to-right
+  // streaming layout the user asked for). Only the "original size" candidate remains in this case.
   if (!fillRows) return out;
 
-  // 二分出行高，把矮的往高的拉平，使总宽正好 = UNIT
+  // Binary-search the row height, pulling shorter cells up to it so the total width is exactly UNIT
   let s;
   if (sum(his) < UNIT - 1e-9) {
-    s = his.slice();                        // 全放到最大也填不满
+    s = his.slice();                        // even at max size they cannot fill the width
   } else {
     let a = 0, b = Math.max(...his);
     for (let i = 0; i < 24; i += 1) {
@@ -152,19 +172,21 @@ function rowOptionsRaw(tiers, grow, stretch, fillRows = true) {
     out.push({ c, A, s });
   }
 
-  // 3) **格内拉伸**：同一行里各自纵向拉高到行高（宽高比变化 <= stretch）
-  //    可行条件是"最宽的格 / 最窄的格 <= (1+stretch)²"：
-  //      最宽格被压到 h/w = 1/(1+τ)（正好吃满 τ）
-  //      最窄格被拉到 h/w = (wmax/wmin)/(1+τ)，要 <= 1+τ ⇒ wmax/wmin <= (1+τ)²
-  //    以前写成 (1+τ)/(1−τ)：τ=0.2 时是 1.5 > 1.44，最窄格实际被拉到 1.25（+25%），
-  //    τ=0.3 时更糟，会到 1.43（+43%）—— 比"最多走形 30%"多出一半。
-  //    这是 400 组随机档位压测量到 33.6% 之后收紧的。
+  // 3) **In-row stretch**: each cell is stretched vertically up to the row height (aspect change
+  //    <= stretch). Feasibility condition: "widest cell / narrowest cell <= (1+stretch)²":
+  //      the widest is squeezed to h/w = 1/(1+τ) (exactly exhausting τ)
+  //      the narrowest is stretched to h/w = (wmax/wmin)/(1+τ), which must stay <= 1+τ
+  //      ⇒ wmax/wmin <= (1+τ)²
+  //    It used to be written (1+τ)/(1−τ): at τ=0.2 that is 1.5 > 1.44, and the narrowest cell
+  //    actually got stretched to 1.25 (+25%); at τ=0.3 it reached 1.43 (+43%) — half again more
+  //    than the promised "at most 30% distortion".
+  //    Tightened after fuzzing 400 random tier sequences that measured up to 33.6%.
   if (stretch > 0 && s.length > 1) {
     const wmax = Math.max(...s), wmin = Math.min(...s);
     const lim = (1 + stretch) * (1 + stretch);
     if (wmax <= wmin * lim + 1e-9) {
       const c2 = wmax / (1 + stretch);
-      const A2 = c2 * sum(s);                    // 面积 = 行高 × 本行实占宽度（未满宽就不许虚报）
+      const A2 = c2 * sum(s);                    // area = row height × actually occupied width (never over-report when not full-width)
       if (!out.some((o) => Math.abs(o.c - c2) < 1e-9 && Math.abs(o.A - A2) < 1e-9)) {
         out.push({ c: c2, A: A2, s, flat: true });
       }
@@ -173,7 +195,7 @@ function rowOptionsRaw(tiers, grow, stretch, fillRows = true) {
   return out;
 }
 
-/** 预计算：ropt[i][ln-1] = seq[i..i+ln) 这一行的候选。DP 内层只查表。 */
+/** Precompute: ropt[i][ln-1] = candidates for the row seq[i..i+ln). The DP inner loop only looks up. */
 export function precompute(tiers, grow = DEFAULT_GROW, stretch = DEFAULT_STRETCH, fillRows = true,
   crop = DEFAULT_CROP) {
   const n = tiers.length;
@@ -181,7 +203,7 @@ export function precompute(tiers, grow = DEFAULT_GROW, stretch = DEFAULT_STRETCH
   for (let i = 0; i < n; i += 1) {
     for (let ln = 1; ln <= 8 && i + ln <= n; ln += 1) {
       const opts = rowOptions(tiers.slice(i, i + ln), grow, stretch, fillRows, crop);
-      if (!opts.length) break;                 // 更长只会更宽
+      if (!opts.length) break;                 // a longer row would only be wider
       ropt[i].push(opts);
     }
   }
@@ -189,18 +211,22 @@ export function precompute(tiers, grow = DEFAULT_GROW, stretch = DEFAULT_STRETCH
 }
 
 /**
- * 精确 DP：给定档位序列，求占用率最高的按行排布。
+ * Exact DP: given a tier sequence, find the row-based layout with the highest occupancy.
  *
- * 目标函数是 `Σ面积 − 箱数 × 每箱面积 × binCost`。
- * 那个 binCost 是**箱子本身的代价**：多一张图就多付一份图像的钱（按像素算，见 tiers.imageTokens）。
- * 取值表在 `tiers.BIN_COST`（按策略不同），不传时用 `DEFAULT_BIN_COST` = `standard` 那一档。
- * 这套数仍按旧口径（384/张）调出来，按像素定价重估属于下一步（方案 P3），先别动。
- * 所以两套排布占用率相同时必须选箱数少的。没有它的时候
- * `[1,1]` 会被排成"两张各 100%"，而正确解是"一张里并排两个 1/2"。
+ * The objective is `Σarea − binCount × areaPerBin × binCost`.
+ * That binCost is **the cost of the bin itself**: every extra image costs another image's price
+ * (billed by pixels; see tiers.imageTokens).
+ * Values live in `tiers.BIN_COST` (per strategy); when not passed, `DEFAULT_BIN_COST` = the
+ * `standard` tier applies.
+ * These numbers are still tuned against the old accounting (384/image); re-estimating under
+ * pixel-based pricing is future work (plan P3) — leave them alone for now.
+ * So when two layouts tie on occupancy, the one with fewer bins must win. Without it,
+ * `[1,1]` packs as "two images at 100% each", while the right answer is "two 1/2 side by side in
+ * one image".
  *
  * @returns {{bins:number, fill:number, area:number,
  *            cells:Array<{x:number,y:number,w:number,h:number,t:number,f:number,bin:number}>}}
- *          x/y/w/h 是归一化坐标（0..1，y 相对本张），t=档位，f=实际缩放系数
+ *          x/y/w/h are normalized coordinates (0..1, y relative to this bin), t=tier, f=actual scale factor
  */
 export function solve(tiers, {
   grow = DEFAULT_GROW, mu = 1, stretch = DEFAULT_STRETCH, binCost = DEFAULT_BIN_COST, fillRows = true,
@@ -208,21 +234,22 @@ export function solve(tiers, {
 } = {}) {
   const n = tiers.length;
   if (!n) return { bins: 0, fill: 0, cells: [], area: 0 };
-  // **重建几何和生成候选用同一个 stretch**：只夹一半会造出"DP 以为裁 10%、实际裁 30%"的图。
+  // **Rebuild geometry with the same stretch used to generate candidates**: clamping only one side
+  // produces images where "the DP thinks 10% is cropped while 30% actually is".
   const st = effectiveStretch(stretch, crop);
   const ropt = precompute(tiers, grow, st, fillRows, crop);
-  const CAP = UNIT;                     // 方形容器：行高总和 <= 1
-  const BIN = UNIT * UNIT;              // 每箱面积
-  const CLOSE = BIN * binCost;          // 封箱的真实代价
+  const CAP = UNIT;                     // square container: total row height <= 1
+  const BIN = UNIT * UNIT;              // area of one bin
+  const CLOSE = BIN * binCost;          // the real cost of closing a bin
 
-  /** dp[i] = Map(累计行高 -> [score, areaSum, back]) */
+  /** dp[i] = Map(cumulative row height -> [score, areaSum, back]) */
   const dp = Array.from({ length: n + 1 }, () => new Map());
   dp[0].set(0, [0, 0, null]);
 
   for (let i = 0; i < n; i += 1) {
     const cur = dp[i];
     if (!cur.size) continue;
-    // 就地封箱
+    // close a bin in place
     let bc = -Infinity, bestA = 0, bC = null;
     for (const [C, [v, a]] of cur) {
       const v2 = v - CLOSE;
@@ -255,7 +282,7 @@ export function solve(tiers, {
   const [, aSum] = bestRec;
   let C = bestRec[2];
 
-  // 回溯
+  // backtrack
   const rows = [];
   let i = n;
   while (i > 0) {
@@ -272,35 +299,39 @@ export function solve(tiers, {
   let binH = 0;
   let bin = 0;
   rows.forEach(({ i0, s, flat, c }) => {
-    const rowH = flat ? c : Math.max(...s);          // 拉伸行：统一拉高到行高
+    const rowH = flat ? c : Math.max(...s);          // stretched row: uniformly raised to the row height
     const cN = rowH / UNIT;
     if (binH + cN > 1 + 1e-9) { binH = 0; bin += 1; }
     let x = 0;
     s.forEach((sv, k) => {
       const tier = tiers[i0 + k];
-      // **逐格部分拉伸**：行高不变，每格最多拉到自己 (1+stretch) 倍，
-      // 够不到行高的部分才留空。以前只有"整行 flat / 整行不拉"两档，宽度比超过
-      // (1+τ)/(1−τ) 的行一点空隙都收不回来 —— 混合档位里那种行才是空隙的大头。
-      // 这是**纯后处理**：不改行划分、不改箱数，只把已有的空白填上。
+      // **Per-cell partial stretch**: row height unchanged, each cell may stretch up to
+      // (1+stretch)× its own size, and whatever still falls short of the row height stays empty.
+      // Previously there were only two modes, "whole row flat / whole row unstretched", so rows
+      // whose width ratio exceeded (1+τ)/(1−τ) could not reclaim any gap — and in mixed tiers
+      // those rows are where most of the gaps live.
+      // This is **pure post-processing**: it changes neither row partitioning nor bin count; it
+      // only fills in whitespace that already exists.
       const hh = flat ? rowH : Math.min(rowH, sv * (1 + st));
       cells.push({
         x: x / UNIT,
         y: binH,
         w: sv / UNIT,
         h: hh / UNIT,
-        s: sv / UNIT,                                 // 兼容旧字段
-        stretch: sv / hh,                             // 宽/高（1 = 正方形格）
+        s: sv / UNIT,                                 // legacy field kept for compatibility
+        stretch: sv / hh,                             // width/height (1 = square cell)
         t: tier,
         f: (sv * tier) / UNIT,
-        bin,                                          // 第几张图（0-based）
-        seq: cells.length,                            // 时序（= 帧序号 - 1）
+        bin,                                          // which image (0-based)
+        seq: cells.length,                            // timing (= frame index - 1)
       });
       x += sv;
     });
     binH += cN;
   });
 
-  // 箱数与占用率一律按**重建后的真实几何**算，避免 DP 记账与渲染不一致
+  // Bin count and occupancy are always computed from the **rebuilt real geometry**, so DP
+  // bookkeeping can never disagree with rendering
   const binsReal = cells.length ? Math.max(...cells.map((c) => c.bin)) + 1 : 0;
   const areaReal = cells.reduce((acc, c) => acc + c.w * c.h, 0);
   return {
@@ -309,11 +340,12 @@ export function solve(tiers, {
 }
 
 /**
- * 自动挑档位序列：格子数固定时，枚举"若干大档 + 若干小档"的组合，
- * 取占用率最高的那个（顺序两种都试：大在前 / 小在前）。
- * @param {number} n 格子数
+ * Auto-pick a tier sequence: for a fixed cell count, enumerate combinations of "several large
+ * tiers + several small tiers" and keep the one with the highest occupancy (both orders tried:
+ * large-first / small-first).
+ * @param {number} n number of cells
  * @param {object} [opts]
- * @param {number[]} [opts.tiers] 只在这些档位里挑（默认 2..8）
+ * @param {number[]} [opts.tiers] pick only among these tiers (default 2..8)
  */
 export function bestPlan(n, { grow = DEFAULT_GROW, tiers = [2, 3, 4, 5, 6, 7, 8] } = {}) {
   let best = null;
@@ -321,9 +353,9 @@ export function bestPlan(n, { grow = DEFAULT_GROW, tiers = [2, 3, 4, 5, 6, 7, 8]
     const plan = solve(seq, { grow });
     if (!best || plan.fill > best.fill + 1e-12) best = { ...plan, seq, tag };
   };
-  // 1) 全同档
+  // 1) all cells in the same tier
   for (const k of tiers) push(new Array(n).fill(k), `all-1/${k}`);
-  // 2) 两个相邻档混排（大在前 / 小在前）
+  // 2) two adjacent tiers mixed (large-first / small-first)
   for (let ki = 0; ki < tiers.length - 1; ki += 1) {
     const big = tiers[ki];
     const small = tiers[ki + 1];
@@ -336,31 +368,34 @@ export function bestPlan(n, { grow = DEFAULT_GROW, tiers = [2, 3, 4, 5, 6, 7, 8]
 }
 
 /**
- * 归一化格子 → 像素矩形。
- * @param {Array} cells solve() 的 cells（可以只传一张图的那部分）
+ * Normalized cells → pixel rects.
+ * @param {Array} cells the cells from solve() (may pass just one bin's worth)
  * @param {{width:number, height:number, gutter?:number, bin?:number|null}} o
- *        width/height 决定画布尺寸；两者之比 = 每个格子的画面比例
- *        bin 给定时只取那一张的格子
+ *        width/height set the canvas size; their ratio = each cell's picture aspect
+ *        when bin is given, only that bin's cells are taken
  */
 export function toRects(cells, { width, height, gutter = 0, bin = null } = {}) {
   const list = bin === null ? cells : cells.filter((c) => c.bin === bin);
   const out = list.map((c, idx) => ({
     ...c,
-    // 编号是**全局**的：跨张连续，第 2 张从第 17 格接着数
+    // numbering is **global**: continuous across bins; bin 2 keeps counting from cell 17
     index: Number.isInteger(c.seq) ? c.seq + 1 : idx + 1,
     px: Math.round(c.x * width) + gutter,
     py: Math.round(c.y * height) + gutter,
     pw: Math.max(1, Math.round((c.w ?? c.s) * width)),
     ph: Math.max(1, Math.round((c.h ?? c.s) * height)),
   }));
-  // 取整会让相邻格子差 1px（重叠/裂缝）。两个方向各修一次，只动 1~2px：
-  //   水平——同一行里把左边缘贴到前一格的右边缘；
-  //   垂直——下一行的上边缘贴到本行的下边缘（否则相邻行会重叠 1px，渲染时后画的盖住前一行）。
+  // Rounding can leave adjacent cells 1px apart (overlap/gap). Fix each direction once, touching
+  // only 1~2px:
+  //   horizontal — snap each cell's left edge to the previous cell's right edge within a row;
+  //   vertical — snap the next row's top edge to this row's bottom edge (otherwise adjacent rows
+  //   overlap by 1px and the later-drawn row paints over the earlier one).
   const rows = new Map();
   out.forEach((c) => {
-    // 同一视觉行按 **取整后的上边缘** 分组（和下面垂直那趟同一个口径），不能把 h 也放进键里：
-    // 混合档位的一行里每格高度不同，带 h 会把 0 档补位格和相邻大格分成两组，
-    // 取整后的 1px 重叠就修不掉。
+    // Group cells of the same visual row by their **rounded top edge** (same rule as the vertical
+    // pass below); h must NOT be part of the key: within a mixed-tier row every cell has a
+    // different height, so keying on h would split tier-0 filler cells from their big neighbors
+    // into two groups and the 1px overlap left by rounding could never be repaired.
     const k = c.py;
     if (!rows.has(k)) rows.set(k, []);
     rows.get(k).push(c);
@@ -390,8 +425,9 @@ export function toRects(cells, { width, height, gutter = 0, bin = null } = {}) {
     }
     prevBottom = Math.max(...line.map((c) => c.py + c.ph));
   }
-  // 行高/取整修正之后，最后一行仍可能因为 Math.round 越过画布 1px；
-  // 渲染时这会把底边/右边裁掉。统一钳回画布内，保持至少 1px 宽高。
+  // Even after the row-height/rounding fixes, the last row can still overrun the canvas by 1px
+  // because of Math.round; rendering would then clip the bottom/right edge. Clamp everything back
+  // inside the canvas, keeping at least 1px of width/height.
   const maxW = Math.max(1, Math.floor(width));
   const maxH = Math.max(1, Math.floor(height));
   for (const c of out) {

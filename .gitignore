@@ -1,7 +1,7 @@
 node_modules/
 *.log
 
-# CLI 默认输出（别把生成物提交进仓库）
+# CLI default outputs (don't commit generated artifacts)
 storyboard*.png
 *-1.png
 *-2.png
@@ -10,26 +10,27 @@ storyboard*.png
 manifest*.json
 *.evidence.json
 
-# 本地临时/调试产物
+# Local temp/debug artifacts
 .tmp/
 .tmp-textgap/
 .tmp-probe-text/
 _probe/
 
-# 凭证与本地配置：永远不要进仓库
+# Credentials and local config: never enter the repo
 .secrets/
 cookies.txt
 * cookies*.txt
 video.json
 asr.json
 
-# npm 凭据（临时发布用，绝不提交）
+# npm credentials (for temporary publishing, never committed)
 .npmrc
 
-# 盲测/打包演示的产物（26MB 视频与图，不能进仓库）
+# Blind-test / packaging-demo artifacts (26MB video and images, must not enter the repo)
 out-packed/
 
-# 本地实验/内部工作目录：bench 里是 100MB+ 的评测缓存与训练输出，
-# .workbuddy 是内部笔记与临时脚本 —— 都不该进版本库
+# Local experiment / internal working directories: bench holds 100MB+ of evaluation
+# caches and training outputs, .workbuddy is internal notes and throwaway scripts — none of it belongs in version control
 bench/
 .workbuddy/
+.DS_Store

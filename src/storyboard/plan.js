@@ -1,20 +1,22 @@
 /**
- * plan.js — **只保留窗口规划**（CLI 的 `--plan` 预览、`--batch` 分段）。
+ * plan.js - **window planning only** (the CLI's `--plan` preview and `--batch` splitting).
  *
- * 2026-11-01：这个文件原来还装着"格数建议 / 布局 / 可读性 / 音乐驱动判定"，
- * 那一整套被档位（tiers.js）与打包（pack.js）取代，已删除。
- * 现在它只回答一个问题：整片按 `step` 秒切，会切出几个窗口、每个窗口多少帧。
+ * 2026-11-01: this file used to also carry "cell-count advice / layout / readability /
+ * music-driven verdicts"; that entire set was superseded by tiers (tiers.js) and packing
+ * (pack.js) and has been deleted. It now answers exactly one question: splitting the video
+ * every `step` seconds yields how many windows, with how many frames each.
  */
 
 import { fitCanvas, imageTokens } from './tiers.js';
 
 /**
- * 默认画布（16:9 + 默认预算 = 800×450）上一张图的价格，只给 `--plan` 的粗估用。
- * 真正出图时每张按自己的尺寸算（`imageTokens`），别把这个数当常量用。
+ * Cost of one image on the default canvas (16:9 + default budget = 800x450), for `--plan`
+ * estimates only. Real renders bill each image at its own size (`imageTokens`); never treat
+ * this number as a constant elsewhere.
  */
 export const PLAN_IMAGE_TOKENS = imageTokens(fitCanvas(16 / 9).width, fitCanvas(16 / 9).height);
 
-/** 时长 → 常见格数（历史遗留的粗估，只给 `--plan` 预览用）。 */
+/** Duration -> a common cell count (legacy rough estimate, `--plan` preview only). */
 export function snapCells(n) {
   const SNAP = [4, 6, 9, 12, 16];
   const v = Math.max(1, Math.round(Number(n) || 1));
@@ -26,7 +28,8 @@ export function planWindows(duration, step = 300, {
 } = {}) {
   if (!(duration > 0)) throw new RangeError(`duration must be > 0, got ${duration}`);
   if (!(step > 0)) throw new RangeError(`step must be > 0, got ${step}`);
-  // 段数超上限时不是"砍掉尾巴"，而是把每段拉长，保证覆盖全片
+  // When the segment count exceeds the cap, do not chop the tail - stretch every segment
+  // so the whole video stays covered
   let span = step;
   let total = Math.ceil(duration / span);
   let stepAdjusted = false;
@@ -36,9 +39,10 @@ export function planWindows(duration, step = 300, {
     stepAdjusted = true;
   }
   total = Math.max(1, total);
-  // 尾巴短于 30 秒就并进前一个窗口：92s 按 30s 切会剩一个 2.18s 的窗口，只够 1 格，
-  // 白白多花一张图的钱（≈233）换一张几乎没信息的图。用绝对阈值（而不是按比例），
-  // 这样 650s/300s 那种 50s 的尾巴不会被无谓地并掉。
+  // A tail shorter than 30 s merges into the previous window: cutting 92 s by 30 s leaves a
+  // 2.18 s window fit for one cell - an extra image (~233 tokens) for a nearly
+  // information-free picture. The threshold is absolute, not proportional, so a 50 s tail
+  // like 650 s / 300 s is not merged needlessly.
   if (total > 1) {
     const tail = duration - (total - 1) * span;
     if (tail < 30) total -= 1;
@@ -46,7 +50,7 @@ export function planWindows(duration, step = 300, {
   const windows = [];
   for (let i = 0; i < total; i++) {
     const from = +(i * span).toFixed(2);
-    // 最后一个窗口吸收剩下的全部（含被并掉的尾巴）
+    // the last window absorbs everything left over (including a merged tail)
     const to = i === total - 1 ? +duration.toFixed(2) : +Math.min(duration, from + span).toFixed(2);
     const len = to - from;
     const n = cells ?? snapCells(Math.max(4, Math.round(len / 20)));
@@ -56,9 +60,10 @@ export function planWindows(duration, step = 300, {
       cells: n, images, approxTokens: images * PLAN_IMAGE_TOKENS,
     });
   }
-  // 窗口边界吸附到最近的剪辑点：按钟表切会把一句话劈成两半，
-  // 按内容切则每个窗口都是"几个完整镜头"。只吸附到 step×snapRatio 以内的点，
-  // 太远就不动（否则窗口长度会失控）。
+  // Snap window boundaries to the nearest cut: clock-based splits can cleave a sentence in
+  // half, while content-based boundaries keep each window to "a few complete shots". Snap
+  // only within step*snapRatio; farther points are left alone (or window lengths would run
+  // wild).
   let snapped = 0;
   if (boundaries.length > 0 && windows.length > 1) {
     const sorted = [...boundaries].filter((t) => t > 0 && t < duration).sort((a, b) => a - b);
@@ -73,7 +78,7 @@ export function planWindows(duration, step = 300, {
       }
       if (best === null) continue;
       const prevFrom = windows[i - 1].from;
-      if (best - prevFrom < span * 0.3) continue;      // 别把窗口压得太短
+      if (best - prevFrom < span * 0.3) continue;      // never squeeze a window too short
       windows[i].from = +best.toFixed(2);
       windows[i - 1].to = +best.toFixed(2);
       windows[i].duration = +(windows[i].to - windows[i].from).toFixed(2);

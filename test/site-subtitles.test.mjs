@@ -1,12 +1,16 @@
 /**
- * site-subtitles.test.mjs — 站点字幕"是不是这条片子的"（issue #99）。
+ * site-subtitles.test.mjs — do these site subtitles "belong to this film"? (issue #99)
  *
- * 背景：B 站 ai-zh 轨有竞态，会返回**别的视频**的字幕，而清单里写着
- * `transcript-model="site-cc:ai-zh"`，看起来完全正常 —— 模型于是照着别人的台词讲这条片子。
- * 静默的错误数据比"没有字幕"危险得多：后者让人去配 ASR，前者只让人抄错。
+ * Background: Bilibili's ai-zh track races and can return subtitles for **a different video**,
+ * while the manifest says `transcript-model="site-cc:ai-zh"` and looks perfectly fine — the
+ * model then narrates this film from someone else's lines.
+ * Silent wrong data is far more dangerous than "no subtitles": the latter sends people to
+ * configure ASR, the former just makes them copy the wrong thing.
  *
- * 判据只有时长（137 秒的片子不可能有 421 秒的字幕）。**不做内容匹配**：片名与台词
- * 本来可以毫无字面关系，误伤比漏判更糟。已知边界是抓不到"短但无关"那一档，见文件末尾。
+ * The only criterion is duration (a 137s film cannot have 421s of subtitles). **No content
+ * matching**: a title and its lines can legitimately share no literal overlap, and false
+ * rejections hurt more than misses. Known limit: the "short but unrelated" class is not
+ * caught — see the end of this file.
  */
 
 import test from 'node:test';
@@ -14,14 +18,14 @@ import assert from 'node:assert/strict';
 
 import { siteSubtitlesBelong } from '../src/storyboard/transcript-pass.js';
 
-/** 造一段字幕：n 条，最后一条止于 lastTo */
+/** Builds a subtitle track: n cues, the last one ending at lastTo */
 const segs = (n, lastTo) => Array.from({ length: n }, (_, i) => ({
   from: (lastTo / n) * i,
   to: (lastTo / n) * (i + 1),
   text: `s${i}`,
 }));
 
-test('issue #99 的真实样本：137 秒的片子拿到止于 421 秒的字幕 → 拒绝', () => {
+test('real sample from issue #99: a 137s film received subtitles ending at 421s → reject', () => {
   const v = siteSubtitlesBelong(segs(229, 421), 137);
   assert.equal(v.ok, false);
   assert.equal(v.judged, true);
@@ -29,19 +33,19 @@ test('issue #99 的真实样本：137 秒的片子拿到止于 421 秒的字幕 
   assert.ok(v.ratio > 3 && v.ratio < 3.1);
 });
 
-test('对照样本：265 秒的片子拿到止于 247.9 秒的字幕 → 正常采用', () => {
+test('control sample: a 265s film received subtitles ending at 247.9s → accepted normally', () => {
   const v = siteSubtitlesBelong(segs(123, 247.9), 265);
   assert.equal(v.ok, true);
   assert.equal(v.judged, true);
 });
 
-test('容限边界：1.2x 放行（片尾容忍），1.31x 拒绝，正好 1.3x 放行', () => {
+test('tolerance edges: 1.2x passes (end-of-film slack), 1.31x rejects, exactly 1.3x passes', () => {
   assert.equal(siteSubtitlesBelong(segs(10, 72), 60).ok, true);        // 1.20x
   assert.equal(siteSubtitlesBelong(segs(10, 131), 100).ok, false);     // 1.31x
-  assert.equal(siteSubtitlesBelong(segs(10, 130), 100).ok, true);      // 1.30x（<= 放行）
+  assert.equal(siteSubtitlesBelong(segs(10, 130), 100).ok, true);      // 1.30x (<= passes)
 });
 
-test('时长未知 / 空字幕 → 不判断，一律放行（宁可放行也不做无根据的拒绝）', () => {
+test('unknown duration / empty subtitles → not judged, always passed (rather pass than reject without evidence)', () => {
   assert.deepEqual(
     { ok: siteSubtitlesBelong(segs(5, 99), 0).ok, judged: siteSubtitlesBelong(segs(5, 99), 0).judged },
     { ok: true, judged: false },
@@ -51,30 +55,34 @@ test('时长未知 / 空字幕 → 不判断，一律放行（宁可放行也不
   assert.equal(siteSubtitlesBelong(null, 137).judged, false);
 });
 
-test('字段坏掉不会把判据算成 NaN：缺 to / 字符串 to 都按"没有时间"处理', () => {
-  // 一条都没有合法 to → 不判断（不是"ratio=NaN → 拒绝"）
+test('broken fields must not turn the criterion into NaN: missing to / string to both count as "no time"', () => {
+  // not a single valid `to` → do not judge (not "ratio=NaN → reject")
   assert.equal(siteSubtitlesBelong([{ from: 0 }, { to: 'x' }], 100).judged, false);
-  // 有一部分合法 → 用合法的最大值
+  // some are valid → use the maximum of the valid ones
   assert.equal(siteSubtitlesBelong([{ to: '500' }, { to: 3 }], 100).ok, false);
 });
 
-test('已知边界：短但无关的那一档抓不到（把它写下来，别让后来的人以为这闸是全的）', () => {
-  // 报告人第二次拿到的是 20 条 / 51 秒的完全无关内容，短于本片 137 秒 —— 时长判据放行。
-  // 这一条**故意**断言为 ok：不是 bug，是判据的已知上限。
+test('known limit: the "short but unrelated" class is not caught (written down so nobody assumes this gate is complete)', () => {
+  // the reporter's second fetch was 20 cues / 51s of entirely unrelated content, shorter than
+  // this film's 137s — the duration criterion lets it through.
+  // This is **deliberately** asserted ok: not a bug, but the criterion's known ceiling.
   const v = siteSubtitlesBelong(segs(20, 51), 137);
-  assert.equal(v.ok, true, '时长比本片短不是拒的理由 —— 片尾没台词也会这样');
+  assert.equal(v.ok, true, 'being shorter than the film is not grounds for rejection — a dialogue-free ending does that too');
   assert.equal(v.judged, true);
-  // #99 追评之后：至少**不再静默** —— 覆盖率 0.37 会被标成 suspect，清单里会说"可能不完整"
+  // after the #99 follow-up: at least **no longer silent** — coverage of 0.37 is flagged
+  // suspect, and the manifest says it "may be incomplete"
   assert.equal(v.suspect, true);
   assert.deepEqual(v.soft, ['short-coverage']);
 });
 
 /**
- * #99 追评（2026-11-27）：0.8.1 的闸只挡"明显更长"，够不着另外两类。
- * 报告人给了稳定复现的样本 A 和一组密度实测，这里按那批数写成用例。
+ * #99 follow-up (2026-11-27): the 0.8.1 gate only blocks "clearly longer" and cannot reach
+ * the other two classes.
+ * The reporter supplied a stably reproducible sample A plus density measurements; the cases
+ * below are written from those numbers.
  */
-test('#99 追评样本 A：683 秒只有 5 条（平均 136.6 秒一条）→ 判为坏数据', () => {
-  // BV1Dp9LBcE2a，4/4 复现一致：97.9-100.1 / 201.4-202.9 / 526.7-529.3 / 529.3-532.1 / 565.6-566.9
+test('#99 follow-up sample A: only 5 cues across 683s (avg 136.6s per cue) → judged bad data', () => {
+  // BV1Dp9LBcE2a, reproduced 4/4 identically: 97.9-100.1 / 201.4-202.9 / 526.7-529.3 / 529.3-532.1 / 565.6-566.9
   const segs5 = [
     { from: 97.9, to: 100.1 }, { from: 201.4, to: 202.9 },
     { from: 526.7, to: 529.3 }, { from: 529.3, to: 532.1 },
@@ -84,36 +92,37 @@ test('#99 追评样本 A：683 秒只有 5 条（平均 136.6 秒一条）→ �
   assert.equal(v.ok, false);
   assert.equal(v.wrong, true);
   assert.ok(v.reasons.includes('too-sparse'));
-  // 只看时长会放行（0.83x），这正是它够不着的那一档
+  // duration alone would pass it (0.83x) — exactly the class the old gate could not reach
   assert.ok(v.ratio < 1 && v.ratio > 0.8);
 });
 
-test('密度判据的余量：正常样本 2–4 秒一条全部放行', () => {
-  // 报告人实测的四支：200/667、171/435、123/265 都正常；1243/667 这种更密当然也正常
+test('density criterion headroom: normal samples at one cue per 2–4s all pass', () => {
+  // the reporter's four measured videos: 200/667, 171/435, 123/265 all normal; denser ones
+  // like 1243/667 are of course normal too
   for (const [n, dur] of [[200, 667], [171, 435], [123, 265], [400, 300]]) {
     const v = siteSubtitlesBelong(segs(n, dur - 3), dur);
-    assert.equal(v.wrong, false, `${n} 条 / ${dur}s 不该被判坏`);
-    assert.equal(v.suspect, false, `${n} 条 / ${dur}s 不该被标可疑`);
+    assert.equal(v.wrong, false, `${n} cues / ${dur}s must not be judged bad`);
+    assert.equal(v.suspect, false, `${n} cues / ${dur}s must not be flagged suspect`);
   }
 });
 
-test('短片段不用密度下界：60 秒里只有 5 句是正常的', () => {
+test('short clips skip the density floor: 5 lines in 60s is normal', () => {
   const v = siteSubtitlesBelong(segs(5, 55), 60);
   assert.equal(v.wrong, false);
   assert.deepEqual(v.reasons, []);
 });
 
-test('覆盖率不足只标可疑、不硬拒（片头说话、正片无对白是真会发生的）', () => {
+test('low coverage only flags suspect, never hard-rejects (talking intros and dialogue-free films really happen)', () => {
   const v = siteSubtitlesBelong(segs(30, 60), 400);
-  assert.equal(v.ok, true, '覆盖低不等于不是本片');
+  assert.equal(v.ok, true, 'low coverage does not mean it is a different film');
   assert.equal(v.suspect, true);
   assert.ok(v.soft.includes('short-coverage'));
 });
 
-test('明确写下来的盲区：1.13x 且密度正常的那份错字幕，判据抓不到', () => {
-  // #99 追评样本 B 第 4 次：365 条 / 止于 756.6s / 本片 667s —— 两个判据的缝里
+test('the documented blind spot: wrong subtitles at 1.13x with normal density escape the criteria', () => {
+  // #99 follow-up sample B, 4th fetch: 365 cues / ending at 756.6s / film is 667s — right in the gap between both criteria
   const v = siteSubtitlesBelong(segs(365, 756.6), 667);
   assert.equal(v.wrong, false);
   assert.equal(v.suspect, false);
-  assert.equal(v.ok, true, '这是判据的已知上限，不是回归；要抓它只能靠"两次取回不一致"或站点侧修');
+  assert.equal(v.ok, true, 'this is the criteria\'s known ceiling, not a regression; catching it needs "two fetches disagreeing" or a site-side fix');
 });

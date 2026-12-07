@@ -1,8 +1,9 @@
 /**
- * tools/locate.js — `video_locate` 的 execute。
+ * tools/locate.js - execute for `video_locate`.
  *
- * 纯文本：不读帧、不出图。没有现成转写时补跑一次 textOnly 的管线（复用 storyboard
- * 的全套配置），跑完它会自己把转写塞进 locate 的缓存里，下次直接命中。
+ * Pure text: no frame reads, no images. When there is no ready transcript, run the
+ * pipeline once in textOnly mode (reusing the full storyboard config); afterwards it
+ * stores the transcript into locate's cache itself, so the next call hits directly.
  */
 
 import { formatMatches, matchSegments, recallSegments } from '../storyboard/locate.js';
@@ -36,4 +37,3 @@ export async function execute(ctx, args) {
   const matches = matchSegments(inWindow, args.query, { max });
   return { text: formatMatches(args.query, matches, { total: inWindow.length }) };
 }
-

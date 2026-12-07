@@ -1,105 +1,128 @@
 /**
- * tiers.js — **档位**：这一帧该占多大格子，以及该抓多少像素。
+ * tiers.js — **tiers**: how big a cell each frame gets, and how many pixels to
+ * capture for it.
  *
- * 全部是纯算术：给定切点时刻和 fps，输出每一帧的档位（1..8）。不扫、不取帧、不写盘。
+ * All pure arithmetic: given cut-point times and fps, output the tier (1..8) for
+ * every frame. No scanning, no frame capture, no disk writes.
  *
- * ## 档位从哪来
+ * ## Where the tiers come from
  *
- * 用户给的算法（`取帧分档算法.docx`）：把切点看成时间轴上的 0/1 函数 `cut(t)`，
- * 用宽度 dt 的矩形窗做卷积得到"切点密度" `Ro = (窗内切点数) / dt`，再平滑一次；
- * 然后拿 7 个阈值把它切成 **8 个档**，带 5% 滞回（防止在阈值上抖来抖去）。
+ * The user-provided algorithm (the "frame-tiering" docx; not bundled in this repo):
+ * treat cut points as a 0/1
+ * function `cut(t)` on the time axis, convolve with a rectangular window of width
+ * dt to get "cut-point density" `Ro = (cuts in window) / dt`, then smooth once;
+ * use 7 thresholds to slice it into **8 tiers**, with 5% hysteresis (so values
+ * don't jitter back and forth right at a threshold).
  *
- *     dt = 100 帧（不是秒）：窗内切点数 / 100 = "每帧碰上切点的概率"
- *     阈值 [0.0085, 0.02, 0.03, 0.04, 0.06, 0.08, 0.1]
- *       → 0.0085 ≈ 3.3 秒一刀（30fps）→ 2 档；0.1 ≈ 每秒 3 刀 → 8 档
+ *     dt = 100 frames (not seconds): cuts in window / 100 = "per-frame probability of a cut"
+ *     thresholds [0.0085, 0.02, 0.03, 0.04, 0.06, 0.08, 0.1]
+ *       → 0.0085 ≈ one cut per 3.3s (30fps) → tier 2; 0.1 ≈ 3 cuts/sec → tier 8
  *
- * 档位 k 的**边长就是 1/k**（用户口径："帧的尺寸 = 档位的倒数"）。
- * k=1 是整幅、k=8 是 1/8 边长的豆腐块。
+ * Tier k has **side length exactly 1/k** (user's wording: "frame size = reciprocal
+ * of the tier"). k=1 is full-size, k=8 is a tiny 1/8 block.
  *
- * ## 为什么阈值用"每帧概率"而不是"刀/秒"
+ * ## Why thresholds are "per-frame probability" instead of "cuts/sec"
  *
- * 两者差一个 fps 常数，而 docs 里的数值是按帧给的。换 60fps 素材时用"刀/秒"会把
- * 判据整体平移一倍，所以这里严格按帧算，只在注释里换算成人话。
+ * They differ by a constant fps factor, and the numbers in the docs are given per
+ * frame. On 60fps material a "cuts/sec" reading shifts the criterion by a factor
+ * of two, so here we compute strictly per frame and only translate into plain
+ * language in comments.
  *
- * ⚠️ **但"严格按帧算"的代价是：表只在 30fps 素材上是对的。**
+ * ⚠️ **But "strictly per frame" has a cost: the table is only correct for 30fps
+ * material.**
  *
- * 窗宽是 `INTEGRAL_FRAMES = 100`（帧），切点时刻是秒 —— 于是：
+ * The window width is `INTEGRAL_FRAMES = 100` (frames) while cut times are in
+ * seconds — therefore:
  *
- * | 素材帧率 | 窗覆盖的秒数 | 每秒一刀时算出的概率 | 判成几档 |
+ * | Source fps | Seconds covered by window | Computed probability at 1 cut/sec | Tier assigned |
  * |---|---|---|---|
- * | 24fps | 4.17 秒 | 高 | 5 档 |
- * | 30fps | 3.33 秒 | 中（标定基准） | 4 档 |
- * | 60fps | **1.67 秒** | **只有一半** | **2 档** |
- * | 120fps | 0.83 秒 | 四分之一 | 2 档 |
+ * | 24fps | 4.17s | high | tier 5 |
+ * | 30fps | 3.33s | medium (calibration baseline) | tier 4 |
+ * | 60fps | **1.67s** | **only half** | **tier 2** |
+ * | 120fps | 0.83s | one quarter | tier 2 |
  *
- * 也就是**同样一段画面，60fps 素材会被判成两档（格子面积是 30fps 的 4 倍）**，
- * 一页只放得下 4 帧，"镜头越密格子越小"这件事在高帧率素材上直接失效。
- * 60fps 在游戏录屏、运动视频、手机高帧率拍摄里很常见。
+ * That means **the same footage at 60fps gets classified two tiers lower (cell
+ * area 4× larger than 30fps)** — a page fits only 4 frames, and "denser cuts →
+ * smaller cells" breaks outright on high-frame-rate material.
+ * 60fps is common in game captures, sports video and high-fps phone recording.
  *
- * 所以加了 `timeNormalize`（默认开）：把窗宽、平滑窗、阈值三样一起按
- * `fps / 30` 折算，**30fps 时三个系数都是 1，行为逐位不变**；非 30fps 素材
- * 会被拉回"30fps 标定"的含义上。实测 24 / 60 / 120fps 归一化后与 30fps 完全一致。
+ * So `timeNormalize` was added (on by default): window width, smoothing window and
+ * thresholds are all converted together by `fps / 30`. **At 30fps all three
+ * factors are 1 and behavior is bit-for-bit unchanged**; non-30fps material is
+ * pulled back to the "30fps calibration" meaning. Measured: 24 / 60 / 120fps
+ * normalized output matches 30fps exactly.
  *
- * 想回到老口径（不同帧率判不同档）就传 `timeNormalize: false`。
+ * To return to the old behavior (different fps → different tiers), pass
+ * `timeNormalize: false`.
  */
 
-/** 7 道阈值 → 8 个档位（每帧的切点概率，照抄 docx）。 */
+/** 7 thresholds → 8 tiers (per-frame cut probability, copied from the docx). */
 export const LEVEL_THRESHOLDS = Object.freeze([0.0085, 0.02, 0.03, 0.04, 0.06, 0.08, 0.1]);
 
 /**
- * 第二套阈值：**按人眼瞬时记忆定标**（see-now 0.2.0 里先做的，这里同步过来）。
+ * Second threshold set: **calibrated to human iconic memory** (built first in
+ * see-now 0.2.0, synced here).
  *
- * 端点不是拍脑袋的：一格代表的时间**最多 3 秒**（Pöppel 的"主观现在" 2~3 秒，
- * 电影镜头时长本身就有 ~3 秒的偏好）、**最少 0.3 秒**（注意眨眼 200~500 ms、图标记忆的
- * 部分报告优势在 250~500 ms 内消失 —— 比这更近的两次变化人眼当成一次），中间六道按等比
- * （公比 1.4678，时长辨别服从 Weber 律）。
+ * The endpoints are not arbitrary: one cell represents **at most 3 seconds**
+ * (Pöppel's "subjective present" spans 2~3s, and film shot lengths themselves
+ * cluster around ~3s) and **at least 0.3 seconds** (blinks last 200~500ms; the
+ * partial-report advantage of iconic memory fades within 250~500ms — two changes
+ * closer together than that are perceived as one). The six middle thresholds form
+ * a geometric sequence (ratio 1.4678; duration discrimination follows Weber's law).
  *
- * **单位换算是关键**：see-now 那边用「刀/秒」，这边用「每帧概率」，两者差一个 fps。
- * 这里是把 see-now 的表除以 30 得到的 —— 和 docx 那套的换算关系完全一致
- * （0.26/30 = 0.00867 ≈ 0.0085、3.0/30 = 0.1），所以形状没被改，只是端点内收。
+ * **Unit conversion is the key**: see-now used "cuts/sec", this file uses
+ * "per-frame probability"; they differ by an fps factor. These values are the
+ * see-now table divided by 30 — exactly the same conversion as the docx set
+ * (0.26/30 = 0.00867 ≈ 0.0085, 3.0/30 = 0.1), so the shape is unchanged; only
+ * the endpoints tightened inward.
  *
- * 实测（see-now 60 秒素材、同样留帧数）：**张数 -14%~-18%，平均档位 +0.5**（格子小一档）。
- * 无切点的素材两套完全一致。默认仍是 docx —— 想压 token 再切过去。
+ * Measured (see-now, 60s of footage, same retained frame count): **image count
+ * -14%~-18%, average tier +0.5** (cells one tier smaller). On cut-free footage
+ * both sets agree completely. The default is still docx — switch to squeeze tokens.
  */
 export const PERCEPTUAL_THRESHOLDS = Object.freeze([
   0.0111, 0.0163, 0.0239, 0.0351, 0.0516, 0.0757, 0.1111,
 ]);
 
-/** 可选的阈值表。加新表在这里登记，`thresholdsFor()` 是唯一入口。 */
+/** Available threshold tables. Register new ones here; `thresholdsFor()` is the only entry point. */
 export const TIER_CURVES = Object.freeze({
   docx: LEVEL_THRESHOLDS,
   perceptual: PERCEPTUAL_THRESHOLDS,
 });
 
-/** `video.json` 里 `storyboard.tierCurve` 认的值。 */
+/** Accepted values of `storyboard.tierCurve` in `video.json`. */
 export const TIER_CURVE_KEYS = Object.freeze(['docx', 'perceptual']);
 
 /**
- * 名字 → 阈值表。**认不出来的名字一律退回 docx**，不抛 ——
- * 配置写错不该让整个分镜失败，宁可跑默认那套。
+ * Name → threshold table. **Unrecognized names always fall back to docx**, no
+ * throw — a typo in the config must not fail the whole storyboard; better to run
+ * the default.
  */
 export function thresholdsFor(curve) {
   return TIER_CURVES[String(curve ?? '').trim()] ?? LEVEL_THRESHOLDS;
 }
-/** 滞回：升档要越过 +(1+h)，降档要跌穿 −(1−h)，免得在阈值附近反复横跳。 */
+/** Hysteresis: tier-up must cross +(1+h), tier-down must drop below −(1−h), to avoid flapping near a threshold. */
 export const HYSTERESIS = 0.05;
-/** 切点密度的积分窗（帧）。docx 的 dt = 100。 */
+/** Integration window for cut-point density (frames). The docx's dt = 100. */
 export const INTEGRAL_FRAMES = 100;
-/** 密度曲线的平滑窗（帧）。docx 的 movmean 窗口 50。 */
+/** Smoothing window for the density curve (frames). The docx's movmean width 50. */
 export const SMOOTH_FRAMES = 50;
 
 /**
- * 阈值表是按**这个帧率**标定的（docx 那句"0.0085 ≈ 3.3 秒一刀"就是 30fps 下算的）。
- * `timeNormalize` 用它当基准做折算 —— 换基准等于换掉整套标定，别动。
+ * The threshold tables are calibrated at **this frame rate** (the docx line
+ * "0.0085 ≈ one cut per 3.3s" was computed at 30fps).
+ * `timeNormalize` uses it as the baseline for conversion — changing the baseline
+ * changes the entire calibration, so don't touch it.
  *
- * 积分阈值标定在同一条基准上，`INTEGRAL_BASE_FPS` 直接引用这个值（#90 nit）。
+ * The integral threshold is calibrated on the same baseline; `INTEGRAL_BASE_FPS`
+ * references this value directly (#90 nit).
  */
 export const BASE_FPS = 30;
 
 export const TIER_MIN = 1;
 export const TIER_MAX = 8;
 
-/** 档位 → 边长（占容器宽度的比例）。0 = 自由尺寸，没有固定边长。 */
+/** Tier → side length (fraction of the container width). 0 = free size, no fixed side. */
 export const tierSide = (tier) => {
   const t = Math.round(Number(tier));
   if (t === 0) return null;
@@ -107,58 +130,66 @@ export const tierSide = (tier) => {
 };
 
 /**
- * 画布上限：**单边 1300、面积 1300×1300**。
+ * Canvas caps: **side 1300, area 1300×1300**.
  *
- * 口径来自官方《图像理解 · Token 用量》（2026-11）：小于约 544×544 的图会被放大，
- * 更大的图会被缩小到"总像素约相当于 1300×1300"，单张封顶 1024 token。
- * 旧的 800×800 / 384 是上一版文档的值，已经过期 —— 但**默认画布仍是 800×450**（见 board.js），
- * 这里的上限只是"允许你自己要更大的画布"，不代表默认变贵。
+ * Source of truth: official "Image Understanding · Token Usage" (2026-11). Images
+ * under ~544×544 get upscaled for billing; larger ones are shrunk to "total pixels
+ * roughly equivalent to 1300×1300"; a single image caps at 1024 tokens.
+ * The old 800×800 / 384 figures come from a previous doc revision and are
+ * outdated — but **the default canvas is still 800×450** (see board.js); this cap
+ * only means "you may request a larger canvas yourself", not that the default got
+ * more expensive.
  */
 export const MAX_CANVAS_SIDE = 1300;
-/** 一张图的像素上限（服务端不会再缩回去的范围）。 */
+/** Pixel cap for one image (the range the server will not shrink further). */
 export const MAX_IMAGE_AREA = MAX_CANVAS_SIDE * MAX_CANVAS_SIDE;
 
 /**
- * 单张封顶（官方 1024；宿主按 patch 网格算，实际最大是 994）。
+ * Per-image token cap (official 1024; the host computes it on a patch grid, actual max is 994).
  */
 const IMAGE_TOKEN_CAP = 1024;
-/** 地板：小于 544×544 的图**计费时**会被放大到这个面积（发送时并不放大）。 */
+/** Floor: images under 544×544 are **billed** as if upscaled to this area (not actually enlarged when sent). */
 export const IMAGE_UPSCALE_AREA = 544 * 544;
 
 /**
- * 默认画布像素预算 = 360k（16:9 → 800×450 ≈ **233 token**）。
- * **只在这里定义一次** —— board.js 只是把它转出。以前 tiers 的 fitCanvas 默认 640k、
- * board 的 DEFAULT_BUDGET 也写 640k，结果超过 800 边长被裁成 360k，参数和行为对不上。
+ * Default canvas pixel budget = 360k (16:9 → 800×450 ≈ **233 tokens**).
+ * **Defined exactly once, here** — board.js only re-exports it. Previously tiers'
+ * fitCanvas defaulted to 640k and board's DEFAULT_BUDGET also said 640k, so
+ * anything past the 800 side was clipped to 360k and parameters didn't match behavior.
  */
 export const DEFAULT_BUDGET = 360_000;
 
-/* ---- 像素 → token：照抄宿主的实现，不再用"像素÷1650"这种近似 -------------------
+/* ---- pixels → tokens: mirrors the host implementation; no more "pixels÷1650" approximation
  *
- * 出处：`@deepseek-ai/dsh-llm-deepseek` 的 image-tokens 模块（服务端 v41 配置），
- * 它按官方口径实现了完整算法，我们照抄是为了**报数 = 计费**：
+ * Origin: the image-tokens module of `@deepseek-ai/dsh-llm-deepseek` (server v41
+ * config). It implements the official algorithm in full; we mirror it so that
+ * **reported numbers = billed tokens**:
  *
- *   - 图先按 14px 的 patch 对齐（**向上**取整到 14 的倍数）；
- *   - 每轴再 3:1 降采样 → 一个 token 格 = 42×42 px；
- *   - **每行多带 1 个分隔 token，整张再加 2 个框架 token**： tokens = rows × (cols + 1) + 2；
- *   - 超过 1024 时按长宽比解出能塞进预算的最大网格（服务端会自己缩到那儿）。
+ *   - the image is aligned to 14px patches (rounded **up** to a multiple of 14);
+ *   - each axis is then downsampled 3:1 → one token cell = 42×42 px;
+ *   - **each row carries 1 extra separator token, plus 2 frame tokens per image**:
+ *     tokens = rows × (cols + 1) + 2;
+ *   - above 1024, the largest grid that fits the budget is solved from the aspect
+ *     ratio (the server shrinks to exactly that).
  *
- * 所以"像素÷1650"只是粗估：800×450 真值是 **233**（不是 218，也不是旧的 384）；
- * 地板是 **192**（不是 179）；封顶实际是 **994**（1300×1300 正好 994）。
- * 改了这里必须跟宿主对拍（`scripts/verify-image-tokens.mjs`）。
+ * So "pixels÷1650" is only a rough estimate: 800×450 true value is **233** (not
+ * 218, and not the old 384); the floor is **192** (not 179); the actual cap is
+ * **994** (1300×1300 works out to exactly 994).
+ * If you change this, cross-check against the host (`scripts/verify-image-tokens.mjs`).
  */
 const IMAGE_PATCH = 14;
 const IMAGE_DOWNSAMPLE = 3;
-/** 一个 token 格覆盖的像素边长（14×3）。 */
+/** Pixel side covered by one token cell (14×3). */
 const IMAGE_CELL = IMAGE_PATCH * IMAGE_DOWNSAMPLE;
 const intDiv = (v, d) => Math.floor(v / d);
 const ceilDiv = (v, d) => Math.floor((v + d - 1) / d);
-/** patch 对齐（向上取整到 14 的倍数）后，这一轴有多少个 token 格。 */
+/** Token cells on this axis after patch alignment (rounded up to a multiple of 14). */
 const gridCells = (padded) => ceilDiv(intDiv(padded, IMAGE_PATCH), IMAGE_DOWNSAMPLE);
-/** 网格 → token：每行带 1 个分隔符，另加 2 个框架 token。 */
+/** Grid → tokens: 1 separator per row, plus 2 frame tokens. */
 const gridTokens = (rows, cols) => rows * (cols + 1) + 2;
 const padToPatch = (px) => ceilDiv(px, IMAGE_PATCH) * IMAGE_PATCH;
 
-/** 一次"对齐 → 投影"：塞得下就原样，塞不下解出最大网格（宿主的闭式解）。 */
+/** One "align → project" pass: fits as-is, otherwise solve the max grid (the host's closed-form solution). */
 function projectSize(W, H, cap) {
   const tw = gridTokens(gridCells(padToPatch(H)), gridCells(padToPatch(W)));
   if (tw <= cap) return { W, H, tokens: tw };
@@ -175,11 +206,12 @@ function projectSize(W, H, cap) {
 }
 
 /**
- * **像素 → token**。全仓库只有这一处把尺寸换成钱，别在别处再写死一个数。
+ * **Pixels → tokens**. The only place in the repo that converts size to money;
+ * don't hardcode another number anywhere else.
  *
- * @param {number} w 像素宽
- * @param {number} h 像素高
- * @returns {number} 估算 token（整数，≤ 1024）
+ * @param {number} w pixel width
+ * @param {number} h pixel height
+ * @returns {number} estimated tokens (integer, ≤ 1024)
  */
 export function imageTokens(w, h) {
   const cap = Number(process.env.DSH_IMAGE_TOKEN_CAP) > 0
@@ -187,7 +219,8 @@ export function imageTokens(w, h) {
   let W = Math.round(Number(w) || 0);
   let H = Math.round(Number(h) || 0);
   if (W <= 0 || H <= 0) return 0;
-  // 地板：计费时先按面积放大到 544×544（宿主发送时不会放大，只是这么收费）
+  // Floor: billing first upscales by area to 544×544 (the host does not enlarge
+  // on send; it just bills that way)
   const px = W * H;
   if (px < IMAGE_UPSCALE_AREA) {
     const scale = Math.sqrt(IMAGE_UPSCALE_AREA / px);
@@ -195,7 +228,8 @@ export function imageTokens(w, h) {
     H = Math.max(1, Math.trunc(H * scale));
   }
   let cur = projectSize(W, H, cap);
-  // 宿主迭代到不动点（缩完再投影可能又变），这里同样最多跑 10 轮
+  // The host iterates to a fixed point (projecting after shrinking can change
+  // again); do the same here, at most 10 rounds
   for (let i = 0; i < 10; i += 1) {
     const next = projectSize(cur.W, cur.H, cap);
     if (next.tokens === cur.tokens && next.W === cur.W && next.H === cur.H) return next.tokens;
@@ -205,38 +239,46 @@ export function imageTokens(w, h) {
 }
 
 /**
- * 顶部时间抬头的高度（像素）。**只跟图宽有关** —— 字号是 5×7 点阵的整数倍，
- * 宽了就该更高一点。
+ * Height of the top timecode header (pixels). **Depends only on image width** —
+ * the font size is an integer multiple of the 5×7 bitmap, so wider should be a
+ * bit taller.
  *
- * 定义在 tiers 而不是 sheet，是因为 `fitCanvas` 要按它算**总高**（见下面的高度卡线）：
- * 出图尺寸 = 格子区 + 这条抬头，只对格子区做对齐会把它漏掉。
+ * Defined in tiers rather than sheet because `fitCanvas` computes **total height**
+ * from it (see the height snapping below): output size = cell area + this header;
+ * aligning only the cell area would miss it.
  */
 export function headerHeight(width) {
   return Math.max(18, Math.round((Number(width) || 0) * 0.024));
 }
 
 /**
- * 把格子区高度压回"格子区 + 页眉 = 42 的整数倍"，**只在溢出量 <= 高度 1.8% 时生效**。
+ * Snap the cell-area height so that "cell area + header = multiple of 42";
+ * **only applies when the overflow is <= 1.8% of the height**.
  *
- * 出图时顶上会叠一条 `headerHeight` 的抬头，真正的 PNG 高度是两者之和。
- * 不把抬头算进来就会卡在行边界上多收一整行 token：
+ * On output a `headerHeight` strip is stacked on top; the real PNG height is the
+ * sum of both. Not counting the header leaves the image stuck across a token-row
+ * boundary and costs one full extra row:
  *
- *   449 + 19 = 468 → 12 行 → 242 token
- *   443 + 19 = 462 → 11 行 → 222 token   ← 格子区只矮 1.3%
+ *   449 + 19 = 468 → 12 rows → 242 tokens
+ *   443 + 19 = 462 → 11 rows → 222 tokens   ← cell area only 1.3% shorter
  *
- * 压太多（差 30px 也去压）是拿面积换 token —— 两者近似线性，不划算。所以设一道闸。
+ * Snapping too aggressively (even for a 30px gap) trades area for tokens — the
+ * two are nearly linear, so it's not worth it. Hence a gate.
  *
- * ## 闸门是**相对**的，不是写死的 8px（#91）
+ * ## The gate is **relative**, not a hardcoded 8px (#91)
  *
- * 8px 这个数是在 443px 高的横屏画布上标出来的（1.8%）。写死成绝对值就对竖屏失效：
- * 9:16 的画布高 747，含页眉 765，溢出 9px > 8 → 不压，于是白付一整行：
+ * 8px was calibrated on a landscape canvas 443px tall (1.8%). Hardcoding it as an
+ * absolute value breaks on portrait: a 9:16 canvas is 747 tall, 765 with the
+ * header, overflow 9px > 8 → no snap → a whole row paid for nothing:
  *
- *   420×747 + 18 = 765 → 19 行 → 211 token
- *   420×738 + 18 = 756 → 18 行 → 200 token   ← 格子区只矮 1.2%，便宜 5.2%
+ *   420×747 + 18 = 765 → 19 rows → 211 tokens
+ *   420×738 + 18 = 756 → 18 rows → 200 tokens   ← cell area only 1.2% shorter, 5.2% cheaper
  *
- * 横屏是**宽**在长边上（宽已对齐 42），竖屏是**高**在长边上，所以这条闸门只影响竖屏 ——
- * 也就是说以前这套画布尺寸只对横屏调过。改成按高度取 1.8%：443px 上仍是 8px（不变），
- * 747px 上给到 13px，竖屏才不会白付一行。
+ * Landscape has **width** on the long side (already aligned to 42); portrait has
+ * **height** on the long side, so this gate only affects portrait — meaning the
+ * old canvas sizes were only tuned for landscape. Switching to 1.8% of height
+ * keeps it 8px at 443px (unchanged) but allows 13px at 747px, so portrait stops
+ * paying a wasted row.
  */
 function snapHeightToHeader(height, width) {
   const hh = headerHeight(width);
@@ -245,33 +287,39 @@ function snapHeightToHeader(height, width) {
   if (over <= 0 || over > gate) return height;
   const next = height - over;
   if (next < 36) return height;
-  // **只在真降价时才压**：地板区（<544²）压多少都是同一个价，白掉像素反而是亏。
+  // **Snap only when it actually saves tokens**: inside the floor region (<544²)
+  // any amount of snapping bills the same; losing pixels is pure loss.
   return imageTokens(width, next + hh) < imageTokens(width, height + hh) ? next : height;
 }
 
 /**
- * 画布尺寸：面积 <= budget，且**任一边不超过 maxSide**。
+ * Canvas size: area <= budget, and **neither side above maxSide**.
  *
- * 16:9 + 640k 算出来是 1066×600，会被 800 卡成 800×450 —— 这正是用户实测的
- * "再大就没意义"：超过 800 的部分宿主会缩回去，而清单里的格子尺寸就成了假数。
+ * 16:9 + 640k computes to 1066×600, which the 800 cap clips to 800×450 — exactly
+ * what a user measured as "bigger is pointless": the host shrinks anything over
+ * 800 anyway, and then the cell sizes in the manifest become fiction.
  *
- * ## 为什么宽度要向下对齐到 42px
+ * ## Why width snaps down to a multiple of 42px
  *
- * 计费网格是 `ceil(ceil(px/14)/3)` 个 token 格，一格 42px，而每行还要多收 1 个
- * 分隔 token。所以 **W 落在 42 的整数倍上时，一行才不多收那个 token**。
+ * The billing grid is `ceil(ceil(px/14)/3)` token cells, one cell = 42px, and each
+ * row additionally pays 1 separator token. **Only when W lands on a multiple of 42
+ * does a row avoid that extra token.**
  *
- *   800×450 → 812 对齐 → 20 列 → 11×(20+1)+2 = 233
- *   798×450 → 19 列       → 11×(19+1)+2 = 222   ← 面积只少 0.25%，便宜 4.7%
+ *   800×450 → aligns to 812 → 20 cols → 11×(20+1)+2 = 233
+ *   798×450 → 19 cols       → 11×(19+1)+2 = 222   ← area only 0.25% smaller, 4.7% cheaper
  *
- * 只对"对齐真能降价"的情况生效（下面那个 if）：地板区（<544²）本来就按 544² 收费，
- * 对齐只会白掉像素，所以原样返回。
+ * Applies only when alignment really saves money (the if below): the floor region
+ * (<544²) is billed as 544² regardless, alignment just wastes pixels, so it
+ * returns unchanged.
  *
- * 高度则**按含页眉的总高**卡线（`snapHeightToHeader`），不是简单地对齐 450 这个数。
+ * Height instead snaps **on the total including the header** (`snapHeightToHeader`),
+ * not simply to 450.
  */
 export function fitCanvas(aspect, { maxSide = MAX_CANVAS_SIDE, budget = DEFAULT_BUDGET } = {}) {
   const a = Math.max(0.2, Math.min(5, Number(aspect) || 16 / 9));
-  // **地板**：计费时小于 544² 的图一律按 544² 收，所以画得比它小一分钱不省、只是更糊。
-  // 这里直接把面积抬到地板（清单会说明"已抬升"），别让调用方以为自己省了钱。
+  // **Floor**: images under 544² are billed as 544² no matter what, so drawing
+  // smaller saves nothing and only blurs. Raise the area straight to the floor
+  // (the manifest will say "upscaled") — don't let callers think they saved money.
   const area = Math.min(MAX_IMAGE_AREA, Math.max(IMAGE_UPSCALE_AREA, Number(budget) || DEFAULT_BUDGET));
   const w = Math.sqrt(area * a);
   const h = w / a;
@@ -290,10 +338,13 @@ export function fitCanvas(aspect, { maxSide = MAX_CANVAS_SIDE, budget = DEFAULT_
 }
 
 /**
- * 每个档位在这块画布上占多少像素 —— 也就是**这一档该按什么分辨率抓帧**。
+ * How many pixels each tier occupies on this canvas — i.e. **what resolution to
+ * capture frames at for that tier**.
  *
- * 抓得比格子大只是浪费解码；抓得比格子小才会糊。所以直接按格子像素抓。
- * 档位 2 以上（1/2 边长）在 800 宽画布上最多 400×225 —— 这就是"再抓 720p 没意义"的由来。
+ * Capturing larger than the cell only wastes decoding; smaller than the cell is
+ * what blurs. So capture exactly at cell pixels.
+ * Tier 2+ (1/2 side) tops out at 400×225 on an 800-wide canvas — that's where
+ * "capturing 720p is pointless" comes from.
  */
 export function tierSizes(canvas) {
   const out = [];
@@ -308,7 +359,7 @@ export function tierSizes(canvas) {
 }
 
 /**
- * 切点密度曲线 + 档位序列（逐帧）。
+ * Cut-point density curve + per-frame tier sequence.
  *
  * @param {{duration:number, fps:number, cuts:number[],
  *          thresholds?:number[], hysteresis?:number,
@@ -328,7 +379,7 @@ export function levelCurve({
   const rate = Number(fps) > 0 ? Number(fps) : 30;
   const n = Math.max(1, Math.ceil(duration * rate));
 
-  // 1) 切点落到帧桶里，前缀和 O(1) 查任意窗
+  // 1) Put cut points into frame buckets; prefix sums give O(1) window queries
   const bin = new Float64Array(n);
   for (const c of cuts) {
     if (!Number.isFinite(c) || c < 0 || c >= duration) continue;
@@ -338,18 +389,20 @@ export function levelCurve({
   for (let i = 0; i < n; i += 1) cum[i + 1] = cum[i] + bin[i];
 
   /**
-   * 帧率归一化：窗宽和阈值一起按 `rate / BASE_FPS` 折算。
+   * Frame-rate normalization: window width and thresholds both convert by
+   * `rate / BASE_FPS`.
    *
-   * - 窗**帧数** × K（帧多了，但覆盖的秒数不变）
-   * - 阈值 ÷ K（同样的"刀/秒"，在更宽的窗里就是更小的概率）
+   * - window **frame count** × K (more frames, but the same seconds covered)
+   * - thresholds ÷ K (the same "cuts/sec" is a smaller probability in a wider window)
    *
-   * 30fps 时 K = 1，两个式子都是恒等 —— 现有行为逐位不变。
+   * At 30fps K = 1 and both formulas are identities — existing behavior is
+   * bit-for-bit unchanged.
    */
   const K = timeNormalize ? rate / BASE_FPS : 1;
   const th = timeNormalize ? thresholds.map((v) => v / K) : thresholds;
   const framesK = (v) => Math.max(1, Math.round(v * K));
 
-  // 2) 卷积 = 窗内切点数 / 窗宽（帧）→ "每帧切点概率"
+  // 2) Convolution = cuts in window / window width (frames) → "per-frame cut probability"
   const W = Math.max(1, Math.min(n, framesK(integralFrames)));
   const density = new Float64Array(n);
   for (let i = 0; i < n; i += 1) {
@@ -358,7 +411,7 @@ export function levelCurve({
     density[i] = (cum[hi] - cum[lo]) / W;
   }
 
-  // 3) movmean 平滑
+  // 3) movmean smoothing
   const S = Math.max(1, Math.min(n, framesK(smoothFrames)));
   const pre = new Float64Array(n + 1);
   for (let i = 0; i < n; i += 1) pre[i + 1] = pre[i] + density[i];
@@ -369,7 +422,7 @@ export function levelCurve({
     smoothed[i] = (pre[hi] - pre[lo]) / (hi - lo);
   }
 
-  // 4) 带滞回的状态机（照抄 docx 的 calc_levels_and_jumps）
+  // 4) State machine with hysteresis (mirrors the docx's calc_levels_and_jumps)
   const up = th.map((v) => v * (1 + hysteresis));
   const down = th.map((v) => v * (1 - hysteresis));
   const countAtLeast = (val, arr) => {
@@ -392,65 +445,74 @@ export function levelCurve({
   return { fps: rate, frames: n, density, smoothed, levels, thresholds: th, timeNormalize };
 }
 
-/** 某一时刻的档位（就近取帧）。 */
+/** Tier at a given moment (nearest frame). */
 export function levelAt(curve, t) {
   if (!curve || !curve.levels?.length) return TIER_MIN;
   const i = Math.round((Number(t) || 0) * curve.fps);
   return curve.levels[Math.min(curve.levels.length - 1, Math.max(0, i))] ?? TIER_MIN;
 }
 
-/* ------------------------------------------------------------------ 升降档 */
+/* ------------------------------------------------------------------ tier up/down */
 
 /**
- * 四种省钱/画质取向。**改的是档位，不是排布** —— 排布永远按真实档位求最优。
+ * Four cost/quality orientations. **They modify tiers, not layout** — layout
+ * always optimizes on the real (post-strategy) tiers.
  *
- *   quality  高性能：每帧升一档（1/2 → 1/1），1 档已经最清楚，不再升
- *   balanced 均衡  ：1 档的帧压到 2 档（1/2 尺寸）—— 单帧占满整张太奢侈
- *   saver    节省  ：每帧降一档
- *   frugal   乞丐  ：每帧降三档
+ *   quality  performance: bump every frame one tier up (1/2 → 1/1); tier 1 is
+ *            already the clearest, so no further bumping
+ *   balanced middle ground: squeeze tier-1 frames down to tier 2 (1/2 size) —
+ *            one frame hogging the entire sheet is a luxury
+ *   saver    savings: drop every frame one tier
+ *   frugal   bare bones: drop every frame three tiers
  */
 export const STRATEGIES = Object.freeze({
-  full: { bump: -1, floor: 1, label: '全尺寸', note: '每帧尺寸升一档（1 档不再升）' },
-  standard: { bump: 0, floor: 2, label: '标准', note: '1 档压成 1/2 尺寸' },
-  compact: { bump: 1, label: '紧凑', note: '每帧尺寸降一档' },
+  full: { bump: -1, floor: 1, label: 'Full size', note: 'Bump every frame one tier up (tier 1 stays)' },
+  standard: { bump: 0, floor: 2, label: 'Standard', note: 'Squeeze tier-1 frames to 1/2 size' },
+  compact: { bump: 1, label: 'Compact', note: 'Drop every frame one tier' },
   /**
-   * 原生：**什么都不挪**，按密度算出来几档就是几档。
+   * Native: **move nothing** — use exactly whatever tier the density computed.
    *
-   * 它和 `standard` 的区别只在 floor —— standard 把 1 档压成 1/2（`floor: 2`），
-   * native 保留 1 档满格。存在的理由是**给"逐档自定义"当底座**：自定义映射表
-   * 接在策略之后，底座必须是"原样"，否则用户设的 `1→3` 是在一个已经被挪过的档位上再挪。
+   * Difference from `standard` is only floor — standard squeezes tier 1 to 1/2
+   * (`floor: 2`), native keeps tier-1 frames full-size. It exists as the **base
+   * layer for per-tier customization**: a custom mapping table is applied after
+   * the strategy, so the base must be "as computed"; otherwise a user's `1→3`
+   * mapping would operate on an already-shifted tier.
    */
-  native: { bump: 0, label: '原生', note: '按密度算出来的档位原样使用' },
-  // 速览：**全部 1/8 档 + 不要假切点 + 扫描期按最小间隔合并切点**。
-  // 目标不是"看清"，是"用最少的 token 知道这 90 秒大概发生了什么"。
+  native: { bump: 0, label: 'Native', note: 'Use the density-computed tiers as-is' },
+  // Skim: **everything at tier 8 + no pseudo-cut-points + merge cuts by minimum
+  // gap during scanning**.
+  // The goal is not "see clearly" but "spend the fewest tokens to learn roughly
+  // what happened in these 90 seconds".
   skim: {
-    fixed: 8, label: '速览', note: '全部 1/8 档、无假切点、切点按 0.35s 合并',
+    fixed: 8, label: 'Skim', note: 'All tier 8, no pseudo-cuts, cuts merged at 0.35s',
     noIntegral: true, defaultScanGap: 0.35,
   },
-  // 一图：**自适应最小间隔，把整段压进一张图**。间隔一路加大到帧数 <= 一张 1/8 档图的容量
-  // （8×8=64，留余量取 56）。5 分钟视频也能一张 384 token 看完。
+  // Brief: **adaptive minimum gap to compress the whole span into one image**.
+  // The gap grows until frame count <= capacity of a tier-8 sheet (8×8=64, take
+  // 56 with margin). Even a 5-minute video fits in one 384-token image.
   brief: {
-    fixed: 8, label: '一图', note: '全部 1/8 档、自适应加大切点间隔直到装进一张图',
+    fixed: 8, label: 'Brief', note: 'All tier 8, adaptive cut-point gap until everything fits one sheet',
     noIntegral: true, fitOneSheet: true,
   },
 });
 
 /**
- * 旧名 → 新名。0.6.0 之前叫 quality / balanced / saver / frugal / thrifty / ultra，
- * 那套名字一半是玩笑（"乞丐""恭喜发财""丐中丐"），跟"每帧多大"没有语义关系。
- * 现在统一成五个按尺寸排的词：full / standard / compact / skim / brief。
- * 旧名留一年，不报错，只是内部换成新名。
+ * Old names → new names. Before 0.6.0 these were quality / balanced / saver /
+ * frugal / thrifty / ultra — names that were half a joke ("pauper", "gongxi
+ * facai") with no semantic link to "how big each frame gets".
+ * Now unified into five size-ordered words: full / standard / compact / skim / brief.
+ * Old names accepted for a year: no error, just internally remapped.
  */
 export const STRATEGY_ALIASES = Object.freeze({
   quality: 'full',
   balanced: 'standard',
   saver: 'compact',
-  frugal: 'compact',      // 降三档 → 并入紧凑（真要更省用 skim）
+  frugal: 'compact',      // three tiers down → merged into compact (use skim to go cheaper)
   thrifty: 'skim',
   ultra: 'brief',
 });
 
-/** 把可能过时的策略名解析成当前的名字；不认识的原样返回（交给上层报错）。 */
+/** Resolve a possibly outdated strategy name to its current form; unknown names pass through unchanged (upper layers report the error). */
 export function resolveStrategy(name) {
   const key = String(name ?? '').trim();
   return STRATEGY_ALIASES[key] ?? key;
@@ -459,75 +521,90 @@ export function resolveStrategy(name) {
 export const STRATEGY_NAMES = Object.freeze(Object.keys(STRATEGIES));
 
 /**
- * 每种策略下"多开一张图"的代价（`pack.solve` 的 binCost）。
+ * Cost of "opening one more image" under each strategy (`pack.solve`'s binCost).
  *
- * 这个数决定**档位保真度 vs 张数**的取舍：
- *   - 1.02（balanced）：宁可把格子压到半格，也要少开一张图 —— 因为一张图固定 384 token；
- *   - 0.55（quality）：四张满格（area 4）胜过一张压扁的（area 1），档位几乎不缩水；
- *   - 2.5（frugal）：把"多一张"算得很贵，尽量一张装完，格子可以很小。
+ * This number sets the **tier fidelity vs image count** tradeoff:
+ *   - 1.02 (standard): rather squeeze cells to half size than open another image —
+ *     one image is a fixed 384 tokens;
+ *   - 0.55 (full): four full-size cells (area 4) beat one squashed cell (area 1);
+ *     tiers barely shrink;
+ *   - 2.5 (skim/brief): make "one more image" expensive, try to fit everything in
+ *     one sheet even if cells get tiny.
  */
 export const BIN_COST = Object.freeze({
-  full: 0.55,       // 宁可多开一张，也要保住格子尺寸
+  full: 0.55,       // rather open another image than shrink cell size
   standard: 1.02,
   compact: 1.5,
   /**
-   * `native` 不给 auto 用（`AUTO_CANDIDATES` 里没有它），但用户显式传的时候要走这个数。
-   * 它和 `standard` 的保真度一样（都不改档位），只是不压 1 档。
-   * 不写的话会落到 `BIN_COST[name] ?? 1.02` 的兜底 —— 值一样，但那是巧合，不是设计。
+   * `native` isn't offered to auto (absent from `AUTO_CANDIDATES`) but this value
+   * applies when the user passes it explicitly.
+   * Same fidelity as `standard` (both leave tiers alone), except tier 1 isn't squeezed.
+   * Without this entry it would fall to the `BIN_COST[name] ?? 1.02` fallback —
+   * same value, but by coincidence, not design.
    */
   native: 1.02,
-  skim: 2.5,        // 把"多一张"算贵，尽量一张装完
+  skim: 2.5,        // price "one more image" high; try to fit one sheet
   brief: 2.5,
 });
-/** 默认从"标准"改成"紧凑"：实测同一段 5 分钟素材 19 张 → 10 张，画面还看得清。 */
+/** Default moved from "standard" to "compact": measured on the same 5-minute footage, 19 images → 10, still legible. */
 export const DEFAULT_STRATEGY = 'compact';
 
 /**
- * `pack.solve()` 不带 binCost 时用什么。
+ * What `pack.solve()` uses when no binCost is given.
  *
- * **唯一来源就在上面那张表**：以前 pack.js 的默认值、pipeline 的兜底、BIN_COST.standard
- * 三处各写一个 `1.02`，值一样靠巧合，改一处另外两处照旧。
+ * **Single source of truth is the table above**: pack.js's default, pipeline's
+ * fallback and BIN_COST.standard used to each hardcode `1.02` — same value by
+ * coincidence, so changing one left the other two stale.
  */
 export const DEFAULT_BIN_COST = BIN_COST.standard;
 
-/* ------------------------------------------------------------------ 自动选档 */
+/* ------------------------------------------------------------------ auto strategy */
 
 /**
- * `auto` **不是一种尺寸策略**，而是一个决策器：它拿同一批帧把三个候选各排一次，
- * 挑"最小格还认得出、张数又最少"的那个。
+ * `auto` is **not a size strategy** but a decision maker: it lays out the same
+ * batch of frames once per candidate and picks "smallest cell still legible, and
+ * fewest images".
  *
- * 为什么要它：schema 里把 `full` 写在第一个，模型就真的选了 `full`（2026-11-01 实报，
- * 一次 90 秒 PV 花掉了原本三倍的钱）。只要默认值是"安全的那一个"，模型没有理由去猜。
+ * Why it exists: the schema listed `full` first and the model actually picked
+ * `full` (reported 2026-11-01: a single 90s PV costed three times the money it
+ * should). As long as the default is "the safe one", the model has no reason to guess.
  *
- * 候选只有 full / standard / compact：`skim` / `brief` 会改采样（丢积分帧、合并切点），
- * 排出来的不是同一批画面，拿它们比"张数"没有意义，所以不进候选，只能显式点名。
+ * Candidates are only full / standard / compact: `skim` / `brief` change sampling
+ * (drop integral frames, merge cuts), so their output isn't the same batch of
+ * frames — comparing "image counts" between them is meaningless. They are out of
+ * the candidate list and must be named explicitly.
  */
 export const AUTO_STRATEGY = 'auto';
-/** 从省到贵。auto 只在这里面挑。 */
+/** From cheapest to priciest. auto picks only among these. */
 export const AUTO_CANDIDATES = Object.freeze(['compact', 'standard', 'full']);
-/** auto 的下限：最小格至少要到这一档，否则"这格是不是同一个镜头"都判断不了。 */
+/** auto's floor: the smallest cell must reach at least this tier, otherwise even "is this the same shot?" can't be judged. */
 const AUTO_MIN_READABILITY = 'shot';
 
 const READABILITY_RANK = Object.freeze({ composition: 0, shot: 1, scene: 2, text: 3 });
-/** 可读性从差到好。调用方要比较"够不够清楚"时用它，别自己排字符串数组。 */
+/** Readability from worst to best. Use this when comparing "legible enough"; don't hand-roll a string array. */
 export const READABILITY_ORDER = Object.freeze(['composition', 'shot', 'scene', 'text']);
 
 /**
- * auto 的**张数预算**：一段视频摊到几张图上，只由时长决定，跟切点密度无关。
+ * auto's **image-count budget**: how many sheets a video spreads over is decided
+ * by duration alone, independent of cut density.
  *
- * 这是用户 2026-11-01 的口径："让固定时长的一段视频有尽量相同的 chunk 数量，
- * 尽量 5 分钟一张图，或者 2~3 分钟一张图"。默认 240 s ≈ 4 分钟一张，落在他的区间中线：
- * 10 分钟 → 3 张，30 分钟 → 8 张，一部 2.5 小时的片子 → 37 张（整片概览时）。
+ * This is the user's 2026-11-01 wording: "a fixed-length video should have a
+ * roughly constant number of chunks — about one image per 5 minutes, or per 2~3
+ * minutes". The default of 240s ≈ 4 min/image sits mid-range in that window:
+ * 10 minutes → 3 images, 30 minutes → 8, a 2.5-hour film → 37 (whole-film overview).
  *
- * 为什么必须是"按时长"而不是"按张数上限"：切点密度能差一个数量级（一条 5 分钟的
- * 快剪 PV 有 300 刀，一段 5 分钟的讲座只有 3 刀）。同一句"最多 8 张"在两边意味着
- * 完全不同的钱和完全不同的画面。按时长定预算，用户每次付的钱才可预期。
+ * Why budget "by duration" rather than "an image-count cap": cut density varies by
+ * an order of magnitude (a 5-minute fast-cut PV can have 300 cuts; a 5-minute
+ * lecture has 3). The same "max 8 images" means completely different money and
+ * completely different pictures on either side. Budgeting by duration keeps the
+ * user's per-run cost predictable.
  */
 const AUTO_SECONDS_PER_IMAGE = 240;
 
 /**
- * 时长 → 这一窗最多几张图（auto 用）。环境变量 `DSH_STORYBOARD_SECONDS_PER_IMAGE` 可调。
- * @returns {number} 1..max 的整数
+ * Duration → max images for this window (used by auto). Tunable via env
+ * `DSH_STORYBOARD_SECONDS_PER_IMAGE`.
+ * @returns {number} integer in 1..max
  */
 export function autoSheetCap(duration, { secondsPerImage = AUTO_SECONDS_PER_IMAGE, max = 64 } = {}) {
   const per = Number(secondsPerImage) > 0 ? Number(secondsPerImage) : AUTO_SECONDS_PER_IMAGE;
@@ -537,13 +614,16 @@ export function autoSheetCap(duration, { secondsPerImage = AUTO_SECONDS_PER_IMAG
 }
 
 /**
- * 不封顶的张数是不是已经**失控**了（该强行兑现预算，哪怕格子变小）。
+ * Has the uncapped image count gone **out of control** (forcing the budget even
+ * at smaller cells)?
  *
- * 正常逻辑是"可读性优先"：压不进预算就退回不封顶。但有些片子（BBC《Mountains》：
- * 49 分钟、316 刀、其中 305 帧是 1 档大格）不封顶要 **344 张图 ≈ 8 万 token** ——
- * 那不是"多花一张"，是失控。超过 `max(64, 8×预算)` 就认定为失控。
+ * Normal logic is "legibility first": failing to fit the budget falls back to
+ * uncapped. But some footage (BBC's Mountains: 49 minutes, 316 cuts, 305 of them
+ * tier-1 big cells) needs **344 images ≈ 80k tokens** uncapped — that's not "one
+ * image more", that's runaway. Above `max(64, 8×budget)` treat it as out of control.
  *
- * 64 是绝对下限：5 分钟的 PV 就算要 60 张也不算失控（那是它真实的镜头数）。
+ * 64 is the absolute floor: a 5-minute PV legitimately wanting 60 images is not
+ * runaway (that's its real shot count).
  */
 export function shouldForceSheetCap(naturalBins, targetCap) {
   const n = Number(naturalBins);
@@ -553,18 +633,21 @@ export function shouldForceSheetCap(naturalBins, targetCap) {
 }
 
 /**
- * 从若干候选里挑一个。纯函数，便于单测。
+ * Pick one of the candidates. Pure function for easy unit testing.
  *
- * 排序口径（**钱优先，信息量其次**）：
- *   1. 张数少 —— 一张图 ≈ 384 token，这是唯一真正花钱的维度；
- *   2. 张数相同时**帧多**的赢 —— 同样的钱，多看几个瞬间；
- *   3. 再相同就按候选顺序（省的那档在前），保证结果可复现。
+ * Ordering criteria (**cost first, information second**):
+ *   1. Fewer images — one image ≈ 384 tokens, the only dimension that actually
+ *      costs money;
+ *   2. Tied on images, **more frames** wins — same money, more moments seen;
+ *   3. Still tied, follow candidate order (cheaper tier first) so results are
+ *      reproducible.
  *
- * 也就是说：只要能保持"最小格还认得出"，永远选最省的那档。**不做"更清楚优先"** ——
- * 在一个已经够用的画面上多花一倍钱，正是这次要治的病。
+ * In other words: as long as "the smallest cell stays legible", always take the
+ * cheapest option. **No "clarity first"** — paying double for an image that was
+ * already good enough is exactly the disease this fixes.
  *
  * @param {Array<{name:string, bins:number, frames?:number, minW:number, minH:number}>} variants
- * @returns {string|null} 选中的策略名；没有候选时 null
+ * @returns {string|null} chosen strategy name; null when there are no candidates
  */
 export function pickAutoStrategy(variants = []) {
   const ok = (Array.isArray(variants) ? variants : [])
@@ -573,12 +656,14 @@ export function pickAutoStrategy(variants = []) {
   const rank = (v) => READABILITY_RANK[readabilityOf(v.minW, v.minH)] ?? 0;
   const fits = ok.filter((v) => rank(v) >= READABILITY_RANK[AUTO_MIN_READABILITY]);
   const order = (v) => AUTO_CANDIDATES.indexOf(v.name);
-  // 一个都看不清时**先看钱，再看格子**。
+  // When nothing is legible, **check cost first, cell size second**.
   //
-  // 这里踩过坑：原来按"最小格面积最大"退，等于永远选 full —— 因为 full 把 1 档帧
-  // 原样留着（一帧独占整张画布），格子在数字上确实最大，可一张图就只能装一帧。
-  // 实测一条 191 刀的 5 分钟素材：full **59 张**、compact 9 张、skim 3 张，差 6.5 倍钱，
-  // 而三者都到不了 shot 可读性。反正都要糊，那就糊在少花钱的那一档上。
+  // Pitfall learned here: falling back by "largest smallest-cell area" always
+  // chose full — because full keeps tier-1 frames as-is (one frame owning the whole
+  // canvas), so its cells are numerically largest, yet one image only fits one frame.
+  // Measured on 5 minutes of footage with 191 cuts: full **59 images**, compact 9,
+  // skim 3 — a 6.5× price difference, and none of the three reaches shot
+  // readability anyway. If it will be blurry either way, blur on the cheaper tier.
   if (fits.length === 0) {
     return [...ok].sort((a, b) => (a.bins - b.bins)
       || ((b.minW * b.minH) - (a.minW * a.minH))
@@ -591,11 +676,11 @@ export function pickAutoStrategy(variants = []) {
 
 export function applyStrategy(tiers, strategy = DEFAULT_STRATEGY) {
   const s = STRATEGIES[resolveStrategy(strategy)] ?? STRATEGIES[DEFAULT_STRATEGY];
-  // 固定档：不管原来算出来是几档，全部压到同一档（恭喜发财档就是全 1/8）
+  // Fixed tier: whatever the density computed, push everything to one tier (brief is all-1/8)
   if (s.fixed) return tiers.map((t) => (Number(t) === 0 ? 0 : s.fixed));
   return tiers.map((t) => {
     const n = Number(t);
-    // 0 = 自由尺寸的补位帧：没有档位可调，原样保留
+    // 0 = free-size padding frame: no tier to adjust, keep as-is
     if (n === 0) return 0;
     let v = (Number.isFinite(n) ? n : TIER_MIN) + s.bump;
     if (s.floor) v = Math.max(s.floor, v);
@@ -603,71 +688,94 @@ export function applyStrategy(tiers, strategy = DEFAULT_STRATEGY) {
   });
 }
 
-/* ------------------------------------------------------------------ 积分取帧 */
+/* ------------------------------------------------------------------ integral sampling */
 
 /**
- * 积分阈值的**绝对**参考分："中等强度画面"每帧该有的变化量（0–255 尺度）。
+ * The **absolute** reference score for the integral threshold: how much change a
+ * frame of "medium-intensity footage" should carry (0–255 scale).
  *
- * 标定自真实素材的 clean 均分（剔除真切点 ±0.35s 后真正参与积分的样本）：
- * 慢节奏动画 0.79 / 实拍 2.92 / 连续运动 3.37 / 快剪 4.75 / 缓慢渐变 7.33。
- * 取 4 让"常规实拍运动"落在原来的 equivSeconds 附近，只在两端拉开差距。
+ * Calibrated from clean-segment means of real footage (samples that actually
+ * participate in integration after excluding ±0.35s around real cuts):
+ * slow animation 0.79 / live action 2.92 / continuous motion 3.37 / fast cutting
+ * 4.75 / slow dissolves 7.33.
+ * Choosing 4 puts "ordinary live-action motion" near the original equivSeconds
+ * and only spreads the extremes apart.
  */
 export const INTEGRAL_REF_SCORE = 4;
 
 /**
- * 积分阈值是按**这个帧率**标的（`T = 4 × 30 × 6` 正好落在设计的"6 秒一个采样点"上）。
+ * The integral threshold is calibrated at **this frame rate** (`T = 4 × 30 × 6`
+ * lands exactly on the designed "one sample point per 6 seconds").
  *
- * 之前这里写的是"实际 fps"，于是 T 随帧率线性涨，而 `acc` 累的逐帧分本来就与
- * 帧率成反比（帧间隔越短差越小）—— **Σscore 与 fps 无关**。两者相乘的结果是
- * 高帧率永远攒不够（实测同一段 60 秒素材、每秒累计 120 分：12fps 出 24 个采样点、
- * 30fps 出 10 个、60fps 只剩 5 个）。
+ * This used to say "actual fps", so T grew linearly with frame rate, while `acc`'s
+ * per-frame scores are already inversely proportional to fps (shorter frame gaps →
+ * smaller differences) — **Σscore is fps-independent**. Multiplying the two meant
+ * high frame rates never accumulated enough (measured on the same 60s footage at
+ * 120 score/sec: 12fps gave 24 sample points, 30fps gave 10, 60fps only 5).
  *
- * **和 `BASE_FPS` 是同一个数**（#90 nit）：阈值表和积分阈值都标在 30fps 上，
- * 换基准等于换掉整套标定，只改一个就会让两套判定错位。所以这里直接引用，不另写字面量。
+ * **Same number as `BASE_FPS`** (#90 nit): the threshold table and integral
+ * threshold are both calibrated at 30fps; changing the baseline invalidates the
+ * whole calibration, and changing only one desynchronizes the two decisions. So
+ * reference it directly instead of writing another literal.
  */
 export const INTEGRAL_BASE_FPS = BASE_FPS;
 
 /**
- * **积分采样点（假切点）**：沿时间累加画面变化率，累够阈值就记一个点、然后清零。
+ * **Integral sample points (pseudo-cut-points)**: accumulate the picture-change
+ * rate along time; once it crosses a threshold, record a point and reset.
  *
- * 这是用户要的"积分取帧"，顺序上**排在真切点之后**：
- *   - 真切点先定边界（它们是硬切，不能动）；
- *   - 假切点只在真切点之间补，并且离真切点太近就不补（真切点自己已经是边界）。
+ * This is the user-requested "integral frame sampling"; it runs **after real cut
+ * points**:
+ *   - real cuts define boundaries first (they are hard cuts, not to be moved);
+ *   - pseudo-cuts only fill between real cuts, and are skipped when too close to
+ *     one (a real cut is already a boundary).
  *
- * **阈值必须是绝对值**：`T = INTEGRAL_REF_SCORE × INTEGRAL_BASE_FPS × equivSeconds`。
- * 注意乘的是**基准帧率（30）而不是实际 fps** —— 逐帧分与 fps 成反比，Σscore 与 fps 无关，
- * 乘实际 fps 会让高帧率素材的采样点直接消失（见 `INTEGRAL_BASE_FPS` 的注释）。
+ * **The threshold must be absolute**: `T = INTEGRAL_REF_SCORE × INTEGRAL_BASE_FPS
+ * × equivSeconds`.
+ * Note it multiplies the **baseline frame rate (30), not the actual fps** —
+ * per-frame scores scale inversely with fps and Σscore is fps-independent; using
+ * the actual fps makes sample points vanish outright on high-frame-rate material
+ * (see `INTEGRAL_BASE_FPS`'s comment).
  *
- * 曾经写成 `T = 全片平均每秒变化量 × equivSeconds` —— 那是错的：画面动得越厉害，
- * 平均分越高，阈值也跟着涨，两者抵消，于是不管素材多快多慢，都是固定
- * `equivSeconds` 秒一个点（实测变化率 2/s 到 64/s 都输出 19 个点、间隔恒为 6.0s）。
- * 积分就此退化成等间隔抽样，"动的快的地方多取帧"这个能力完全消失。
- * 同一段素材内部的快慢差异（相对）当时是保留的，丢的是**整段素材的快慢**（绝对）。
+ * An earlier version wrote `T = footage-wide average change/sec × equivSeconds` —
+ * wrong: the more violently the picture moves, the higher both the average score
+ * and thus the threshold rise; they cancel out, so no matter how fast or slow the
+ * footage was, you always got a point every `equivSeconds` (measured: change rates
+ * from 2/s to 64/s all output 19 points with a constant 6.0s gap). Integration
+ * degenerated into uniform sampling and "sample more where things move" was lost
+ * entirely. Relative speed differences within one clip survived then; what was
+ * lost is the **absolute pace of the whole clip**.
  *
- * 换成绝对阈值后：慢素材要攒更久（帧少、格子大），快素材很快攒满（帧多、格子小），
- * 这才是用户要的"跟着画面走"。
+ * With an absolute threshold: slow footage accumulates longer (fewer frames,
+ * bigger cells), fast footage fills quickly (more frames, smaller cells) — that
+ * is the "follows the picture" behavior the user asked for.
  *
  * @param {{duration:number, series:Array<{t:number,score:number}>, cuts?:number[],
  *          start?:number, equivSeconds?:number, minGap?:number, skipNearCut?:number,
  *          fps?:number}} o
- * @returns {number[]} 采样时刻（绝对秒，升序）
+ * @returns {number[]} sample times (absolute seconds, ascending)
  */
 export function integralMarks({ duration, ...rest } = {}) {
   return integralAccum({ duration, ...rest }).marks;
 }
 
 /**
- * 积分器的**完整轨迹**：出点 + 每一帧的"攒了多少"。
+ * The integrator's **full trajectory**: the output points plus "how much has
+ * accumulated" for every frame.
  *
- * `integralMarks` 就是这个函数的 `.marks` —— **只有一份累加实现**。
- * 拆出来是为了训练：`q` 头如果只学"出点＝1、其余＝0"的二分类，它可以用
- * "哪一帧变化大"这个捷径蒙过去（因为阈值穿越点常常和变化尖峰重合），
- * 学不到真正的累加相位 —— 实测出点把时间轴切成的各段，累计变化的变异系数是
- * 积分器的 3~10 倍。改用 `frac` 当回归目标，排位就由累加量本身定义，绕不过去。
+ * `integralMarks` is just this function's `.marks` — **one accumulation
+ * implementation only**. It was split out for training: if the `q` head learns
+ * only the binary "output point = 1, rest = 0", it can cheat with the shortcut
+ * "whichever frame changes most" (threshold crossings often coincide with change
+ * spikes) and never learn the true accumulation phase — measured across segments
+ * split by output points, the coefficient of variation of accumulated change was
+ * 3~10× that of the integrator. Using `frac` as the regression target makes the
+ * ranking defined by accumulated amount itself, which can't be gamed.
  *
  * @returns {{marks:number[], frac:Float64Array, t:Float64Array, T:number}}
- *   `frac[i]` 是第 i 个有效采样点（`clean` 过滤后）的 `min(1, acc/T)`，
- *   触发时归零重新积 —— 也就是"距上次出点攒了多少"。
+ *   `frac[i]` is `min(1, acc/T)` at the i-th valid sample point (after `clean`
+ *   filtering), zeroing and re-accumulating on trigger — i.e. "how much has
+ *   accumulated since the previous output point".
  */
 export function integralAccum({
   duration, series = [], cuts = [], start = 0,
@@ -678,17 +786,21 @@ export function integralAccum({
     .filter((s) => Number.isFinite(s?.t) && s.t >= start && s.t < start + duration)
     .sort((a, b) => a.t - b.t);
   const real = [...cuts].filter((c) => Number.isFinite(c)).sort((a, b) => a - b);
-  // 真切点附近的分不参与累加：那一帧的分是"跨过这一刀"的差值（40~100），
-  // 混进来会把阈值抬到"只有连续狂甩才够"。
+  // Scores near real cuts don't participate in accumulation: that frame's score is
+  // the difference of "crossing this cut" (40~100); mixing it in would raise the
+  // threshold to "only continuous frantic cutting qualifies".
   const clean = pts.filter((s) => !real.some((c) => Math.abs(c - s.t) < skipNearCut));
-  // 阈值只跟"参考画面 + 时间"有关，**和本片自己的平均变化量无关**（见上面的说明）。
-  // 缺省用 series 自身的采样率推 fps：stats 是逐帧来的，间隔就是 1/fps。
+  // The threshold depends only on "reference footage + time"; **it has nothing to
+  // do with this clip's own average change** (see the note above).
+  // By default infer fps from the series' own sampling rate: stats arrive per
+  // frame, so the gap is 1/fps.
   const rate = Number(fps) > 0
     ? Number(fps)
     : (pts.length > 1 && pts[pts.length - 1].t > pts[0].t
       ? (pts.length - 1) / (pts[pts.length - 1].t - pts[0].t)
       : 12);
-  // 折算：用基准帧率，不用实际 fps（关掉 timeNormalize 就退回旧口径）
+  // Conversion: use the baseline frame rate, not actual fps (turning off
+  // timeNormalize falls back to the old behavior)
   const T = INTEGRAL_REF_SCORE * (timeNormalize ? INTEGRAL_BASE_FPS : rate) * equivSeconds;
 
   const marks = [];
@@ -705,9 +817,10 @@ export function integralAccum({
     acc += Math.max(0, Number(p.score) || 0);
     frac[i] = Math.min(1, acc / T);
     if (acc < T) continue;
-    acc = 0;                                   // 触发即清零，重新积
-    // 注意：minGap / 近切点这两道只是"这个点不记"，**清零已经发生了** ——
-    // 这是线上既有行为，不要"顺手改成先判后清"，那会让密度整体变高。
+    acc = 0;                                   // on trigger: reset to zero, start accumulating again
+    // Note: the minGap / near-real-cut checks only mean "this point isn't recorded";
+    // **the reset has already happened** — that's established production behavior.
+    // Don't "tidy it up" into check-then-reset; that would raise overall density.
     if (p.t - last < minGap) continue;
     if (real.some((c) => Math.abs(c - p.t) < skipNearCut)) continue;
     marks.push(+p.t.toFixed(3));
@@ -716,22 +829,26 @@ export function integralAccum({
   return { marks, frac, t, T };
 }
 
-/* ------------------------------------------------------------------ 帧序列 */
+/* ------------------------------------------------------------------ frame sequence */
 
 /**
- * 边界 → 帧序列（一段一帧）。
+ * Boundaries → frame list (one frame per segment).
  *
- * 边界 = 真切点 + 积分假切点 + 两端。太短的段（< minLen）并进前一段：
- * 0.03 秒的"段"取不出有意义的画面，只会多花一次 ffmpeg。
+ * Boundaries = real cuts + integral pseudo-cuts + both ends. Segments shorter
+ * than `minLen` merge into the previous one: a 0.03s "segment" yields no
+ * meaningful picture and just spends an extra ffmpeg run.
  *
- * `maxFrames <= 0` = **不封顶**（默认）。给了正数才按"合并最短的段"收缩：
- * 快剪区的段本来就短、相邻画面也最像，合并它们的损失最小；长镜头每段只有一帧，动了就整段消失。
+ * `maxFrames <= 0` = **uncapped** (default). With a positive number the list
+ * shrinks by "merge the shortest segments": fast-cut regions have short segments
+ * and adjacent frames look most alike, so merging them loses the least; a long
+ * shot has exactly one frame per segment — touching it erases the whole segment.
  *
- * 每段带 `via`，说明它是被什么切出来的：
- *   'cut'   真切点之后 —— 一个独立的镜头
- *   'mark'  积分假切点之后 —— 画面在**连续变化**，攒够了才切一刀
- *   'start' 片头第一段
- * 假切点的段要给更小的格子（见 `applyMarkBoost`）。
+ * Each segment carries `via`, saying what cut it out:
+ *   'cut'   after a real cut — an independent shot
+ *   'mark'  after an integral pseudo-cut — the picture is **continuously
+ *           changing**; integration triggered and cut here
+ *   'start' the very first segment of the video
+ * Pseudo-cut segments should get smaller cells (see `applyMarkBoost`).
  *
  * @returns {Array<{from:number,to:number,t:number,cut:boolean,via:'cut'|'mark'|'start'}>}
  */
@@ -740,7 +857,8 @@ export function framesFromBounds({
 } = {}) {
   if (!(duration > 0)) throw new RangeError(`duration must be > 0, got ${duration}`);
   const rawCap = Number(maxFrames);
-  // 0 / 负数 / 非数字 = 不限。**不要**用 `|| 1` 兜底：那会把"没限制"变成"最多一帧"
+  // 0 / negative / non-number = uncapped. **Do not** fall back with `|| 1`: that
+  // would turn "no limit" into "at most one frame"
   const cap = Number.isFinite(rawCap) && rawCap > 0 ? Math.max(1, Math.round(rawCap)) : Infinity;
   const cutSet = new Set(cuts.map((c) => +Number(c).toFixed(3)));
   const markSet = new Set(marks.map((c) => +Number(c).toFixed(3)));
@@ -771,7 +889,7 @@ export function framesFromBounds({
     return [{ from: start, to: start + duration, t: start + duration / 2, cut: false, via: 'start' }];
   }
 
-  // 合并最短段 → 直到不超过上限
+  // Merge shortest segments → until within the cap
   while (segs.length > cap) {
     let k = 0;
     for (let i = 1; i < segs.length; i += 1) {
@@ -795,26 +913,31 @@ export function framesFromBounds({
 }
 
 /**
- * **静态长镜头的密度兜底**（issue #87）。
+ * **Density fallback for static long shots** (issue #87).
  *
- * 病：密度只由切点推。一段 PPT / 课件 / 单机位讲座，全片可能只有 1 个切点，
- * 于是整段被当成"一个镜头"，钉死 1 帧/格、一格 40 秒 —— 中间翻过去的十几页全看不见，
- * 而且清单里没有任何提示，调用方以为"成功了"。
+ * The disease: density is driven by cut points alone. In a PPT / slide deck /
+ * single-camera lecture there may be only 1 cut in the whole video, so it's
+ * treated as "one shot" — pinned at 1 frame/cell with a 40-second cell. A dozen
+ * pages flipped through in between become invisible, and the manifest gives no
+ * hint, so callers believe it "succeeded".
  *
- * 这不是"切点检测不够灵"：幻灯片翻页是**内容替换**，不是镜头变化；扫描器的面积门槛
- * （`cutAbs` / mc 80）本来就是给影视素材定的。所以这里做的是**按时间兜底**，不是调阈值：
- * 切点撑不起密度时，至少每 `STATIC_SHOT_MAX_SEC` 秒留一帧。
+ * This isn't "cut detection not sensitive enough": slide transitions are
+ * **content replacement**, not shot changes; the scanner's area threshold
+ * (`cutAbs` / mc 80) was tuned for filmed footage. So what's implemented here is a
+ * **time-based floor**, not threshold tuning: when cuts can't produce enough
+ * density, keep at least one frame every `STATIC_SHOT_MAX_SEC` seconds.
  *
- * 只在"整个窗口 ≤1 个真切点"时生效，且帧数封顶 `STATIC_SHOT_MAX_FRAMES` ——
- * 一段 40 分钟的单机位讲座不该按时间切出 80 帧。
+ * Only applies when "the whole window has ≤1 real cut", and frames are capped at
+ * `STATIC_SHOT_MAX_FRAMES` — a 40-minute single-camera lecture must not be sliced
+ * into 80 frames by time alone.
  */
 export const STATIC_SHOT_MAX_SEC = 30;
 export const STATIC_SHOT_MAX_FRAMES = 8;
-/** 短于这个长度的窗口不兜底：十几秒的单镜头本来就该一帧 */
+/** Windows shorter than this get no fallback: a ten-second single shot is rightly one frame */
 export const STATIC_SHOT_MIN_SEC = 60;
 
 /**
- * 这个窗口要不要走时间兜底（纯函数，好测）。
+ * Does this window need the time floor (pure function, easy to test)?
  *
  * @param {{segs?:Array<{from:number,to:number,cut?:boolean}>, duration?:number,
  *          minSec?:number, maxSec?:number}} o
@@ -824,22 +947,26 @@ export function needsTimeFloor({ segs = [], duration = 0, minSec = STATIC_SHOT_M
   maxSec = STATIC_SHOT_MAX_SEC } = {}) {
   if (!(duration >= minSec)) return false;
   const realCuts = segs.filter((s) => s?.cut === true).length;
-  if (realCuts > 1) return false;                       // 密度能算出来，不插手
+  if (realCuts > 1) return false;                       // density is computable, don't interfere
   return segs.some((s) => (Number(s.to) - Number(s.from)) > maxSec);
 }
 
 /**
- * 把过长的段按时间切开（纯函数，不改入参）。
+ * Split over-long segments by time (pure function; input untouched).
  *
- * 每次都挑**当前最长**的那一段，一次切成"够用的等分"，直到都 ≤ `maxSec` 或总帧数到 `cap`。
- * 切出来的新段 `via: 'time'`（清单靠它说"这段是按时间兜底的"），
- * 只有第一段继承原来的 `cut` 标记。
+ * Each round picks the **currently longest** segment and splits it once into
+ * "just enough equal parts", until all are ≤ `maxSec` or total frames hit `cap`.
+ * New segments get `via: 'time'` (the manifest uses it to say "this segment came
+ * from the time floor"); only the first part inherits the original `cut` flag.
  *
- * **为什么不是"每次切两半"**（issue #89）：二分是"切到 ≤maxSec **或** 撞 cap 就停"，
- * 撞 cap 时会留下超标的格子 —— 而清单一直写着 `≤maxSec each`，实测有 39.6 秒的格子，
- * 下游模型照着这句话算就会对不上账。改成按需等分：一段 90 秒要 ≤30 秒就是切 3 刀，
- * 不是先切 45+45 再各来一刀（4 段），同样满足上限但少吃一个额度，cap 就不容易撞。
- * 真撞上了也没关系：`splitStaticShots` 只负责尽力，清单会报**实际最长那一格**。
+ * **Why not "halve every time"** (issue #89): bisection stops at "≤ maxSec **or**
+ * cap hit", and hitting the cap leaves oversized cells — while the manifest keeps
+ * claiming `≤maxSec each`. A measured 39.6s cell means a downstream model doing
+ * math on that claim gets its accounting wrong. Need-based even splitting: a 90s
+ * segment to be ≤30s is split into 3 in one go — not 45+45 first then each once
+ * more (4 parts); it satisfies the cap while spending one slot less, so hitting
+ * the cap is rarer. If it does get hit, that's fine: `splitStaticShots` only
+ * promises best effort and the manifest reports **the actually longest cell**.
  *
  * @param {Array<{from:number,to:number,cut?:boolean,via?:string}>} segs
  * @param {{maxSec?:number, cap?:number}} [o]
@@ -858,18 +985,19 @@ export function splitStaticShots(segs, { maxSec = STATIC_SHOT_MAX_SEC,
       const len = out[i].to - out[i].from;
       if (len > maxSec && (k === -1 || len > out[k].to - out[k].from)) k = i;
     }
-    if (k === -1) break;                                 // 没有超标段了
+    if (k === -1) break;                                 // no oversized segments left
     const s = out[k];
     const len = s.to - s.from;
     if (!(len > 0)) break;
-    // 这一段要切成几片才 ≤maxSec（至少 2 片）；额度不够就按剩下的用完为止
+    // How many parts this segment needs to get ≤ maxSec (at least 2); when short
+    // of budget, use whatever is left
     const want = Math.max(2, Math.min(Math.ceil(len / maxSec - 1e-9), limit - out.length + 1));
     out.splice(k, 1, ...evenSplit(s, want));
   }
   return out;
 }
 
-/** 把一段等分成 `k` 片；端点取原值，露点误差不会累积到总时长上 */
+/** Split one segment into `k` equal parts; endpoints keep their exact values so rounding error doesn't accumulate into total duration */
 function evenSplit(s, k) {
   const parts = [];
   const step = (s.to - s.from) / k;
@@ -887,36 +1015,43 @@ function evenSplit(s, k) {
 }
 
 /**
- * **积分假切点切出来的帧，档位提 `MARK_BOOST`（3）档。**
+ * **Frames cut by integral pseudo-cut-points get their tier raised by
+ * `MARK_BOOST` (3).**
  *
- * 真切点是"换镜头"，假切点是"这一段一直在变、攒够了才切"——后者没有硬边界，
- * 一帧代表不了多久，所以给更小的格子（1/1 → 1/4、1/4 → 1/7）。
+ * A real cut means "shot change"; a pseudo-cut means "this stretch kept changing
+ * and integration had to trigger" — the latter has no hard boundary, so one frame
+ * represents very little time; give it a smaller cell (1/1 → 1/4, 1/4 → 1/7).
  *
- * 加在 `applyStrategy` **之前**：策略是全局偏向（quality 全体升一档），
- * 假切点的额外加成是内容驱动的，两者叠起来才能让"运动段"在任何策略下都比周围细。
+ * Applied **before** `applyStrategy`: strategies are a global bias (quality bumps
+ * everything one tier), while the pseudo-cut bonus is content-driven. Stacking the
+ * two keeps "moving segments" finer than their surroundings under any strategy.
  */
 export const MARK_BOOST = 3;
 
 export function applyMarkBoost(tiers, segs, boost = MARK_BOOST) {
   return tiers.map((t, i) => {
     const n = Number(t);
-    if (n === 0) return 0;                     // 自由尺寸的补位帧不参与档位加成
+    if (n === 0) return 0;                     // free-size padding frames don't take the tier bonus
     const extra = segs[i]?.via === 'mark' ? boost : 0;
     return Math.max(TIER_MIN, Math.min(TIER_MAX, (Number.isFinite(n) ? n : TIER_MIN) + extra));
   });
 }
 
 /**
- * **档位映射表**：模型直接说"原 1 档的帧给我放到 3 档、5 档以上全都按 4 档算"。
+ * **Tier mapping table**: the model says directly, "put original tier-1 frames at
+ * tier 3, and treat everything from tier 5 up as tier 4".
  *
- * 这是最后一道闸门，接在 `applyStrategy` 之后 —— 前面那套（切点密度 → 档位 → 策略）
- * 是算法自己的判断，这里是调用方的覆盖意见，说啥就是啥：
+ * This is the final gate, applied after `applyStrategy` — the earlier chain
+ * (cut density → tiers → strategy) is the algorithm's own judgment; this is the
+ * caller's override and its word is final:
  *
- *     { 1: 3, 2: 2, 5: 4, 6: 4, 7: 4, 8: 4 }   // 长镜头放大、快剪全部合并到 1/4
- *     { 1: 1, 2: 1 }                            // 只要两档，其余不动
+ *     { 1: 3, 2: 2, 5: 4, 6: 4, 7: 4, 8: 4 }   // enlarge long shots, merge all fast cuts to 1/4
+ *     { 1: 1, 2: 1 }                            // keep only two tiers, leave the rest
  *
- * **没写的档位原样保留**（不是"消失"），补位帧（tier 0）不参与映射。
- * 映射到同一档 = 合并视觉尺寸；全映射到 1 = 每帧满格（张数会炸，清单会报）。
+ * **Tiers not listed stay as-is** (they don't "disappear"); padding frames
+ * (tier 0) are not mapped.
+ * Mapping several tiers to one = merging visual sizes; mapping everything to 1 =
+ * every frame full-size (image count explodes, and the manifest will report it).
  *
  * @param {number[]} tiers
  * @param {Record<number|string, number>|null} map
@@ -933,12 +1068,12 @@ export function applyTierMap(tiers, map) {
   if (Object.keys(norm).length === 0) return tiers;
   return tiers.map((t) => {
     const n = Math.round(Number(t));
-    if (n === 0) return 0;                    // 自由尺寸帧不映射
+    if (n === 0) return 0;                    // free-size frames are not mapped
     return norm[n] ?? n;
   });
 }
 
-/** 档位分布，给清单用：`{1:2, 3:8, 4:5}`。 */
+/** Tier distribution, for the manifest: `{1:2, 3:8, 4:5}`. */
 export function tierHistogram(tiers) {
   const out = {};
   for (const t of tiers) out[t] = (out[t] ?? 0) + 1;
@@ -946,13 +1081,15 @@ export function tierHistogram(tiers) {
 }
 
 /**
- * 可读性分档：清单要据此说"这格能不能认字"，而不只是报两个数字。
- * 口径是**像素**不是比例 —— 换画布大小不该改变"读不清"这个结论。
+ * Readability classes: the manifest uses them to say "can you read this cell",
+ * not just report two numbers.
+ * The measure is **pixels**, not ratios — changing the canvas size must not change
+ * the "illegible" verdict.
  *
- *   text        480×270 以上，字能认
- *   scene       320×180 以上，能认出脸和动作
- *   shot        160×90 以上，能分辨"是不是同一个镜头"
- *   composition 再小就只是色块
+ *   text        480×270 and up, text is legible
+ *   scene       320×180 and up, faces and actions recognizable
+ *   shot        160×90 and up, "same shot or not" distinguishable
+ *   composition anything smaller is just color blocks
  */
 export function readabilityOf(w, h) {
   const area = (Number(w) || 0) * (Number(h) || 0);

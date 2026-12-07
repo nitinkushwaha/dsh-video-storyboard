@@ -1,38 +1,49 @@
 /**
- * shadow.js — CfC 的 `cut` 头**推理**（`predictCuts`）+ 阴影对照（`shadowPass`）+ 接管闸（`liquidDecision`）。
+ * shadow.js — CfC `cut` head **inference** (`predictCuts`) + shadow A/B comparison
+ * (`shadowPass`) + takeover gate (`liquidDecision`).
  *
- * ## 它解决的问题
+ * ## The problem it solves
  *
- * `cut` 头在 BBC / SHOT 上是 96.4 / 73.6（±2 帧），线上运动补偿基线是 90.1 / 69.1。
- * 但那是**别人的素材**。要回答"换到我自己的片子上会不会更差"，只有一个诚实的办法：
- * 两边同时跑，逐段记下它们分歧多少。这就是 shadow —— 不改输出，只攒证据。
+ * The `cut` head scores 96.4 / 73.6 (±2 frames) on BBC / SHOT; the production
+ * motion-compensation baseline is 90.1 / 69.1. But that is **someone else's footage**.
+ * The only honest way to answer "will it get worse on my own clips" is to run both
+ * sides at once and record, segment by segment, how much they diverge. That is
+ * shadow — it changes no output, it only accumulates evidence.
  *
- * ## 三档开关（`~/.dsh/video.json` 的 `sceneDetector`）
+ * ## Three-way switch (`sceneDetector` in `~/.dsh/video.json`)
  *
- *   `hsv`     现有行为，一行不变（默认）
- *   `shadow`  两条都跑，**只写日志**；输出边界仍然来自 `hsv`
- *   `liquid`  边界改用模型出；**带兜底闸**（`liquidDecision`）—— 跑挂 / 0 刀 /
- *             刀数不到 hsv 的 40% 就退回 `hsv` 并写明原因。模型只验过"有硬切的
- *             真人剪辑"，拿它去切录屏/动效素材会几乎不出点（实测 213 刀 → 4 刀）。
+ *   `hsv`     existing behavior, unchanged line for line (default)
+ *   `shadow`  runs both pipelines and **only logs**; output boundaries still come from `hsv`
+ *   `liquid`  boundaries switch to the model; **has a fallback gate** (`liquidDecision`) —
+ *             on failure / 0 cuts / fewer than 40% of hsv's cut count it falls back to
+ *             `hsv` and records why. The model was validated only on "live-action
+ *             footage with hard cuts"; on screencasts/motion graphics it produces
+ *             almost no cut points (measured 213 → 4).
  *
- * ## 两条硬约束
+ * ## Two hard constraints
  *
- * 1. **不碰 hsv 路径**。所以这里不挂在 `scanShots` 的回调上，而是**自己再解一遍码**。
- *    代价是 shadow/liquid 各多一次全量解码（≈ 扫描本身的耗时），换来的是：
- *      - 扫描命中缓存、或 `precomputed` 复用时，依然有帧可用（挂在扫描上时那种情况根本没有帧）；
- *      - 降采样只发生在这一层，不污染线上扫描；
- *      - 回滚只需要把配置改回 `hsv`，不需要回滚代码。
- * 2. **任何错误都必须吞掉**。模型缺失、版本不符、OOM、ffmpeg 挂了 —— 一律记一条
- *    `ok:false` 的日志然后返回，绝不让导出失败。见 `shadowPass()` 的 catch。
+ * 1. **Never touch the hsv path**. So instead of hooking into `scanShots`' callback,
+ *    this file **decodes once more on its own**. The cost is one extra full decode
+ *    per shadow/liquid pass (≈ the scan's own runtime); what it buys:
+ *      - frames are still available when the scan hits cache or `precomputed` is
+ *        reused (hooked onto the scan, that case would have no frames at all);
+ *      - downsampling happens only in this layer and never pollutes the production scan;
+ *      - rollback is just flipping config back to `hsv`, no code rollback.
+ * 2. **Every error must be swallowed**. Missing model, version mismatch, OOM, ffmpeg
+ *    crash — always log one `ok:false` line and return; never let the export fail.
+ *    See the catch in `shadowPass()`.
  *
- * ## 与训练严格一致的三件事（错一件，分歧率就是噪声）
+ * ## Three things that must match training exactly (get one wrong and the divergence rate is noise)
  *
- * 1. **特征顺序与版本**：`FEATURE_VERSION` 对不上直接拒绝加载。
- * 2. **标准化**：`(x - mean) / std`，mean/std 从模型文件里读，不许在本片重算。
- * 3. **`dt` 置零 + `dropped` 置零**：训练时它们就是 0（防帧率/片内位置泄漏），推理必须同样。
+ * 1. **Feature order and version**: a `FEATURE_VERSION` mismatch refuses to load outright.
+ * 2. **Normalization**: `(x - mean) / std`, with mean/std read from the model file —
+ *    never recomputed on this clip.
+ * 3. **`dt` zeroed + `dropped` zeroed**: training had them at 0 (guards against
+ *    frame-rate / in-clip position leakage); inference must do the same.
  *
- * 这三条和 `bench/eval/detectors/liquid.mjs` 是同一个口径 —— 验证办法是拿同一段素材
- * 两条路各跑一次，`predCuts` 必须逐位相同（见交接 §4 的验收）。
+ * These three follow the same convention as `bench/eval/detectors/liquid.mjs` — to
+ * verify, run the same clip once through each path; `predCuts` must be bit-identical
+ * (see the handoff §4 acceptance).
  */
 
 import { spawn } from 'node:child_process';
@@ -48,43 +59,48 @@ import { decodeCuts, forward, pickTheta } from './cfc.js';
 import { cacheDir } from './cache.js';
 
 /**
- * 允许的 `sceneDetector` 取值。
+ * Allowed `sceneDetector` values.
  *
- * ⚠️ **顺序不再代表默认值** —— 默认由 `DEFAULT_SCENE_DETECTOR` 决定（见下）。
- * 以前这里靠"第一个就是默认"隐式表达，改默认时得连带挪数组，容易漏。
+ * ⚠️ **Order no longer encodes the default** — the default comes from
+ * `DEFAULT_SCENE_DETECTOR` (below). It used to be implied by "the first entry is
+ * the default", which forced shuffling this array on every default change — easy to miss.
  */
 export const SCENE_DETECTORS = Object.freeze(['hsv', 'shadow', 'liquid', 'lnn']);
 
 /**
- * 用户可见的名字 → 内部名字。
+ * User-visible name → internal name.
  *
- * 设置页和文档里说的是 **`lnn`**（"取帧算法：hsv / lnn"），而内部实现一开始叫
- * `liquid`（因为它接管边界、hsv 退成影子）。名字换了但**值不换** ——
- * 旧配置、旧日志、`bench/` 里那一堆脚本都还写着 `liquid`，一次全改会牵连几十处
- * 而没有任何行为收益。所以 `lnn` 只是入口别名，读到就规范成 `liquid`。
+ * The settings page and docs say **`lnn`** ("frame-differencing algorithm: hsv / lnn"),
+ * while the internal implementation was first named `liquid` (it takes over boundaries
+ * and hsv becomes the shadow). The name changed but **the value did not** — old
+ * configs, old logs and all those `bench/` scripts still say `liquid`; renaming
+ * everything at once would touch dozens of spots for zero behavioral gain. So `lnn`
+ * is an entry alias only, normalized to `liquid` on read.
  */
 const SCENE_ALIASES = Object.freeze({ lnn: 'liquid' });
 
 /**
- * **默认取帧算法。**
+ * **Default frame-differencing algorithm.**
  *
- * 2026-11-22 由用户拍板从 `hsv` 改成 `lnn`：真实成片上干净素材 +3.7、
- * 跨域留出 +5.1/+8.4，而且模型那一遍走帧复用后基本不额外花时间（见
- * `LNN-优化-交接-20261122.md` §8.4）。
+ * On 2026-11-22 the user decided to switch from `hsv` to `lnn`: clean material +3.7
+ * on real finished videos, cross-domain holdout +5.1/+8.4; and with frame reuse the
+ * model pass adds almost no extra time (see `LNN-opt-handoff-20261122.md` §8.4).
  *
- * **已知代价**（选默认前必须知道）：淡入/黑场开头那一段会退化（实测 −8.8），
- * 而兜底闸是整窗口判的，挡不住局部塌陷。所以 `hsv` 必须一直是**一键可回**的退路：
- * 设置页里选 hsv、或 `runStoryboard({ sceneDetector: 'hsv' })`。
+ * **Known cost** (must know before picking a default): fade-in / black lead-in
+ * openings degrade (measured −8.8), and the fallback gate judges whole windows, so
+ * it cannot stop a local collapse. `hsv` must therefore stay a **one-click rollback**:
+ * pick hsv in settings, or `runStoryboard({ sceneDetector: 'hsv' })`.
  */
 export const DEFAULT_SCENE_DETECTOR = 'lnn';
 
 /**
- * 把用户写的值规范成内部模式名。
+ * Normalizes a user-written value into the internal mode name.
  *
- * 空值、认不出来的值**都走默认**（`DEFAULT_SCENE_DETECTOR`）—— "写错了"和"没写"
- * 对用户来说是同一件事，不该一个用模型一个不用。
+ * Empty and unrecognized values **both fall back to the default**
+ * (`DEFAULT_SCENE_DETECTOR`) — "misspelled" and "not set" are the same thing to a
+ * user; they must not get the model in one case and not the other.
  *
- * @param {string} value `video.json` 的 `sceneDetector`，或设置页/工具参数传来的值
+ * @param {string} value `sceneDetector` from `video.json`, or a value passed in from settings/tool params
  * @returns {'hsv'|'shadow'|'liquid'}
  */
 export function normalizeSceneDetector(value) {
@@ -95,53 +111,62 @@ export function normalizeSceneDetector(value) {
 }
 
 /**
- * 内部模式名 → 用户可见的算法名。
+ * Internal mode name → user-visible algorithm name.
  *
- * 设置页、清单里都说 **`lnn`**；`liquid` 只是内部实现的名字（见 `SCENE_ALIASES`）。
+ * Settings and manifests say **`lnn`**; `liquid` is only the internal implementation
+ * name (see `SCENE_ALIASES`).
  */
 export function sceneAlgorithmLabel(mode) {
   return mode === 'liquid' ? 'lnn' : mode;
 }
 
 /**
- * **内置模型**（随包分发，约 210 KB）。
+ * **Bundled model** (shipped with the package, ~210 KB).
  *
- * 早先的决定是"包里不带大件，没配 `liquidModel` 就退回 hsv"。那条在"只有开发者会开
- * liquid"时成立；现在它是一个给用户点的设置项 —— 选了算法还要手填模型路径，
- * 等于没做。所以把 v4 部署权重放进来，`liquidModel` 留作覆盖（想试别的权重才填）。
+ * The earlier decision was "no big files in the package; fall back to hsv when
+ * `liquidModel` is unset". That held while "only developers enable liquid"; now it
+ * is a user-facing setting — picking an algorithm and then hand-typing a model path
+ * amounts to not shipping it. So the v4 deployment weights ship in-package, and
+ * `liquidModel` stays as an override (fill it only to try other weights).
  *
- * 权重是 `--all-train` 训的（in-sample），所以它**只保证链路不崩**；
- * 要判断准不准看留出折（`out/joint-v4/`），见 `LNN-优化-交接-20261122.md` §8。
+ * The weights were trained with `--all-train` (in-sample), so they **only guarantee
+ * the pipeline does not crash**; for accuracy look at the holdout folds
+ * (`out/joint-v4/`), see `LNN-opt-handoff-20261122.md` §8.
  */
 export const BUNDLED_MODEL = fileURLToPath(new URL('./lnn-model.json', import.meta.url));
 /**
- * 「两个切点算一致」的容差（帧）。**必须等于 `bench/eval/datasets.mjs` 的 `TOL_FRAMES`**：
- * 分歧率的判据要和 96.4 / 73.6 那两个数字同一把尺子，否则"分歧 5%"和"F1 掉 5 个点"
- * 会被当成两件事，实际上它们是一件事。
+ * Tolerance (frames) for "two cut points count as the same". **Must equal
+ * `bench/eval/datasets.mjs`'s `TOL_FRAMES`**: the divergence-rate criterion has to
+ * share one ruler with those 96.4 / 73.6 numbers, otherwise "5% divergence" and
+ * "F1 down 5 points" would be treated as two things when they are one.
  */
 export const TOL_FRAMES = 2;
 
-/** 一次 shadow 最多收多少帧。再长就要求把 `shadowStride` 调大（不自动降采样，见文件头）。 */
+/** Max frames a single shadow run collects. Longer clips must raise `shadowStride` (no auto-downsampling — see file header). */
 export const MAX_SHADOW_FRAMES = 1_200_000;
 
 /**
- * `liquid` 的兜底闸：模型出的刀数不到 hsv 的这个比例就不许接管。
+ * `liquid`'s fallback gate: below this ratio of hsv's cut count, the model may not take over.
  *
- * 为什么需要：模型只在 BBC/SHOT 这类"有硬切的真人剪辑"上验过。切到录屏/动效素材上
- * 它会**几乎不出点**（实测一支 29 分钟的 motion-graphics 解析片：hsv 213 刀、模型 4 刀，
- * 比值 1.9%）。没有这道闸，`liquid` 会把整片压成几帧 —— 这不是"效果差一点"，
- * 是**输出直接不可用**。
+ * Why it exists: the model was validated only on "live-action footage with hard
+ * cuts" like BBC/SHOT. On screencasts/motion graphics it **produces almost no cut
+ * points** (measured on a 29-minute motion-graphics explainer: hsv 213 cuts, model
+ * 4 — a ratio of 1.9%). Without this gate `liquid` would flatten the whole video
+ * into a few frames — not "slightly worse", but **output outright unusable**.
  *
- * 0.4 不是调出来的阈值，是"吹哨"用的：真剪辑片上模型与 hsv 的刀数一直在同一量级
- * （BBC 31 vs 29、SHOT 12 vs 12），掉到 40% 以下只可能是域不对。
+ * 0.4 is not a tuned threshold; it is a whistle-blower: on real edited footage the
+ * model's and hsv's cut counts stay in the same magnitude (BBC 31 vs 29, SHOT 12
+ * vs 12), so dropping below 40% can only mean the domain is wrong.
  */
 export const LIQUID_MIN_RATIO = 0.4;
 
 /**
- * `liquid` 该不该接管。**纯函数** —— 判据和日志分开，才测得动。
+ * Whether `liquid` may take over. **Pure function** — criteria kept apart from
+ * logging so it stays testable.
  *
- * 注意这里**只看"能不能用"，不看"谁更准"**：更准与否是 shadow 日志要回答的问题，
- * 而这条闸只回答"让模型出边界会不会把这一段搞坏"。
+ * Note this checks only "is it usable", not "which is more accurate": accuracy is
+ * the question the shadow log answers; this gate only asks "would letting the model
+ * produce boundaries break this segment".
  *
  * @param {{ok?:boolean, cutsHsv?:number, cutsLiquid?:number, error?:string|null}} o
  * @returns {{accept:boolean, reason:string|null}}
@@ -149,39 +174,41 @@ export const LIQUID_MIN_RATIO = 0.4;
 export function liquidDecision({
   ok = true, cutsHsv = 0, cutsLiquid = 0, error = null,
 } = {}) {
-  if (!ok) return { accept: false, reason: `模型没跑成：${error ?? '未知原因'}` };
-  if (cutsLiquid === 0 && cutsHsv === 0) return { accept: false, reason: '两边都没出点，没必要换' };
-  if (cutsLiquid === 0) return { accept: false, reason: `模型 0 刀（hsv 有 ${cutsHsv} 刀），这类素材它不认` };
+  if (!ok) return { accept: false, reason: `model run failed: ${error ?? 'unknown reason'}` };
+  if (cutsLiquid === 0 && cutsHsv === 0) return { accept: false, reason: 'neither side produced cuts; no reason to switch' };
+  if (cutsLiquid === 0) return { accept: false, reason: `model produced 0 cuts (hsv has ${cutsHsv}); this material type is not recognized` };
   if (cutsHsv > 0 && cutsLiquid < cutsHsv * LIQUID_MIN_RATIO) {
     return {
       accept: false,
-      reason: `模型只出 ${cutsLiquid} 刀，不到 hsv ${cutsHsv} 刀的 ${Math.round(LIQUID_MIN_RATIO * 100)}%（域不对，退回 hsv）`,
+      reason: `model produced only ${cutsLiquid} cuts, under ${Math.round(LIQUID_MIN_RATIO * 100)}% of hsv's ${cutsHsv} (wrong domain; falling back to hsv)`,
     };
   }
   return { accept: true, reason: null };
 }
 
 /**
- * 默认日志位置：`cacheDir()/shadow-cuts.jsonl`。
+ * Default log location: `cacheDir()/shadow-cuts.jsonl`.
  *
- * 和 `seen.jsonl` / `watch.json` 同一个目录 —— 那是插件的数据目录，而 `pruneCache()`
- * 只清 `*.json`，`.jsonl` 不会被当成缓存删掉。`_pv_frames` 那种"跑完就丢"的临时目录不合适：
- * 分歧率是要攒起来做判断的。
+ * Same directory as `seen.jsonl` / `watch.json` — the plugin's data dir, where
+ * `pruneCache()` only cleans `*.json`, so `.jsonl` is never deleted as cache. A
+ * "discard after run" temp dir like `_pv_frames` would be wrong: divergence rates
+ * are meant to accumulate into a judgment.
  */
 export function shadowLogPath(env = process.env) {
   return join(cacheDir(env), 'shadow-cuts.jsonl');
 }
 
 /**
- * 读 `~/.dsh/video.json` 里的取帧算法配置。**两个键都可缺省**，缺省 = `DEFAULT_SCENE_DETECTOR`
- * （当前是 `lnn`；要回到纯像素差分就显式写 `"sceneDetector": "hsv"`）。
+ * Reads the frame-differencing config from `~/.dsh/video.json`. **Both keys are
+ * optional**; missing = `DEFAULT_SCENE_DETECTOR` (currently `lnn`; to return to
+ * pure pixel differencing, write `"sceneDetector": "hsv"` explicitly).
  *
  * `shadowFrames`：
- *   `tap`（默认）  扫描那一遍顺便把帧喂给模型，**模型不再单独解码**
- *   `decode`       老行为：模型自己再解一遍（想单独回滚"帧复用"这一条时用）
+ *   `tap` (default)  the scan pass feeds frames to the model on the fly — **no separate decode**
+ *   `decode`         old behavior: the model decodes again itself (use to roll back just "frame reuse")
  *
- * @param {object} cfg 已经解析过的 video.json
- * @param {{env?:object}} [o] 只给测试用；`shadowLog` 可覆盖日志路径
+ * @param {object} cfg already-parsed video.json
+ * @param {{env?:object}} [o] tests only; `shadowLog` overrides the log path
  * @returns {{mode:string, model:string|null, stride:number, logPath:string, note:string|null}}
  */
 export function readSceneConfig(cfg = {}, { env = process.env } = {}) {
@@ -197,12 +224,13 @@ export function readSceneConfig(cfg = {}, { env = process.env } = {}) {
   const logPath = typeof raw.shadowLog === 'string' && raw.shadowLog.trim()
     ? raw.shadowLog.trim()
     : shadowLogPath(env);
-  // 认不出来的名字不静默当默认：悄悄降级会让人以为 shadow 开着而一条日志都没有
+  // Unknown names do not silently become the default: a quiet downgrade would make
+  // people think shadow is on while not a single log line appears
   if (!known) {
     return {
       mode: normalizeSceneDetector(''),
       model, stride, frames, logPath,
-      note: `sceneDetector 不认识：${modeRaw}；这次按 ${DEFAULT_SCENE_DETECTOR} 跑`,
+      note: `unknown sceneDetector: ${modeRaw}; running as ${DEFAULT_SCENE_DETECTOR} this time`,
     };
   }
   return {
@@ -210,13 +238,13 @@ export function readSceneConfig(cfg = {}, { env = process.env } = {}) {
   };
 }
 
-/** 升序数值数组；丢掉 NaN 与非数字。 */
+/** Ascending numeric array; drops NaN and non-numbers. */
 function toSortedNums(list) {
   if (!Array.isArray(list)) return [];
   return list.map(Number).filter(Number.isFinite).sort((a, b) => a - b);
 }
 
-/** 升序数组里第一个 ≥ v 的下标。 */
+/** Index of the first element ≥ v in an ascending array. */
 function lowerBound(arr, v) {
   let lo = 0;
   let hi = arr.length;
@@ -228,20 +256,23 @@ function lowerBound(arr, v) {
 }
 
 /**
- * 两组切点按「≤ tol 帧」做**一对一**匹配，再算分歧率。
+ * Matches two cut-point sets **one-to-one** within ≤ tol frames, then computes the divergence rate.
  *
- * 匹配规则与评测侧（`bench/eval/metrics.mjs` 的 `matchPoints`）同构：按时间差从小到大
- * 贪心配对，每个点只能用一次。这里多了个二分窗口 —— 只有落在 tol 内的候选对才进排序，
- * 于是稀疏素材上是 O(n log m)，而不会退化成 n×m 的全对。
+ * Matching mirrors the eval side (`matchPoints` in `bench/eval/metrics.mjs`): greedy
+ * pairing by smallest time difference, each point used at most once. This version adds
+ * a binary-search window — only candidate pairs inside tol enter the sort, giving
+ * O(n log m) on sparse material instead of degrading into an n×m all-pairs scan.
  *
  * `divergenceRate = 1 - 2·agreed/(cutsHsv + cutsLiquid)`：
- *   - 完全一致 → 0；两边完全不重叠 → 1（一方点数明显更多时也不会饱和）；
- *   - **两边都是 0 个切点时必须兜底成 0**，否则 0/0 = NaN，那一行日志就废了。
- *   另一条恒等式：`divergent = cutsHsv + cutsLiquid - 2·agreed`，
- *   于是 `divergenceRate === divergent / (cutsHsv + cutsLiquid)` —— 两个读数永远自洽。
+ *   - perfect agreement → 0; zero overlap → 1 (does not saturate even when one side has far more points);
+ *   - **when both sides have 0 cut points it must fall back to 0**, otherwise
+ *     0/0 = NaN and that log line is wasted.
+ *   A second invariant: `divergent = cutsHsv + cutsLiquid - 2·agreed`, so
+ *   `divergenceRate === divergent / (cutsHsv + cutsLiquid)` — the two readings are
+ *   always self-consistent.
  *
- * @param {number[]} cutsHsv    线上判据的切点（秒，可乱序）
- * @param {number[]} cutsLiquid 模型判据的切点（秒）
+ * @param {number[]} cutsHsv    cut points from the production detector (seconds, may be unsorted)
+ * @param {number[]} cutsLiquid cut points from the model detector (seconds)
  * @param {{fps?:number, tolFrames?:number}} [o]
  * @returns {{agreed:number, divergent:number, divergenceRate:number,
  *            onlyHsv:number[], onlyLiquid:number[], cutsHsv:number, cutsLiquid:number}}
@@ -280,9 +311,11 @@ export function compareCuts(cutsHsv, cutsLiquid, { fps = 25, tolFrames = TOL_FRA
 }
 
 /**
- * 加载模型并校验。**校验失败就 throw** —— 调用方（`shadowPass`）负责吞掉并记日志。
+ * Loads and validates the model. **Throws on validation failure** — the caller
+ * (`shadowPass`) catches it and logs.
  *
- * `path` 为空时用**内置模型**（`BUNDLED_MODEL`）—— 设置页里选 lnn 就不必再填路径。
+ * With no `path`, uses the **bundled model** (`BUNDLED_MODEL`) — selecting lnn in
+ * settings requires no path.
  *
  * @param {string} [path]
  * @returns {Promise<{path:string, model:object, mean:Float64Array, std:Float64Array,
@@ -293,29 +326,30 @@ export async function loadLiquidModel(path) {
   const target = path || BUNDLED_MODEL;
   if (!existsSync(target)) {
     throw new Error(path
-      ? `模型文件不存在：${target}`
-      : `内置模型缺失：${target}（安装包不完整，请重装插件）`);
+      ? `model file not found: ${target}`
+      : `bundled model missing: ${target} (incomplete install; reinstall the plugin)`);
   }
   const j = JSON.parse(await readFile(target, 'utf8'));
   if (j.format !== 'cfc-json-v1' && j.format !== 'cfc-json-v2') {
-    throw new Error(`模型格式不认识：${j.format}`);
+    throw new Error(`unrecognized model format: ${j.format}`);
   }
   if (j.featureVersion !== FEATURE_VERSION) {
-    throw new Error(`特征版本不匹配：模型 ${j.featureVersion} / 当前 ${FEATURE_VERSION}`);
+    throw new Error(`feature version mismatch: model ${j.featureVersion} / current ${FEATURE_VERSION}`);
   }
   if (!Array.isArray(j.mean) || !Array.isArray(j.std)) {
-    throw new Error('模型里没有 mean/std —— 训练时必须带标准化，否则推理会"能跑但全错"');
+    throw new Error('model has no mean/std — training must include normalization, otherwise inference will "run but be entirely wrong"');
   }
   if (j.dim !== DIM || j.mean.length !== DIM || j.std.length !== DIM) {
-    throw new Error(`模型维数对不上：dim ${j.dim} / mean ${j.mean?.length} / std ${j.std?.length}，当前特征 ${DIM} 维`);
+    throw new Error(`model dimension mismatch: dim ${j.dim} / mean ${j.mean?.length} / std ${j.std?.length}, current features are ${DIM}-dim`);
   }
   if (!Array.isArray(j.heads) || !j.heads.includes('cut')) {
-    throw new Error('模型里没有 cut 头 —— shadow 只比切点，别的头一概不用');
+    throw new Error('model has no cut head — shadow only compares cut points; other heads go unused');
   }
   const m = { dim: j.dim, units: j.units, zdim: j.dim + j.units, heads: j.heads };
   for (const [k, v] of Object.entries(j.params ?? {})) m[k] = Float64Array.from(v);
   return {
-    // 一定是**真实**路径（没配时是内置模型那条），日志里 `model` 字段要能一眼看出用的哪个
+    // Always the **real** path (the bundled model when unconfigured) so the log's
+    // `model` field shows at a glance which one was used
     path: target,
     model: m,
     mean: Float64Array.from(j.mean),
@@ -323,7 +357,7 @@ export async function loadLiquidModel(path) {
     theta: j.theta ?? 0.5,
     thetaQ: j.thetaQ ?? 0.5,
     format: j.format,
-    /** `qWeight: 0` 的模型 `q` 头是随机初始化的，绝不能消费（本文件也确实不消费）。 */
+    /** A model with `qWeight: 0` has a randomly initialized `q` head that must never be consumed (this file indeed does not consume it). */
     marksUsable: j.format === 'cfc-json-v2' && j.heads.includes('q') && j.qWeight !== 0,
     dtIdx: FEATURES.indexOf('dt'),
     dropped: new Set(j.dropped ?? []),
@@ -333,10 +367,12 @@ export async function loadLiquidModel(path) {
 }
 
 /**
- * 特征收集器：把一帧 HSV 追加成 `n × DIM` 矩阵的一行（含标准化 + dt/dropped 置零）。
+ * Feature collector: appends one frame's HSV as a row of an `n × DIM` matrix
+ * (normalization + dt/dropped zeroing included).
  *
- * **解码路径和"扫描顺便喂帧"路径共用这一份**。分开写两份的话，
- * 标准化或置零迟早会漂，而漂了以后分歧率看起来完全正常 —— 这个项目最恨的就是这种错。
+ * **Shared by the decode path and the "scan feeds frames" path**. Written as two
+ * copies, normalization or zeroing would eventually drift — and after drifting, the
+ * divergence rate still looks perfectly normal. This project hates exactly that kind of bug.
  */
 function createSink({ md, fpsEff, stride, estimate = 4096 }) {
   const { mean, std, dtIdx, dropped } = md;
@@ -351,7 +387,7 @@ function createSink({ md, fpsEff, stride, estimate = 4096 }) {
   return {
     stride,
     get n() { return count; },
-    /** 追加一帧。返回 false = 已经满了（`truncated` 已置位），调用方应当收工。 */
+    /** Appends one frame. Returns false = full (`truncated` set); the caller should stop. */
     push(hsv, t) {
       if (count >= MAX_SHADOW_FRAMES) { truncated = true; return false; }
       const f = feats.push(hsv, t);
@@ -365,7 +401,7 @@ function createSink({ md, fpsEff, stride, estimate = 4096 }) {
       const base = count * DIM;
       for (let d = 0; d < DIM; d += 1) {
         let v = (f[d] - mean[d]) / std[d];
-        if (d === dtIdx) v = 0;                        // 与训练一致：防帧率泄漏
+        if (d === dtIdx) v = 0;                        // matches training: guards against frame-rate leakage
         if (dropped.has(FEATURES[d])) v = 0;
         X[base + d] = v;
       }
@@ -377,32 +413,38 @@ function createSink({ md, fpsEff, stride, estimate = 4096 }) {
 }
 
 /**
- * 提前打开"帧出口"，交给 `scanShots` 的 `onFrame`，**模型那一遍就不必再解一次码**。
+ * Opens the "frame tap" up front and hands it to `scanShots`' `onFrame`, **so the
+ * model pass need not decode a second time**.
  *
- * ## 为什么值得（实测，60s 640×360）
+ * ## Why it is worth it (measured, 60s 640×360)
  *
- *   扫描（硬解）        1885 ms
- *   模型那一遍（软解）  4891 ms   ← 相当于把整条链路的 wall time 翻倍
- *   复用扫描的帧        ≈ 32 ms    ← 只剩 CfC 前向（特征已经摊在扫描那一遍里了）
+ *   scan (hw decode)          1885 ms
+ *   model pass (sw decode)    4891 ms   ← doubles the whole pipeline's wall time
+ *   reuse the scan's frames   ≈ 32 ms   ← only the CfC forward remains (features were
+ *                                        amortized into the scan pass)
  *
- * ## 三条保证（文件头"两条硬约束"里那三条，一条都没丢）
+ * ## Three guarantees (the file-header constraints — not one of them lost)
  *
- * 1. **缓存命中时也能跑**：扫描命中缓存时 `onFrame` 一次都不会被调，
- *    `result()` 返回 `null`，调用方自动退回自己解码（`collectMatrix`）。
- * 2. **不污染线上**：这里只**读**扫描给出的 HSV 缓冲，不写；回调抛错只关掉出口
- *    （`scanShots` 里 try/catch），扫描照常跑完。
- * 3. **回滚仍然只改配置**：`sceneDetector: 'hsv'` 时这个函数根本不会被调用。
- *    想单独回滚"帧复用"这一条：`shadowFrames: 'decode'`（见 `readSceneConfig`）。
+ * 1. **Works even on cache hits**: when the scan hits cache, `onFrame` is never
+ *    called and `result()` returns `null`; the caller falls back to decoding on its
+ *    own (`collectMatrix`).
+ * 2. **Does not pollute production**: this only **reads** the HSV buffers handed
+ *    over by the scan, never writes; a throwing callback just closes the tap (the
+ *    try/catch inside `scanShots`) and the scan still finishes.
+ * 3. **Rollback stays config-only**: with `sceneDetector: 'hsv'` this function is
+ *    never called at all. To roll back just "frame reuse": `shadowFrames: 'decode'`
+ *    (see `readSceneConfig`).
  *
  * @returns {Promise<{md:object|null, error:string|null, onFrame:Function|null,
- *                    result:Function, seen:number}>} 模型加载失败时 `md=null`，
- *          此时 `onFrame` 也是 null，`shadowPass` 会照常记一条 `ok:false`。
+ *                    result:Function, seen:number}>} `md=null` when model loading fails;
+ *          then `onFrame` is null too, and `shadowPass` logs an `ok:false` line as usual.
  */
 export async function openFrameTap({ modelPath, fps, stride = 1, estimate = 4096 }) {
-  // fps 不合法时不要建（`t = n / (fps/step)` 会算出 Infinity，特征全脏）。返回一个死的。 --
+  // Do not build when fps is invalid (`t = n / (fps/step)` would yield Infinity and
+  // dirty every feature). Return a dead one. --
   if (!(fps > 0)) {
     return {
-      md: null, error: `fps 不合法：${fps}`, onFrame: null, result: () => null, seen: 0,
+      md: null, error: `invalid fps: ${fps}`, onFrame: null, result: () => null, seen: 0,
     };
   }
   let md;
@@ -422,7 +464,7 @@ export async function openFrameTap({ modelPath, fps, stride = 1, estimate = 4096
     md,
     error: null,
     get seen() { return seenRaw; },
-    /** 交给 `scanShots({ onFrame })`。**永不抛错**，只可能是"静默关掉自己"。 */
+    /** Handed to `scanShots({ onFrame })`. **Never throws**; it can only "silently close itself". */
     onFrame(hsv) {
       if (dead) return;
       const keep = seenRaw % step === 0;
@@ -434,27 +476,32 @@ export async function openFrameTap({ modelPath, fps, stride = 1, estimate = 4096
         dead = true;
       }
     },
-    /** 扫描结束后取结果。少于 2 帧（缓存命中/解码失败/步长太大）就返回 null → 退回自己解码。 */
+    /** Collect the result after the scan. Fewer than 2 frames (cache hit / decode failure / stride too large) returns null → fall back to decoding itself. */
     result() { return dead || sink.n < 2 ? null : sink.done(); },
   };
 }
 
 /**
- * 第二遍解码 + 抽 14 维 + 标准化，直接写成 `n × DIM` 的矩阵。
+ * Second decode pass + extract 14 dims + normalize, written straight into an `n × DIM` matrix.
  *
- * **spawn 参数必须与 `scan.js:scanShots` 逐字一致**（`-skip_loop_filter all`、
- * `scale=W:H:flags=area`、`format=rgb24`）—— 换一个参数，模型看到的就是另一批像素，
- * 分歧率会莫名其妙地偏。`_pv_frames` 时代的训练特征也是这条命令出来的。
+ * **Spawn args must match `scan.js:scanShots` verbatim** (`-skip_loop_filter all`,
+ * `scale=W:H:flags=area`, `format=rgb24`) — change one arg and the model sees a
+ * different batch of pixels; the divergence rate skews inexplicably. The
+ * `_pv_frames`-era training features came out of this very command.
  *
- * `stride > 1` 时按每 stride 帧取一帧，并且把 `fps` 也按同比例降下来喂给 `createFeatures`，
- * 这样 `s_long` 的窗口仍是 0.4 秒。**但 `s_adj` 会整体抬高**（相邻样本隔得更远），
- * 模型的 `theta` 不再成立 —— 只可用来"看分歧率"，不可用来出边界。
+ * With `stride > 1`, take one frame per stride and scale `fps` down by the same
+ * factor into `createFeatures`, so `s_long`'s window stays 0.4 s. **But `s_adj`
+ * inflates overall** (adjacent samples sit farther apart), and the model's `theta`
+ * no longer holds — usable only to "look at the divergence rate", never to produce
+ * boundaries.
  *
- * `hwaccel`：与扫描同一档硬件解码。**这一遍原本是软解** —— 实测同一支 640×360 的片子
- * 软解 13.7s / `cuda` 3.9s，等于模型这半边白慢 2.4 倍。⚠️ 硬解出来的 64×36 帧在部分片源上
- * 与软解**不完全逐字节相同**（实测 4.4% 的字节不同、平均差 0.08/255、最大 15），
- * 所以要跟 `liquid.mjs` 做"逐位对拍"时，两条路必须走同一条解码路径
- * （`DSH_HWACCEL=none`，或者干脆用帧复用那条路）。
+ * `hwaccel`: the same hardware-decode tier as the scan. **This pass used to be
+ * software decode** — measured on the same 640×360 clip: sw 13.7s vs `cuda` 3.9s,
+ * meaning the model half was a pointless 2.4× slower. ⚠️ Hardware-decoded 64×36
+ * frames are **not always byte-identical** to software decode on some sources
+ * (measured 4.4% of bytes differ, mean delta 0.08/255, max 15); so for the bit-exact
+ * cross-check against `liquid.mjs`, both paths must take the same decode route
+ * (`DSH_HWACCEL=none`, or simply frame reuse).
  *
  * @returns {Promise<{X:Float32Array, n:number, stride:number, truncated:boolean}>}
  */
@@ -473,7 +520,8 @@ async function collectMatrix({
   const hsv = new Float32Array(n * 3);
 
   await new Promise((resolve, reject) => {
-    // 与扫描共用同一份解码参数（frameDecodeArgs）：模型看到的必须就是扫描看到的那批像素
+    // Shares the scan's decode args (frameDecodeArgs): what the model sees must be
+    // exactly the pixels the scan saw
     const child = spawn(ffmpegPath,
       frameDecodeArgs({ input, start, end, width: SCAN_W, height: SCAN_H, hwaccel }),
       { stdio: ['ignore', 'pipe', 'pipe'], signal, windowsHide: true });
@@ -493,8 +541,9 @@ async function collectMatrix({
         if (!keep) continue;
         frameToHsv(slice, hsv);
         if (!sink.push(hsv, sink.n / fpsEff)) {
-          // 到上限就收工。**必须记下来** —— 拿半条时间轴算出来的分歧率是残的，
-          // 而它看起来和完整的一样（这个项目最恨的就是"看不出哪里错"）。
+          // Cap reached — stop here. **This must be recorded**: a divergence rate
+          // computed off half a timeline is partial, yet it looks identical to a
+          // complete one (this project hates "errors you cannot see" above all).
           killedByUs = true;
           child.kill('SIGKILL');
           return;
@@ -502,38 +551,43 @@ async function collectMatrix({
       }
     });
     child.stderr.on('data', (d) => { if (stderr.length < 8192) stderr += d; });
-    child.on('error', (e) => reject(new Error(`ffmpeg spawn 失败：${e.message}`)));
+    child.on('error', (e) => reject(new Error(`ffmpeg spawn failed: ${e.message}`)));
     child.on('close', (code) => {
       /**
-       * 只认两种"成功"：正常放完（0），或**我们自己**掐掉的（到帧数上限）。
+       * Only two "successes" count: played through normally (0), or killed **by us**
+       * at the frame cap.
        *
-       * 别写成 `|| count > 0` —— 那会把"解到一半 ffmpeg 崩了"当成跑完了，
-       * 于是用半条时间轴算出一个看起来很正常的残分歧率。
+       * Do not write `|| count > 0` — that would treat "ffmpeg crashed mid-decode"
+       * as a finished run, yielding an intact-looking partial divergence rate off
+       * half a timeline.
        */
       if (code === 0 || killedByUs) { resolve(); return; }
-      if (signal?.aborted) { reject(new Error('已取消')); return; }
-      reject(new Error(`ffmpeg 退出 ${code}：${String(stderr).slice(0, 300)}`));
+      if (signal?.aborted) { reject(new Error('cancelled')); return; }
+      reject(new Error(`ffmpeg exited with ${code}: ${String(stderr).slice(0, 300)}`));
     });
   });
 
-  if (sink.n === 0) throw new Error('一帧都没解出来');
+  if (sink.n === 0) throw new Error('not a single frame was decoded');
   return sink.done();
 }
 
-/** 时间戳只留前 10 个（对齐到毫秒），避免日志爆掉；总数另记。 */
+/** Keep only the first 10 timestamps (rounded to ms) so the log does not blow up; totals are recorded separately. */
 const HEAD = 10;
 const headOf = (arr) => arr.slice(0, HEAD).map((v) => +Number(v).toFixed(3));
 
 /**
- * 只出模型那边的切点（不比较、不写日志）。`shadowPass` 的前半段，单独导出是为了
- * **能和 `bench/eval/detectors/liquid.mjs` 对拍**：同一段素材两条路的 `predCuts`
- * 必须逐位相同，否则"特征/标准化/dropped 三件事与训练一致"就只是口头承诺。
+ * Produces only the model-side cut points (no comparison, no logging). The first
+ * half of `shadowPass`, exported separately so it can be **cross-checked against
+ * `bench/eval/detectors/liquid.mjs`**: for the same clip, both paths' `predCuts`
+ * must be bit-identical; otherwise "the three training-consistency items (features
+ * / normalization / dropped)" are just a verbal promise.
  *
- * @param {object} o 同 `shadowPass`，但要求先 `loadLiquidModel` 得到的 `md`
- * @param {object} o.md `loadLiquidModel()` 的返回值
+ * @param {object} o same as `shadowPass`, but requires the `md` obtained from `loadLiquidModel`
+ * @param {object} o.md return value of `loadLiquidModel()`
  * @param {{X:Float32Array,n:number,stride:number,truncated:boolean}|null} [o.tapped]
- *   扫描顺便喂过来的帧（`openFrameTap().result()`）。给了就用它，**不再解码**；
- *   为 null / 帧数不足时自动退回 `collectMatrix`。
+ *   Frames fed over by the scan (`openFrameTap().result()`). If provided, use them
+ *   and **do not decode again**; falls back to `collectMatrix` automatically when
+ *   null / too few frames.
  * @returns {Promise<{predCuts:number[], pred:Array, theta:number, sampled:number,
  *                    stride:number, msPass:number, msForward:number, framesFrom:string}>}
  */
@@ -554,8 +608,9 @@ export async function predictCuts({
     md,
     hwaccel,
   });
-  // `framesFrom` 进日志与返回：`tap` 表示这一遍一帧都没解（wall time 里没有解码），
-  // `decode` 表示扫描没喂帧（缓存命中/帧出口被关掉），自己解了一遍。
+  // `framesFrom` goes into the log and the return value: `tap` means this pass
+  // decoded no frames (no decode in wall time); `decode` means the scan fed no
+  // frames (cache hit / frame tap closed) and this pass decoded on its own.
   const framesFrom = useTap ? 'tap' : 'decode';
   const msPass = useTap ? 0 : Date.now() - t0;
 
@@ -570,20 +625,24 @@ export async function predictCuts({
 
   const fpsEff = fps / matrix.stride;
   /**
-   * 阈值**按本片的噪声自适应**，不用模型文件里那个固定值。
+   * The threshold **adapts to this clip's noise**, not the fixed value in the model file.
    *
-   * 模型自带的 `md.theta`（部署模型 0.92）是学习期在 BBC 上标的：慢节奏合适，
-   * 快剪素材会欠检（SHOT 上 10 刀只报 1 刀）。实测自适应后 BBC 94.8→95.3、SHOT 69.5→76.9。
-   * 判据只看概率序列（见 `cfc.js:pickTheta`），不碰真值，所以可以在线上直接用。
+   * The model's own `md.theta` (0.92 on the deployment model) was calibrated on BBC
+   * during training: fine for slow pacing, under-detects fast-cut material (SHOT
+   * reports 1 of its 10 cuts). Measured with adaptation: BBC 94.8→95.3, SHOT
+   * 69.5→76.9. The criterion reads only the probability series (see
+   * `cfc.js:pickTheta`), never ground truth, so it can run in production.
    */
   const thetaAuto = pickTheta(out.cut, { fps: fpsEff });
-  // 时间轴换算：第 i 个样本对应 `i / fpsEff` 秒；decodeCuts 用 fpsEff 就是为了这一点
+  // Timeline mapping: sample i corresponds to `i / fpsEff` seconds; decodeCuts takes
+  // fpsEff precisely for this
   const predCuts = decodeCuts(out.cut, { fps: fpsEff, theta: thetaAuto });
   /**
-   * 出点连同**它自己的概率**一起带出去。
+   * Cut points carry **their own probability** along.
    *
-   * `liquid` 接管时要拿这批点去排布，而 `suppressClose`（丐中丐档的近邻合并）比的是
-   * `cut.score` —— 没有分数就只能"留第一个"，那会把模型的置信度丢掉。
+   * When `liquid` takes over, these points get laid out via `suppressClose` (the
+   * thrifty tier's close-neighbor merge), which compares `cut.score` — without
+   * scores it could only "keep the first", throwing away model confidence.
    */
   const pred = predCuts.map((t) => {
     const i = Math.min(out.cut.length - 1, Math.max(0, Math.round(t * fpsEff)));
@@ -603,27 +662,28 @@ export async function predictCuts({
 }
 
 /**
- * 跑一次阴影对照。**永不抛错**。
+ * Runs one shadow comparison. **Never throws**.
  *
- * 成功时写一行 `ok:true` 的 JSONL；任何失败（模型缺失/版本不符/解码挂了）都写
- * `ok:false` + `error` 然后返回 —— 这是本次接入的第一风险点：**绝不能让主流程失败**。
+ * On success writes one `ok:true` JSONL line; on any failure (missing model /
+ * version mismatch / decode crash) writes `ok:false` + `error` and returns — the
+ * top risk of this integration: **the main flow must never fail**.
  *
  * @param {object} o
- * @param {string} o.input       本地视频路径
+ * @param {string} o.input       local video path
  * @param {number} o.fps
- * @param {number} [o.start]     窗口起点（秒）—— cut 的时间轴是**窗口相对**的
- * @param {number} [o.end]       窗口终点（秒）
+ * @param {number} [o.start]     window start (seconds) — the cut timeline is **window-relative**
+ * @param {number} [o.end]       window end (seconds)
  * @param {number} [o.duration]
- * @param {number} [o.frames]    线上扫描数到的帧数（仅用于日志对照）
- * @param {Array<{t:number}>|number[]} o.cuts 线上 hsv 判据的最终切点
- * @param {number|null} [o.thetaHsv] 线上扫描用的阈值
+ * @param {number} [o.frames]    frame count counted by the production scan (for log cross-check only)
+ * @param {Array<{t:number}>|number[]} o.cuts final cut points from the production hsv detector
+ * @param {number|null} [o.thetaHsv] threshold used by the production scan
  * @param {string} [o.modelPath]
  * @param {number} [o.stride]
  * @param {string} [o.logPath]
  * @param {string} [o.ffmpegPath]
  * @param {AbortSignal} [o.signal]
- * @param {boolean} [o.writeLog] false = 只算不写（测试用）
- * @returns {Promise<object>} 写进日志的那条记录
+ * @param {boolean} [o.writeLog] false = compute only, do not write (for tests)
+ * @returns {Promise<object>} the record written to the log
  */
 export async function shadowPass(o) {
   const {
@@ -631,24 +691,28 @@ export async function shadowPass(o) {
     cuts = [], thetaHsv = null, modelPath = null, stride = 1,
     logPath = shadowLogPath(), ffmpegPath = DEFAULT_FFMPEG,
     signal, writeLog = true,
-    /** `openFrameTap()` 的返回值：扫描已经顺便把帧喂好了，这一遍不再解码。 */
+    /** Return value of `openFrameTap()`: the scan already fed the frames, so this pass does not decode again. */
     tap = null,
-    /** 与扫描同一档硬件解码（只在"自己解码"那条路上生效）。 */
+    /** Same hardware-decode tier as the scan (takes effect only on the "decode separately" path). */
     hwaccel = null,
   } = o;
 
   const base = {
     /**
-     * 日志口径版本。**字段含义一变就得加 1**（和 `FEATURE_VERSION` 一个道理）：
-     *   v1：`onlyHsv` / `onlyLiquid` 是**窗口相对**秒；多了 `path`（抽帧要用）。
-     * 加它是因为踩过一次：早先时间没减 `window.from`，同一批日志里两种基准混着，
-     * 而报告完全看不出来 —— 旧行只能在 `shadow-report` 里被标成"旧口径"。
+     * Log schema version. **Bump by 1 whenever a field's meaning changes** (same
+     * reasoning as `FEATURE_VERSION`):
+     *   v1: `onlyHsv` / `onlyLiquid` are **window-relative** seconds; added `path`
+     *   (needed to extract frames).
+     * Added after being bitten once: times did not subtract `window.from`, so two
+     * time bases were mixed within one log batch and the report showed nothing —
+     * old lines can only be flagged "old schema" by `shadow-report`.
      */
     v: 1,
     ts: new Date().toISOString(),
     video: input ? basename(String(input)) : null,
-    // 全路径也留着：`shadow-report --montage` 要拿它抽"分歧点前后帧"，
-    // 只有 basename 的话那一步就得人肉找片
+    // The full path is kept too: `shadow-report --montage` needs it to extract
+    // frames around divergent points; with only the basename, that step would need
+    // manual film hunting
     path: input ? String(input) : null,
     fps: Number(fps) || null,
     duration: Number.isFinite(Number(duration)) ? +Number(duration).toFixed(3) : null,
@@ -657,8 +721,9 @@ export async function shadowPass(o) {
 
   const t0 = Date.now();
   try {
-    if (!(fps > 0)) throw new Error(`fps 不合法：${fps}`);
-    // 模型可能已经在 `openFrameTap()` 里加载过（帧出口需要 mean/std），别加载两次
+    if (!(fps > 0)) throw new Error(`invalid fps: ${fps}`);
+    // The model may already be loaded inside `openFrameTap()` (the frame tap needs
+    // mean/std); do not load it twice
     const md = tap?.md ?? await loadLiquidModel(modelPath);
     const r = await predictCuts({
       input, fps, start, end, stride, ffmpegPath, signal, md,
@@ -671,15 +736,18 @@ export async function shadowPass(o) {
       : [];
 
     /**
-     * **时间基准必须先对齐再比。**
+     * **Time bases must be aligned before comparing.**
      *
-     * 管线里的 `cuts` 是**绝对时间**（`scanShots` 里 `t = start + frame/fps`，见
-     * `pipeline.js` 的 `absCuts`），而模型这一遍是从窗口起点解码的，`predCuts` 是
-     * **窗口相对秒**。差一个 `start` 的话，窗口起点不为 0 的素材会得到"0 个一致"这种
-     * 假分歧（BBC 300–600s 那段实测就是 100%，全是这个偏移造成的）。
+     * The pipeline's `cuts` are **absolute times** (`t = start + frame/fps` inside
+     * `scanShots`, see `absCuts` in `pipeline.js`), while the model decodes from the
+     * window start, so its `predCuts` are **window-relative seconds**. Off by one
+     * `start`, material whose window does not begin at 0 gets fake divergence like
+     * "0 agreed" (measured: the BBC 300–600s segment was exactly 100%, all of it
+     * caused by this offset).
      *
-     * 落进日志的所有时间（含 `onlyHsv` / `onlyLiquid`）一律是**窗口相对**的，
-     * 加回 `window.from` 就是绝对时间 —— 与 `window` 字段放在一起才自洽。
+     * Every time written to the log (including `onlyHsv` / `onlyLiquid`) is
+     * **window-relative**; adding back `window.from` gives absolute time — this is
+     * self-consistent only when kept next to the `window` field.
      */
     const rel = Number(start) || 0;
     const hsvRel = hsvTimes.map((t) => +(t - rel).toFixed(3));
@@ -692,7 +760,8 @@ export async function shadowPass(o) {
       stride: r.stride,
       thetaHsv: Number.isFinite(Number(thetaHsv)) ? Number(thetaHsv) : null,
       thetaLiquid: r.theta,
-      // 模型文件里那个固定值也留着：两条数一起看才知道"自适应到底改了什么"
+      // The model file's fixed value is kept too: seeing both numbers together shows
+      // what the adaptation actually changed
       thetaModel: md.theta,
       model: basename(String(md.path)),
       cutsHsv: cmp.cutsHsv,
@@ -704,8 +773,9 @@ export async function shadowPass(o) {
       onlyLiquid: headOf(cmp.onlyLiquid),
       onlyHsvTotal: cmp.onlyHsv.length,
       onlyLiquidTotal: cmp.onlyLiquid.length,
-      // msFeature = 这一遍重扫（解码 + 14 维）**减去**前向；msForward 单独量
-      // `framesFrom: 'tap'` 时没有重扫，msFeature 会接近 0 —— 这是对的，不是没量到
+      // msFeature = this pass's re-decode (decode + 14 dims) **minus** forward;
+      // msForward is measured separately. With `framesFrom: 'tap'` there is no
+      // re-decode, so msFeature lands near 0 — that is correct, not a missing measurement
       msFeature: Math.max(0, r.msPass - r.msForward),
       msForward: r.msForward,
       framesFrom: r.framesFrom,
@@ -714,21 +784,22 @@ export async function shadowPass(o) {
     };
     const notes = [];
     if (r.truncated) {
-      notes.push(`帧数超过 ${MAX_SHADOW_FRAMES} 上限，只跑了前 ${r.sampled} 帧 —— 分歧率是残的`);
+      notes.push(`frame count exceeds the ${MAX_SHADOW_FRAMES} cap; only the first ${r.sampled} frames ran — the divergence rate is partial`);
     }
     if (r.stride > 1) {
-      notes.push('stride>1：s_adj 被抬高、theta 不成立，只能看分歧率，不能用它出边界');
+      notes.push('stride>1: s_adj is inflated and theta no longer holds; read the divergence rate only, do not cut with it');
     }
     if (r.framesFrom === 'tap') {
-      notes.push('帧复用：这一遍没有单独解码，用的是扫描那一遍的帧');
+      notes.push('frame reuse: no separate decode this pass; frames came from the scan pass');
     } else if (tap) {
-      notes.push(`扫描没喂到帧（${tap.error ?? '缓存命中或帧出口被关掉'}），自己解了一遍`);
+      notes.push(`scan supplied no frames (${tap.error ?? 'cache hit or frame tap was closed'}); decoded separately`);
     }
-    if (notes.length) record.note = notes.join('；');
+    if (notes.length) record.note = notes.join('; ');
     if (writeLog) await appendShadowLog(logPath, record);
     /**
-     * `pred` **只在返回值里，不进日志**：`liquid` 接管时要拿它去排布（还带着概率），
-     * 而日志是给人看的、也是要攒的 —— 几百个 {t, score} 塞进去只会让它变成二进制。
+     * `pred` lives **only in the return value, not the log**: a `liquid` takeover
+     * needs it for layout (probabilities attached), while the log is for humans and
+     * for accumulation — a few hundred {t, score} entries would turn it into binary noise.
      */
     return { ...record, pred: r.pred };
   } catch (e) {
@@ -747,9 +818,10 @@ export async function shadowPass(o) {
 }
 
 /**
- * 追加一行 JSONL。**永不抛错** —— 日志写不进去（盘满、权限）不该让导出失败。
+ * Appends one JSONL line. **Never throws** — a failed log write (full disk, permissions)
+ * must not fail the export.
  *
- * @returns {Promise<boolean>} 写成功了吗（只用于测试与诊断）
+ * @returns {Promise<boolean>} whether the write succeeded (for tests and diagnostics only)
  */
 export async function appendShadowLog(path, record) {
   try {

@@ -1,12 +1,12 @@
 /**
- * ocr-subs.js — 用画面硬字幕**校正 ASR 文本**（只在 detail=high 时开）。
+ * ocr-subs.js — **correct ASR text** against burned-in subtitles in the frames (only enabled at detail=high).
  *
- * 从 pipeline.js 拆出来的。它是唯一一条"读像素来改文字"的路径，
- * 失败方式（没装 rapidocr / 检测不到字幕带 / 相似度不够）和转写本身完全不同，
- * 混在编排里既难查也难单独关。
+ * Split out of pipeline.js. This is the only path that "reads pixels to change words",
+ * and its failure modes (rapidocr not installed / no subtitle band detected / similarity too low) are entirely unlike transcription's own,
+ * so burying it in the orchestration makes it both hard to debug and impossible to switch off alone.
  *
- * 硬约束：三条都成立才替换（置信度够 / 长度差不多 / 相似度在 0.2–0.9）。
- * 剩下的一律保留 ASR 原文 —— 宁可留一个已知的错字，也不要引入一个来源不明的句子。
+ * Hard constraints: replace only when all three hold (confidence sufficient / lengths comparable / similarity in 0.2–0.9).
+ * Everything else keeps the ASR text as-is — better one known wrong character than an imported sentence of unknown origin.
  */
 
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -20,12 +20,12 @@ import { detectAndRead, OCR_MAX_ITEMS, ocrPython, shouldReplace } from './ocr.js
 const runFile = promisify(execFile);
 
 /**
- * 用画面硬字幕校正 ASR。流程刻意分两步，因为检测是最贵的一环：
- *   ① 抽 2–3 张**原分辨率**帧做一次全图检测，定出字幕带   （≈3 s）
- *   ② 对若干条台词，只裁那一条带子做识别（不做检测）      （≈0.26 s/条）
+ * Correct ASR with on-screen hard subtitles. The flow is deliberately two-step, because detection is the costliest link:
+ *   ① grab 2–3 **full-resolution** frames for one whole-image detection to fix the band   (≈3 s)
+ *   ② for a handful of lines, crop just that band and recognize (no detection)            (≈0.26 s/line)
  *
- * 只有三条都成立才替换（见 shouldReplace）：OCR 置信度够、长度差不多、相似度落在 0.2–0.9。
- * 剩下的情况一律保留 ASR 原文 —— 宁可留一个已知的错字，也不要引入一个来源不明的句子。
+ * Replace only when all three hold (see shouldReplace): OCR confidence sufficient, lengths comparable, similarity within 0.2–0.9.
+ * Every other case keeps the ASR text as-is — better one known wrong character than an imported sentence of unknown origin.
  */
 export function planOcrSamples(segments, { winStart = 0, winDur = Infinity, max = OCR_MAX_ITEMS } = {}) {
   const list = Array.isArray(segments) ? segments : [];
@@ -40,8 +40,8 @@ export function planOcrSamples(segments, { winStart = 0, winDur = Infinity, max 
     const to = Number(list[idx]?.to);
     if (!Number.isFinite(from) || !Number.isFinite(to)) continue;
     const mid = (from + to) / 2;
-    // 转录段的 from/to 已经是**整条视频的绝对时间**；这里不能再加 winStart，
-    // 否则窗口从 261.5s 开始时会把 269.6s 的帧 seek 到 531.1s（#45）。
+    // The segment's from/to are already **absolute times across the whole video**; winStart must not be added again here,
+    // or a window starting at 261.5s would seek the frame at 269.6s to 531.1s (#45).
     samples.push({ idx, at: Math.min(Math.max(0, mid), limit) });
   }
   return samples;
@@ -70,7 +70,7 @@ export function applyOcrSamples(segments, samples, items) {
 export async function correctByOnScreenSubs({
   input, winStart, winDur, ffmpegPath, segments, remoteFrame, sourceCopyHeight = null,
 }) {
-  // 直链是另一套取帧路径（带 header），第一版不做 —— 明确说"跳过"，而不是悄悄不生效
+  // Direct links use a different frame-grabbing path (with headers); v1 doesn't do them — say "skipped" explicitly rather than failing silently
   if (remoteFrame?.uri) return { status: 'skipped', reason: 'remote-frame-source' };
   const python = await ocrPython();
   if (!python) return { status: 'skipped', reason: 'no-python-with-rapidocr' };
@@ -87,27 +87,27 @@ export async function correctByOnScreenSubs({
       return out;
     };
 
-    // ① 定字幕带：取窗口内均匀分布的 3 个时刻
+    // ① Fix the subtitle band: three moments evenly spread across the window
     const probes = await Promise.all([0.2, 0.5, 0.8].map((r, i) => grab(
       winStart + winDur * r, `probe${i}.jpg`, null,
     )));
-    // ② 均匀抽样若干条台词（不取全部，成本与收益不成正比）——**抽全图**，
-    //    裁字幕带交给桥接脚本（它已经算出了 band，Node 侧不必再起 N 次 ffmpeg 裁图）
+    // ② Sample a handful of lines evenly (not all of them — cost and benefit don't scale) — **grab the full frame**;
+    //    band cropping is delegated to the bridge script (it already computed the band, so the Node side needn't spawn N more ffmpeg crops)
     const samples = planOcrSamples(segments, { winStart, winDur });
     const frames = [];
     for (const [k, sample] of samples.entries()) {
       frames.push(await grab(sample.at, `band${k}.jpg`, null));
     }
 
-    // 一次 Python 调用做完 detect + read（省一次模型加载 ≈1.5s）
+    // One Python call does detect + read (saves one model load, ≈1.5s)
     const res = await detectAndRead({ python, probes, targets: frames });
-    // 失败原因要原样传出去：`detect-failed` 曾经同时代表"脚本不存在""超时""检测真失败"，
-    // 于是"ocr_bridge.py 路径拼错"藏了一整个版本（#39）。
+    // Failure causes must pass through verbatim: `detect-failed` used to mean "script missing", "timeout", and "detection genuinely failed" at once,
+    // so a mistyped `ocr_bridge.py` path stayed hidden for an entire release (#39).
     if (!res.ok) return { status: 'failed', reason: res.kind, detail: res.message };
-    // **没检测到字幕就不认**。桥接脚本在"一个候选都没有"时会给一个中下区域的兜底 band
-    // （[0.42,0.68]），旧代码照单全收，于是对着画面中央读了几条 OCR 出来 ——
-    // 实测一支没硬字幕的片子白花了 2.6s detect + 3×0.8s read，最后一条也没换。
-    // `detected=false` 就是"这片子没有硬字幕"，直接说出来，别猜。
+    // **No detected band means nothing gets accepted.** When "no candidate box" is found, the bridge script hands back a fallback band over the lower-middle area
+    // ([0.42,0.68]); the old code accepted it wholesale and ran OCR against the middle of the frame —
+    // measured on a film with no hard subs: 2.6s detect + 3×0.8s read spent for nothing, not a single line replaced.
+    // `detected=false` simply means "this film has no hard subtitles" — say so outright, don't guess.
     if (!res.detected) {
       return { status: 'skipped', reason: 'no-subtitle-band', checked: samples.length };
     }
@@ -120,8 +120,8 @@ export async function correctByOnScreenSubs({
       fixed: applied.changes.length,
       checked: samples.length,
       band: { y0: +y0.toFixed(3), y1: +y1.toFixed(3), detected: res.detected },
-      // URL 模式下跑的是下载的扫描副本：字幕本身就糊，校正的可信度低于本地高清文件。
-      // 这个事实必须传到清单，否则读起来像"原片台词已核对"。
+      // In URL mode this runs on a downloaded re-encode: the subtitles themselves are blurry, so corrections carry less weight than from a local high-res file.
+      // This fact must reach the manifest, otherwise it reads as "the original lines were verified".
       ...(sourceCopyHeight
         ? { basedOn: 'low-res-copy', copyHeight: sourceCopyHeight }
         : { basedOn: 'source' }),

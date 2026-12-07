@@ -1,11 +1,12 @@
 /**
- * host-asr.js — 可选的 DSH 宿主 speechToText 桥。
+ * host-asr.js — optional bridge to the DSH host's speechToText.
  *
- * DSH 桌面版自带 SenseVoice，但它的 SPEECH SERVICE 只返回整段文字（没有词级时间戳），
- * 所以这里按窗口切 16k 单声道 WAV，一块一块交给宿主；每个块作为一条带 from/to 的台词。
+ * The DSH desktop build ships SenseVoice, but its SPEECH SERVICE only returns whole-block text
+ * (no word-level timestamps), so this slices 16k mono WAV per window and hands blocks to the
+ * host one at a time; each block becomes one transcript line with from/to.
  *
- * **只在宿主提供 speechToText 时启用**：CLI / 其他宿主没有这个服务，仍然走原来的
- * asr.json / OpenAI 兼容 HTTP，不改变现有行为。
+ * **Enabled only when the host provides speechToText**: the CLI and other hosts have no such
+ * service and keep using the original asr.json / OpenAI-compatible HTTP path, unchanged.
  */
 
 import { execFile } from 'node:child_process';
@@ -20,27 +21,29 @@ export const HOST_ASR_ID = 'host:speechToText';
 const MAX_HOST_CHUNK = 30;
 
 /**
- * 把 ffmpeg 吐出来的 WAV 改写成宿主认的 **canonical** 形式。
+ * Rewrite the WAV ffmpeg emits into the **canonical** form the host accepts.
  *
- * 宿主的 `validateWave()`（`dsh-experimental-speech-to-text/lib/types/wave.js`）不是
- * "能解码就行"，它逐字节认死三条：
+ * The host's `validateWave()` (`dsh-experimental-speech-to-text/lib/types/wave.js`) does not
+ * just "check that it decodes" — it enforces three byte-exact invariants:
  *   - `RIFF size === len - 8`
- *   - `data` 块**必须正好在偏移 36**
+ *   - the `data` chunk **must sit exactly at offset 36**
  *   - `data size === len - 44`
  *
- * 而 `-f wav -` 走管道时这两点必坏：
- *   1. 管道不能 seek → `RIFF size` / `data size` 都写 `0xFFFFFFFF`（没法回填）；
- *   2. ffmpeg 默认还塞一个 `LIST/INFO`（`ISFT=Lavf61…`），把 `data` 从 36 顶到 70。
- * 三条校验全灭 → 宿主抛 "Audio must be a canonical 16 kHz mono PCM16 WAV recording"
- * → 被折成 `transcript="asr-failed"`，日志里看不出任何线索（2026-11-02 macOS 实报）。
+ * `-f wav -` over a pipe breaks two of those for sure:
+ *   1. pipes cannot seek → `RIFF size` / `data size` are written as `0xFFFFFFFF` (no backfill);
+ *   2. ffmpeg also injects a default `LIST/INFO` (`ISFT=Lavf61…`), pushing `data` from 36 to 70.
+ * All three checks fail → the host throws "Audio must be a canonical 16 kHz mono PCM16 WAV
+ * recording" → folded into `transcript="asr-failed"` with no visible clue in the logs
+ * (reported 2026-11-02 on macOS).
  *
- * **不写临时文件**：管道拿不到的长度我们自己会算（`len-8` / `len-44`）。
- * 按 RIFF chunk 走一遍、只留 `fmt ` + `data`，重组成 44 字节头 —— 零额外磁盘 I/O，
- * win/mac 同一套代码，也不会有残留临时文件。
+ * **No temp files**: the lengths a pipe cannot carry are trivial to compute ourselves
+ * (`len-8` / `len-44`). Walk the RIFF chunks, keep only `fmt ` + `data`, and rebuild a 44-byte
+ * header — zero extra disk I/O, one code path for win/mac, and no leftover temp files.
  *
- * @param {Buffer|Uint8Array} input  ffmpeg 直接写到 stdout 的字节
- * @returns {Buffer} 44 字节头 + PCM payload
- * @throws 结构认不出来时**明确报错**（宁可失败也别静默跳过一整段台词）
+ * @param {Buffer|Uint8Array} input  bytes ffmpeg wrote straight to stdout
+ * @returns {Buffer} 44-byte header + PCM payload
+ * @throws a clear error when the structure cannot be recognized (prefer failing over silently
+ *   skipping an entire transcript block)
  */
 export function canonicalizeWav(input) {
   const bytes = Buffer.isBuffer(input)
@@ -57,14 +60,15 @@ export function canonicalizeWav(input) {
     const size = bytes.readUInt32LE(p + 4);
     const body = p + 8;
     if (id === 'data') {
-      // 管道写的 size 是 0xFFFFFFFF（流式没法回填）→ 只能读到哪算哪
+      // size written through a pipe is 0xFFFFFFFF (streaming cannot backfill) → read as far
+      // as bytes actually exist
       const end = size === 0xFFFFFFFF ? bytes.length : Math.min(bytes.length, body + size);
-      payload = bytes.subarray(body, end - ((end - body) & 1)); // PCM16 长度必须偶数
+      payload = bytes.subarray(body, end - ((end - body) & 1)); // PCM16 length must be even
       break;
     }
     if (id === 'fmt ' && size >= 16 && body + 16 <= bytes.length) fmt = bytes.subarray(body, body + 16);
-    if (size === 0xFFFFFFFF || body + size > bytes.length) break;  // 后面没法再走了
-    p = body + size + (size & 1);   // chunk 按 2 字节对齐
+    if (size === 0xFFFFFFFF || body + size > bytes.length) break;  // cannot walk past here
+    p = body + size + (size & 1);   // chunks are 2-byte aligned
   }
   if (!fmt) throw new Error('host ASR: WAV has no `fmt ` chunk');
   if (!payload) throw new Error('host ASR: WAV has no `data` chunk');
@@ -74,8 +78,8 @@ export function canonicalizeWav(input) {
   out.writeUInt32LE(out.length - 8, 4);
   out.write('WAVE', 8, 'latin1');
   out.write('fmt ', 12, 'latin1');
-  out.writeUInt32LE(16, 16);       // PCM 的 fmt 块固定 16 字节
-  fmt.copy(out, 20);               // 格式字段原样保留，采样率对不对交给宿主判
+  out.writeUInt32LE(16, 16);       // the PCM fmt chunk is fixed at 16 bytes
+  fmt.copy(out, 20);               // keep the format fields as-is; sample-rate sanity is the host's call
   out.write('data', 36, 'latin1');
   out.writeUInt32LE(payload.length, 40);
   payload.copy(out, 44);
@@ -83,8 +87,9 @@ export function canonicalizeWav(input) {
 }
 
 /**
- * 宿主 provider 不会因为“服务存在”就自动加载模型；先 prepare 并等它 ready。
- * snapshot 不可用时直接放行，让 transcribe() 给出它自己的错误。
+ * The host provider does not load its model just because "the service exists"; prepare it
+ * first and wait until ready. When the snapshot is unavailable, pass straight through and let
+ * transcribe() surface its own error.
  */
 async function ensureHostReady(service, timeoutMs) {
   if (typeof service.snapshot !== 'function') return undefined;
@@ -112,16 +117,17 @@ async function ensureHostReady(service, timeoutMs) {
 }
 
 /**
- * 探测宿主服务并返回一个 transcribe 适配器；不可用时返回 null（绝不抛）。
+ * Probe the host service and return a transcribe adapter; null when unavailable (never throws).
  *
  * @param {object|null|undefined} ctx
  * @returns {null | ((options:object) => Promise<{segments:Array,model:string,language:string,empty:boolean}>)}
  */
 export function hostSpeechToText(ctx) {
-  // 取法和 `tools/shared.js` 的 `serviceOf()` 同一个机制：`ctx.get(name)`，服务没注册就返回
-  // undefined。**不能改成 `ctx.speechToText`** —— cordis 对未声明的服务在 get 陷阱里直接抛，
-  // `?.` 挡不住（0.5.9 那个回归）。这里不直接 import serviceOf，是为了避免
-  // shared.js → host-asr.js → shared.js 的循环依赖。
+  // Same mechanism as `serviceOf()` in `tools/shared.js`: `ctx.get(name)`, returning undefined
+  // when the service is not registered. **Must not become `ctx.speechToText`** — cordis throws
+  // inside the get trap for undeclared services and `?.` cannot shield it (the 0.5.9 regression).
+  // serviceOf is not imported directly here to avoid the shared.js → host-asr.js → shared.js
+  // dependency cycle.
   let service = null;
   try {
     service = ctx?.get?.('speechToText') ?? null;
@@ -151,11 +157,12 @@ export function hostSpeechToText(ctx) {
         encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs,
       });
       if (stdout.length < 1024) continue;
-      // 管道 WAV 的两个头字段回填不了 → 在这里补齐，否则宿主直接拒收（见 canonicalizeWav）
+      // The piped WAV's two header fields cannot be backfilled → fix them here, or the host
+      // rejects it outright (see canonicalizeWav)
       const audio = canonicalizeWav(stdout);
       if (audio.length < 1024) continue;
       const spec = service.resolve({ audio: new Uint8Array(audio), language, ...(providerId ? { providerId } : {}) });
-      // 宿主 provider 的 transcribe 需要显式 signal；单次超时由这里的 timeout 管。
+      // The host provider's transcribe needs an explicit signal; the per-call timeout governs it here.
       const result = await service.transcribe(spec, AbortSignal.timeout(timeoutMs));
       const text = String(result?.text ?? '').trim();
       if (!text) continue;

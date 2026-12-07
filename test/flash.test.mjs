@@ -6,7 +6,7 @@ import { FP_W, FP_H } from '../src/storyboard/scan.js';
 
 const N = FP_W * FP_H;
 
-/** 固定种子的基准纹理（16×9，值 60–180） */
+/** Fixed-seed base texture (16×9, values 60–180) */
 function baseTexture() {
   const a = new Uint8Array(N);
   let s = 12345;
@@ -18,12 +18,12 @@ function baseTexture() {
 }
 
 /**
- * 造一段逐帧数据。
+ * Builds a run of per-frame data.
  * @param {{flashAt?:number, flashLen?:number, flashDelta?:number, cutAt?:number, frames?:number}} o
  */
 function build({ flashAt = -1, flashLen = 2, flashDelta = 60, cutAt = -1, frames = 40 } = {}) {
   const A = baseTexture();
-  const B = baseTexture().map((v) => 255 - v);   // 结构完全不同
+  const B = baseTexture().map((v) => 255 - v);   // completely different structure
   const prints = [];
   const means = [];
   for (let i = 0; i < frames; i++) {
@@ -38,30 +38,30 @@ function build({ flashAt = -1, flashLen = 2, flashDelta = 60, cutAt = -1, frames
   return { prints, means };
 }
 
-test('flash: 亮度脉冲（闪电）判成 flash，且三条判据都成立', () => {
+test('flash: luminance pulse (lightning) is labeled flash, all three criteria hold', () => {
   const { prints, means } = build({ flashAt: 20, flashLen: 3, flashDelta: 60 });
   const ev = flashEvidence({ prints, means, t: 20 / 25, fps: 25 });
   assert.equal(ev.isFlash, true, `pulse=${ev.pulse} nv=${ev.nv} corr=${ev.corr}`);
-  assert.ok(ev.pulse > PULSE_MIN, 'pulse 应该超过下限');
-  assert.ok(ev.nv < NV_MAX, 'nv 应该低于上限（回到原样）');
-  assert.ok(ev.corr > CORR_MIN, 'corr 应该高于下限（结构没变）');
+  assert.ok(ev.pulse > PULSE_MIN, 'pulse should exceed the lower bound');
+  assert.ok(ev.nv < NV_MAX, 'nv should stay below the upper bound (returned to normal)');
+  assert.ok(ev.corr > CORR_MIN, 'corr should exceed the lower bound (structure unchanged)');
 });
 
-test('flash: 真快切不判 flash（画面换了，nv 大）', () => {
+test('flash: a real fast cut is not labeled flash (picture changed, nv large)', () => {
   const { prints, means } = build({ cutAt: 20 });
   const ev = flashEvidence({ prints, means, t: 20 / 25, fps: 25 });
   assert.equal(ev.isFlash, false);
-  assert.ok(ev.nv >= NV_MAX, `真快切的 nv 应该大，实得 ${ev.nv}`);
+  assert.ok(ev.nv >= NV_MAX, `a real fast cut's nv should be large, got ${ev.nv}`);
 });
 
-test('flash: 整体提亮但结构不变 → corr 接近 1（对亮度免疫）', () => {
+test('flash: uniform brightening with unchanged structure → corr near 1 (luminance-immune)', () => {
   const { prints, means } = build({ flashAt: 20, flashLen: 3, flashDelta: 90 });
   const ev = flashEvidence({ prints, means, t: 20 / 25, fps: 25 });
-  assert.ok(ev.corr > 0.99, `整帧提亮后结构应该几乎一致，实得 ${ev.corr}`);
+  assert.ok(ev.corr > 0.99, `structure should be nearly identical after whole-frame brightening, got ${ev.corr}`);
 });
 
-test('flash: 白闪**转场**不该被判 flash（闪完画面换了）', () => {
-  // 帧 20 全白，之后切到 B
+test('flash: a white-flash **transition** must not be labeled flash (picture changes after the flash)', () => {
+  // Frame 20 is all white, then it cuts to B
   const A = baseTexture();
   const B = baseTexture().map((v) => 255 - v);
   const prints = [];
@@ -73,33 +73,34 @@ test('flash: 白闪**转场**不该被判 flash（闪完画面换了）', () => 
     means.push(v.reduce((a, b) => a + b, 0) / N);
   }
   const ev = flashEvidence({ prints, means, t: 20 / 25, fps: 25 });
-  assert.equal(ev.isFlash, false, '白闪转场画面换了，nv 应该大');
-  assert.ok(ev.nv > 10, `实得 nv=${ev.nv}`);
+  assert.equal(ev.isFlash, false, 'the white-flash transition changed the picture; nv should be large');
+  assert.ok(ev.nv > 10, `got nv=${ev.nv}`);
 });
 
-test('tagCuts: 一个切点都不删，只补类型', () => {
+test('tagCuts: deletes not a single cut, only fills in types', () => {
   const { prints, means } = build({ flashAt: 20, flashLen: 3, cutAt: 30 });
   const cuts = [{ t: 20 / 25 }, { t: 30 / 25 }];
   const tagged = tagCuts(cuts, { prints, means, fps: 25 });
-  assert.equal(tagged.length, cuts.length, '长度必须不变');
-  assert.equal(tagged[0].type, 'flash', '第一刀是闪白');
-  assert.notEqual(tagged[1].type, 'flash', '第二刀是真切');
-  assert.ok(tagged.every((c) => 'evidence' in c), '每刀都要带证据');
+  assert.equal(tagged.length, cuts.length, 'length must be unchanged');
+  assert.equal(tagged[0].type, 'flash', 'first cut is a flash');
+  assert.notEqual(tagged[1].type, 'flash', 'second cut is a real cut');
+  assert.ok(tagged.every((c) => 'evidence' in c), 'every cut must carry evidence');
 });
 
-test('tagCuts: 没有逐帧数据时安全退化成 null 标签', () => {
+test('tagCuts: degrades safely to null labels without per-frame data', () => {
   const cuts = [{ t: 1 }, { t: 2 }];
   const tagged = tagCuts(cuts, {});
   assert.equal(tagged.length, 2);
   assert.deepEqual(tagged.map((c) => c.type), [null, null]);
 });
 
-test('flashEvidence: 没有任何帧数据时返回 null，不抛异常', () => {
+test('flashEvidence: returns null with no frame data at all, no throw', () => {
   assert.equal(flashEvidence({ prints: [], means: [], t: 0, fps: 25 }), null);
 });
 
-test('flash: 闪烁紧邻真剪辑时，两刀各自拿到对的标签', () => {
-  // 帧 10 闪、帧 20 真切、帧 25 闪 —— 因为只打标签不删点，不需要"附近有真切就放弃"的护栏
+test('flash: flash adjacent to a real edit — each cut gets the right label', () => {
+  // Frame 10 flash, frame 20 real cut, frame 25 flash — since we only label and never
+  // delete, no "give up if a real cut is nearby" guardrail is needed
   const A = baseTexture();
   const B = baseTexture().map((v) => 255 - v);
   const prints = [];
@@ -111,10 +112,11 @@ test('flash: 闪烁紧邻真剪辑时，两刀各自拿到对的标签', () => {
     prints.push(Uint8Array.from(v));
     means.push(v.reduce((a, b) => a + b, 0) / N);
   }
-  // 闪光离真切 0.4s 以上（> 2δ），窗口才不会跨过真切点 —— 窗口本身的边界见方案 §10
+  // The flash sits ≥0.4s from the real cut (> 2δ) so the window doesn't straddle the real
+  // cut — the window's own bounds are covered in design doc §10
   const tagged = tagCuts([{ t: 10 / 25 }, { t: 20 / 25 }, { t: 30 / 25 }], { prints, means, fps: 25 });
-  assert.equal(tagged[1].type === 'flash', false, '真切那刀不该是 flash');
-  assert.equal(tagged[0].type, 'flash', '闪的那刀应该是 flash');
-  assert.equal(tagged[2].type, 'flash', '后面那刀也是 flash');
-  assert.equal(tagged.length, 3, '一个都不许删');
+  assert.equal(tagged[1].type === 'flash', false, 'the real cut must not be flash');
+  assert.equal(tagged[0].type, 'flash', 'the flashing cut should be flash');
+  assert.equal(tagged[2].type, 'flash', 'the later one is also flash');
+  assert.equal(tagged.length, 3, 'not a single cut may be removed');
 });

@@ -1,9 +1,10 @@
 /**
- * cells.test.mjs — cellId 寻址 + 阈值可配。
+ * cells.test.mjs — cellId addressing + configurable thresholds.
  *
- * cellId 的意义：模型不该自己抄时间码，换窗口就会错位。
- * 这里锁三件事：**绝对时间**被正确记下（issue #37：t_start 本来就是绝对时间，不能再加窗口起点）；
- * 旧版本的脏表不参与寻址；找不到时明确返回 null，而不是猜一个窗口。
+ * The point of cellId: the model must not copy timecodes by hand — one window change and they are
+ * off. Three things locked here: the **absolute time** is recorded correctly (issue #37: t_start
+ * was already absolute, never add the window start again); dirty tables from old versions are not
+ * addressed at all; and a miss returns null explicitly instead of guessing a window.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +15,7 @@ import { join } from 'node:path';
 import { lookupCell, saveCells } from '../src/storyboard/cells.js';
 import { validateZoomArgs } from '../src/tool-spec.js';
 
-test('cells: 存了就能按 id 查回绝对时间', async () => {
+test('cells: what was saved is looked back up by id with the absolute time', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cells-'));
   const env = { DSH_VIDEO_CACHE_DIR: dir };
   try {
@@ -29,11 +30,11 @@ test('cells: 存了就能按 id 查回绝对时间', async () => {
   }
 });
 
-test('cells: 路径大小写/斜杠不同也能命中（Windows 真实情况）', async () => {
+test('cells: differing path case/slashes still hit (real-world Windows)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cells2-'));
   const env = { DSH_VIDEO_CACHE_DIR: dir };
   try {
-    const sep = String.fromCharCode(92);   // 反斜杠：源码里写死容易被转义搞乱
+    const sep = String.fromCharCode(92);   // backslash: hardcoding it in source invites escaping bugs
     await saveCells(['D:', 'Videos', 'A.mp4'].join(sep), [{ i: 3, from: 1, to: 2 }], { env });
     assert.ok(await lookupCell('d:/videos/a.mp4', 3, { env }));
   } finally {
@@ -41,17 +42,17 @@ test('cells: 路径大小写/斜杠不同也能命中（Windows 真实情况）'
   }
 });
 
-test('cells: 旧版脏表（没有 v）不参与寻址 —— issue #37 的窗口起点被加过两次', async () => {
+test('cells: legacy dirty tables (no v) are not addressed — issue #37 double-added the window start', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cells4-'));
   const env = { DSH_VIDEO_CACHE_DIR: dir };
   try {
-    // 模拟 0.5.3 及以前写下的表：没有 v，from 已经是错的
+    // simulate a table written by <= 0.5.3: no v, and from is already wrong
     await writeFile(join(dir, 'cells.json'), JSON.stringify({
       'd:/v/old.mp4': { at: 1, cells: [{ i: 5, from: 102.71, to: 110 }] },
     }), 'utf8');
     assert.equal(await lookupCell('D:/v/old.mp4', 5, { env }), null,
-      '旧表的绝对时间不可信，宁可退回 from/to');
-    // 新表照常命中
+      'a legacy table\'s absolute times cannot be trusted; better to fall back to from/to');
+    // a fresh table is hit as usual
     await saveCells('D:/v/old.mp4', [{ i: 5, from: 52.71, to: 60 }], { env });
     assert.deepEqual(await lookupCell('D:/v/old.mp4', 5, { env }), { i: 5, from: 52.71, to: 60 });
   } finally {
@@ -59,7 +60,7 @@ test('cells: 旧版脏表（没有 v）不参与寻址 —— issue #37 的窗�
   }
 });
 
-test('cells: 没记过就返回 null（调用方据此报错，不猜窗口）', async () => {
+test('cells: nothing recorded → null (the caller reports the error; no window guessing)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cells3-'));
   const env = { DSH_VIDEO_CACHE_DIR: dir };
   try {
@@ -69,10 +70,9 @@ test('cells: 没记过就返回 null（调用方据此报错，不猜窗口）',
   }
 });
 
-test('validateZoomArgs: 有 cellId 就不再强制 from/to；越界的 cellId 要拒', () => {
+test('validateZoomArgs: a cellId lifts the from/to requirement; an out-of-range cellId is rejected', () => {
   assert.deepEqual(validateZoomArgs({ input: 'a.mp4', from: 12, to: 15 }), []);
   assert.deepEqual(validateZoomArgs({ input: 'a.mp4', cellId: 3 }), []);
   assert.ok(validateZoomArgs({ input: 'a.mp4' }).some((p) => /cellId/.test(p)));
   assert.ok(validateZoomArgs({ input: 'a.mp4', cellId: 0 }).some((p) => /cellId/.test(p)));
 });
-

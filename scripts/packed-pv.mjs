@@ -1,8 +1,8 @@
 /**
- * packed-pv.mjs — 用真实 PV 关键帧拼一张打包分镜图（档位随机）。
+ * packed-pv.mjs — assembles a packed storyboard sheet from real PV keyframes (random tiers).
  *
- * 用法：node scripts/packed-pv.mjs [n] [dir] [budget]
- *   默认 N=10，dir 取 $DSH_KEYFRAME_DIR 或相对路径 20.2_关键帧
+ * Usage: node scripts/packed-pv.mjs [n] [dir] [budget]
+ *   Default N=10; dir falls back to $DSH_KEYFRAME_DIR or the relative path 20.2_keyframes
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -17,7 +17,7 @@ import {
 const FF = process.env.DSH_FFMPEG_PATH || 'ffmpeg';
 const OUT = join(process.cwd(), 'out-packed');
 const N = Number(process.argv[2] || 10);
-const DIR = process.argv[3] || process.env.DSH_KEYFRAME_DIR || '20.2_关键帧';
+const DIR = process.argv[3] || process.env.DSH_KEYFRAME_DIR || '20.2_keyframes';
 const BUDGET = Number(process.argv[4] || 1_200_000);
 const ASPECT = 16 / 9;
 
@@ -40,12 +40,12 @@ function walk(dir, out = []) {
 
 function pick(n, budget) {
   const files = walk(DIR).sort();
-  if (files.length < n) throw new Error(`${DIR} 只有 ${files.length} 张图，不够 ${n}`);
+  if (files.length < n) throw new Error(`${DIR} has only ${files.length} images, not enough for ${n}`);
   const step = files.length / n;
   return Array.from({ length: n }, (_, i) => files[Math.floor(i * step)]);
 }
 
-/** 随机档位 + 多次抽样取占用率最高的一次 */
+/** Random tiers + repeated sampling, keeping the highest-occupancy run */
 function fixedPlan(n, k) { const plan = solve(new Array(n).fill(k)); return { best: { ...plan, tiers: new Array(n).fill(k) }, min: plan.fill, med: plan.fill, max: plan.fill }; }
 
 function randomPlans(n, tries = 40) {
@@ -77,13 +77,13 @@ function rawOf(file, w, h) {
     p.on('close', (code) => {
       const out = Buffer.concat(chunks);
       const need = w * h * 3;
-      if (code !== 0 || out.length < need) return reject(new Error(`取帧失败 ${file}: ${err.slice(0, 160)}`));
+      if (code !== 0 || out.length < need) return reject(new Error(`frame extraction failed for ${file}: ${err.slice(0, 160)}`));
       resolve(Buffer.from(out.subarray(0, need)));
     });
   });
 }
 
-/** 并发池：同时跑 n 个任务 */
+/** Concurrency pool: runs n tasks at a time */
 async function pool(items, n, fn) {
   const out = new Array(items.length);
   let next = 0;
@@ -104,7 +104,7 @@ function encodePng(buf, w, h) {
     '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${w}x${h}`, '-i', '-',
     '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-',
   ], { input: buf, maxBuffer: 1 << 28 });
-  if (r.status !== 0) throw new Error(`PNG 编码失败: ${r.stderr?.toString().slice(0, 160)}`);
+  if (r.status !== 0) throw new Error(`PNG encoding failed: ${r.stderr?.toString().slice(0, 160)}`);
   return r.stdout;
 }
 
@@ -121,16 +121,16 @@ async function main() {
   const H = Math.round(W / ASPECT);
   const rects = toRects(best.cells, { width: W, height: H });
 
-  console.log(`N=${N}  档位=${best.tiers.join(',')}`);
-  console.log(`bins=${best.bins}  占用率=${(best.fill * 100).toFixed(2)}%  `
-    + `(40 次随机抽样: 最低 ${(min * 100).toFixed(1)}% / 中位 ${(med * 100).toFixed(1)}% / 最高 ${(max * 100).toFixed(1)}%)`);
+  console.log(`N=${N}  tiers=${best.tiers.join(',')}`);
+  console.log(`bins=${best.bins}  occupancy=${(best.fill * 100).toFixed(2)}%  `
+    + `(40 random samples: min ${(min * 100).toFixed(1)}% / median ${(med * 100).toFixed(1)}% / max ${(max * 100).toFixed(1)}%)`);
   const sizes = [...new Set(rects.map((r) => `${r.pw}×${r.ph}`))].sort();
-  console.log(`画布 ${W}×${H}  格子尺寸 ${sizes.join(' / ')}`);
+  console.log(`canvas ${W}×${H}  cell sizes ${sizes.join(' / ')}`);
 
   const buf = Buffer.alloc(W * H * 3);
   fillRect(buf, W, H, 0, 0, W, H, BACKGROUND);
 
-  // 先把空位涂成灰底（本行没填满 / 箱底剩下）
+  // Paint the leftover gaps gray first (row not filled full / bin-bottom remainder)
   const gaps = [];
   const byY = new Map();
   rects.forEach((r) => {
@@ -150,13 +150,13 @@ async function main() {
   const frames = await pool(rects, CONC, (r, i) => rawOf(files[i], r.pw, r.ph));
   const tFetch = Date.now() - t0;
 
-  // 编号字号：按画布宽定，保证缩到 1000px 宽也能看清
+  // Badge scale: sized from the canvas width so numbers stay legible even downscaled to 1000px wide
   const BSCALE = Number(process.env.BADGE_SCALE || 0) || Math.max(2, Math.min(6, Math.round(W / 450)));
   const pad = Math.max(3, Math.round(BSCALE * 1.2));
   const bw = (n) => String(n).length * (5 + 1) * BSCALE - BSCALE + pad * 2;
   const bh = 7 * BSCALE + pad * 2;
 
-  // 是否被别的格子占住（用于判断"左上角外面"有没有空位）
+  // Whether another cell occupies the spot (used to test for a gap "above-left of the cell")
   const free = (x, y, w, h) => {
     if (x < 0 || y < 0 || x + w > W || y + h > H) return false;
     for (const o of rects) {
@@ -169,7 +169,8 @@ async function main() {
   rects.forEach((r, i) => {
     blit(buf, W, H, r.px, r.py, r.pw, r.ph, frames[i]);
     const n = i + 1;
-    // 小格（档位 >= 6）不画黑底，只用描边数字 —— 保住 ID 又不压画面
+    // Small cells (tier >= 6) get no black box, just an outlined number — keeps the ID
+    // legible without covering the frame
     const style = process.env.BADGE_STYLE || 'plain';   // plain | box | small
     const plain = style === 'plain' || (style === 'small' && r.t >= 6);
     if (plain) plainCount += 1;
@@ -180,11 +181,11 @@ async function main() {
     if (plain) drawBadgePlain(buf, W, H, bx, by, n, BSCALE);
     else drawBadge(buf, W, H, bx, by, r.pw, r.ph, n, null, BSCALE);
   });
-  console.log(`取帧 ${tFetch}ms（并发 ${CONC}）+ 拼图 ${Date.now() - t0 - tFetch}ms  无底描边编号 ${plainCount} 个`);
+  console.log(`frame fetch ${tFetch}ms (concurrency ${CONC}) + montage ${Date.now() - t0 - tFetch}ms  boxless outlined numbers: ${plainCount}`);
 
   const out = join(OUT, `pv-${N}${FIXED ? '-t' + FIXED : ''}${LIST ? '-L' : ''}${process.env.BADGE_SCALE ? '-b' + process.env.BADGE_SCALE : ''}.png`);
   writeFileSync(out, encodePng(buf, W, H));
-  console.log(`写出 ${out}`);
+  console.log(`wrote ${out}`);
 }
 
 main().catch((e) => { console.error(e.message); process.exit(1); });

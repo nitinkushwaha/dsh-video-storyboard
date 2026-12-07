@@ -1,12 +1,14 @@
 /**
- * video-index.test.mjs — `video_index`（#95）。
+ * video-index.test.mjs - `video_index` (#95).
  *
- * 这一条最容易"看起来能用、实际悄悄错位"：秒数表是按**格号**对齐的，
- * 只要形状校验用错口径（等号 vs 区间），或者把重复的 0 去重，整张表就偏移。
- * 所以这里测的全是"会不会静默错"，而不是"能不能跑通"。
+ * This one most easily "looks fine while silently misaligning": the seconds table is aligned
+ * by **cell number**, so any wrong shape-check semantics (equality vs range) or dedup of the
+ * repeated zeros shifts the whole table. Everything here tests "will it silently go wrong",
+ * not "does it run".
  *
- * 形状口径是实测来的：BV1ris26hEa2 是 2 张 × 10×10 = 200 格，但秒数只有 185 个 ——
- * 最后一张尾部是空的。用 `=== 张数×格数` 校验的话，这条真实样本每天都报错。
+ * The shape semantics come from a real sample: BV1ris26hEa2 has 2 sheets x 10x10 = 200 cells
+ * but only 185 timestamps - the last sheet's tail is empty. An `=== sheets*cells` check would
+ * flag this real sample every single day.
  */
 
 import test from 'node:test';
@@ -16,15 +18,16 @@ import {
   checkShape, fetchSpriteIndex, formatIndex, gapStats, parseBvid, trimIndexToGrid,
 } from '../src/storyboard/sprite-index.js';
 
-// ---------------------------------------------------------------- 入口判别
+// ---------------------------------------------------------------- entry parsing
 
-test('parseBvid：BV 号与链接都认，非 B 站明确拒绝（并指路 video_storyboard）', () => {
+test('parseBvid: accepts bare BV ids and links; non-bilibili is rejected explicitly (pointing to video_storyboard)', () => {
   assert.deepEqual(parseBvid('BV1ris26hEa2'), { bvid: 'BV1ris26hEa2', page: null });
   assert.deepEqual(
     parseBvid('https://www.bilibili.com/video/BV1ris26hEa2/?spm_id_from=333'),
     { bvid: 'BV1ris26hEa2', page: null },
   );
-  // 链接里的 ?p= 是"第几集"，要带出来（否则多 P 永远只拿到第 1 集）
+  // the ?p= in a link is "which part" and must be carried through (otherwise multi-part
+  // videos would always return part 1)
   assert.deepEqual(
     parseBvid('https://www.bilibili.com/video/BV1ris26hEa2?p=3'),
     { bvid: 'BV1ris26hEa2', page: 3 },
@@ -34,17 +37,17 @@ test('parseBvid：BV 号与链接都认，非 B 站明确拒绝（并指路 vide
   assert.throws(() => parseBvid(''), /bilibili/i);
 });
 
-// ---------------------------------------------------------------- 形状（最容易错的一条）
+// ---------------------------------------------------------------- shape (the easiest to get wrong)
 
-test('checkShape：最后一张填不满是正常的（185/200 必须通过）', () => {
+test('checkShape: a partially filled last sheet is normal (185/200 must pass)', () => {
   const ok = checkShape({ index: new Array(185).fill(0), imgXLen: 10, imgYLen: 10, sheets: 2 });
-  assert.equal(ok.ok, true, '等号口径会在这里误报 —— 实测样本就是 185');
+  assert.equal(ok.ok, true, 'an equality check would false-positive here - the real sample is 185');
   assert.equal(ok.expected, 200);
   assert.equal(ok.actual, 185);
   assert.equal(ok.covered, 185);
 });
 
-test('checkShape：空 / 超格 / 少一整张都要拦，且说得出是哪一种', () => {
+test('checkShape: empty / over-grid / one sheet short are all caught, each naming its cause', () => {
   const empty = checkShape({ index: [], imgXLen: 10, imgYLen: 10, sheets: 2 });
   assert.equal(empty.ok, false);
   assert.match(empty.reason, /empty/);
@@ -53,7 +56,8 @@ test('checkShape：空 / 超格 / 少一整张都要拦，且说得出是哪一�
   assert.equal(tooMany.ok, false);
   assert.match(tooMany.reason, /longer than the sheet grid/);
 
-  // 100 个 = 只够第一张：`image` 说两张而 `index` 没跟上，取下去第二张整段错位
+  // 100 entries = just the first sheet: `image` claims two while `index` lags behind, so
+  // reading the second sheet would be misaligned end to end
   const short = checkShape({ index: new Array(100).fill(0), imgXLen: 10, imgYLen: 10, sheets: 2 });
   assert.equal(short.ok, false);
   assert.match(short.reason, /fewer sheets/);
@@ -63,33 +67,35 @@ test('checkShape：空 / 超格 / 少一整张都要拦，且说得出是哪一�
   assert.match(noGeom.reason, /geometry/);
 });
 
-// ---------------------------------------------------------------- 尾部多给一个（#101）
+// ---------------------------------------------------------------- one extra timestamp at the tail (#101)
 
 /**
- * #101 的实测：`BV1kS8H6VERt` 是 10×10×1 = 100 格，接口给了 101 个时间点，
- * 多出来的在**尾部**（944s 没有对应画面）。头部两个 0 是真格子（第 0/1 格平均像素差 71.29）。
- * 截尾能让这条片子可用；截头会让整张地图错位一格 —— 所以只能截尾。
+ * #101 measured: `BV1kS8H6VERt` is 10x10x1 = 100 cells, yet the API returned 101 timestamps;
+ * the extra one sits at the **tail** (944 s has no matching frame). The two leading zeros are
+ * real cells (mean pixel difference between cells 0/1 is 71.29). Trimming the tail makes this
+ * video usable; trimming the head would shift the whole map by one cell - so only the tail
+ * may be cut.
  */
-test('trimIndexToGrid：只截尾、不动头部，且只容忍零星多给', () => {
+test('trimIndexToGrid: trims the tail only, never the head, and tolerates only sporadic extras', () => {
   const body = Array.from({ length: 101 }, (_, i) => i);
   const t = trimIndexToGrid(body, 100);
   assert.equal(t.trimmed, 1);
   assert.equal(t.index.length, 100);
-  assert.deepEqual(t.index.slice(0, 3), [0, 1, 2], '头部不能动');
-  assert.equal(t.index.at(-1), 99, '被截掉的是**最后一个**（第 101 个时间点）');
+  assert.deepEqual(t.index.slice(0, 3), [0, 1, 2], 'the head must stay untouched');
+  assert.equal(t.index.at(-1), 99, 'what gets cut is the **last** one (the 101st timestamp)');
 
-  // 不多、刚好、或没有几何信息：一律原样返回
+  // not extra, exact, or missing geometry: always returned as-is
   assert.equal(trimIndexToGrid(new Array(185).fill(0), 200).trimmed, 0);
   assert.equal(trimIndexToGrid(new Array(100).fill(0), 100).trimmed, 0);
   assert.equal(trimIndexToGrid([1, 2], 0).trimmed, 0);
 
-  // 多太多 ⇒ 不是"怪癖"而是接口语义变了，不猜（交给 checkShape 报错）
+  // far too many => not a quirk but changed API semantics; do not guess (let checkShape fail)
   const many = trimIndexToGrid(new Array(140).fill(0), 100);
-  assert.equal(many.trimmed, 0, '多 40 个还照截，等于把整张图悄悄截短');
+  assert.equal(many.trimmed, 0, 'still trimming when 40 extra means silently shortening the map');
   assert.equal(many.index.length, 140);
 });
 
-test('fetchSpriteIndex：index 比格子多一个时截尾可用（#101 的 BV1kS8H6VERt 形状）', async () => {
+test('fetchSpriteIndex: index one longer than the grid trims from the tail (the #101 BV1kS8H6VERt shape)', async () => {
   const fetchImpl = async (url) => {
     const u = String(url);
     if (u.includes('/pagelist')) return jsonRes({ code: 0, data: [{ cid: 41074626031, page: 1, part: '', duration: 900 }] });
@@ -101,30 +107,32 @@ test('fetchSpriteIndex：index 比格子多一个时截尾可用（#101 的 BV1k
   assert.equal(p.index.length, 100);
   assert.equal(p.shape.ok, true);
   assert.equal(p.shape.actual, 100);
-  assert.match(p.warnings.join('\n'), /截尾/, '要写明"多给了几个、已截尾"，别静默');
-  // 表尾是第 100 个（下标 99 → 6*99 = 594s），不是被多给的那个 600s
+  // the producer string (sprite-index.js): "trimmed N extras per #101"
+  assert.match(p.warnings.join('\n'), /trimmed/, 'must say how many extras were trimmed - never silently');
+  // the table tail is cell #100 (index 99 -> 6*99 = 594 s), not the extra 600 s one
   assert.equal(p.index.at(-1), 594);
-  assert.match(formatIndex(idx), /格子刚好填满/, '填满时不能说"从第 101 格起是空的"');
+  // producer string meaning "cells exactly fill the grid"
+  assert.match(formatIndex(idx), /grid exactly filled/, 'when full it must not claim "cells from 101 onward are empty"');
 });
 
-// ---------------------------------------------------------------- 采样间隔
-test('gapStats：中位数是"典型间隔"，最坏要带位置（平均会被密集段骗）', () => {
-  // 前段 6 秒一帧，后段 30 秒一帧：平均 ≈ 12，典型 = 6，最坏 = 30
+// ---------------------------------------------------------------- sampling gaps
+test('gapStats: the median is the "typical gap"; worst must carry its position (averages get fooled by dense runs)', () => {
+  // first stretch one frame per 6 s, later one per 30 s: average ~12, typical = 6, worst = 30
   const index = [0, 6, 12, 18, 48, 78];
   const g = gapStats(index);
   assert.equal(g.median, 6);
   assert.equal(g.worst, 30);
-  assert.equal(g.worstAt, 18, '要报"从哪一秒之后开始稀"（第一处出现最大间隔的起点），不是只报一个数字');
+  assert.equal(g.worstAt, 18, 'must report "from which second it gets sparse" (where the largest gap starts), not just a number');
   assert.ok(g.avg > 6 && g.avg < 30);
 
-  // 倒序/抽风给负差不该把最坏间隔算成负数
+  // reversed / glitchy inputs producing negative deltas must not yield a negative worst gap
   const weird = gapStats([0, 10, 5, 15]);
   assert.ok(weird.worst >= 10);
   assert.equal(gapStats([1]).worst, null);
   assert.equal(gapStats([]).avg, null);
 });
 
-// ---------------------------------------------------------------- 整条路（假接口）
+// ---------------------------------------------------------------- full path (fake API)
 
 const UA_JSON = { ok: true, status: 200 };
 const jsonRes = (obj) => ({ ...UA_JSON, json: async () => obj, arrayBuffer: async () => new ArrayBuffer(0) });
@@ -149,15 +157,15 @@ function shot({ sheets = 2, cols = 10, rows = 10, count = 185, cell = 480 } = {}
   };
 }
 
-test('fetchSpriteIndex：沙盒里跑完整条路（分P → 索引 → 下载图），间隔太稀要告警', async () => {
+test('fetchSpriteIndex: full path in a sandbox (parts -> index -> download sheets); sparse gaps must warn', async () => {
   const calls = [];
   const fetchImpl = async (url) => {
     const u = String(url);
     calls.push(u);
     if (u.includes('/pagelist')) {
       return jsonRes({ code: 0, data: [
-        { cid: 111, page: 1, part: '第一集', duration: 600 },
-        { cid: 222, page: 2, part: '第二集', duration: 300 },
+        { cid: 111, page: 1, part: '\u7b2c\u4e00\u96c6', duration: 600 },
+        { cid: 222, page: 2, part: '\u7b2c\u4e8c\u96c6', duration: 300 },
       ] });
     }
     if (u.includes('/videoshot')) return jsonRes(shot());
@@ -168,24 +176,25 @@ test('fetchSpriteIndex：沙盒里跑完整条路（分P → 索引 → 下载�
   const idx = await fetchSpriteIndex({ input: 'BV1ris26hEa2', fetchImpl, maxGapSec: 10 });
   assert.equal(idx.bvid, 'BV1ris26hEa2');
   assert.equal(idx.totalParts, 2);
-  assert.equal(idx.parts.length, 1, '多 P 默认只做第 1 集，不能悄悄全做');
+  assert.equal(idx.parts.length, 1, 'multi-part defaults to part 1 only; never silently do all parts');
   assert.equal(idx.parts[0].part.cid, 111);
   assert.equal(idx.parts[0].sheets.length, 2);
   assert.ok(Buffer.isBuffer(idx.parts[0].sheets[0].data));
-  // 图片直链要补协议（接口给的是 //bimp...）
+  // image direct links need the protocol prefixed (the API returns //bimp...)
   assert.match(calls.find((u) => u.includes('bimp')), /^https:\/\//);
-  // 6 秒一帧 < 阈值 10 → 不告警
-  assert.deepEqual(idx.parts[0].warnings.filter((w) => w.includes('太稀')), []);
+  // one frame per 6 s < threshold 10 -> no sparse-gap warning (producer string "too sparse")
+  assert.deepEqual(idx.parts[0].warnings.filter((w) => w.includes('too sparse')), []);
 
-  // 文字表要能被"数"：秒数整串印出、重复的 0 保留、并写死"只够定位不够读数"
+  // the text table must be "countable": all seconds printed, repeated zeros kept, and the
+  // "good for locating only, not for reading" caveat stated (producer strings, now English)
   const text = formatIndex(idx);
-  assert.match(text, /第 k 个数 = 第 k 格/);
-  assert.match(text, /不要去掉重复的 0/);
-  assert.match(text, /只够定位，不够读数/);
+  assert.match(text, /the k-th number = cell k/);
+  assert.match(text, /do not deduplicate the repeated 0/);
+  assert.match(text, /locating only, not for reading/);
   assert.match(text, /0,6,12/);
 });
 
-test('fetchSpriteIndex：间隔太稀（老稿 13.7s 一帧）要自己说出来，并带实际间隔', async () => {
+test('fetchSpriteIndex: sparse gaps (legacy uploads at 13.7 s per frame) must self-report with the actual gap', async () => {
   const fetchImpl = async (url) => {
     const u = String(url);
     if (u.includes('/pagelist')) return jsonRes({ code: 0, data: [{ cid: 9, page: 1, part: 'p', duration: 2000 }] });
@@ -194,12 +203,13 @@ test('fetchSpriteIndex：间隔太稀（老稿 13.7s 一帧）要自己说出来
   };
   const idx = await fetchSpriteIndex({ input: 'BV1ris26hEa2', page: 1, fetchImpl, maxGapSec: 10 });
   const warns = idx.parts[0].warnings.join('\n');
-  // 6s 一帧其实没超阈值，但格子 160×90 要单说一条
-  assert.match(warns, /160×90/);
-  assert.match(warns, /别拿它读字/);
+  // one frame per 6 s is under the threshold, but a 160x90 grid gets its own warning
+  assert.match(warns, /160x90/);
+  // producer string meaning "do not read text off this one"
+  assert.match(warns, /don't read text off/);
 });
 
-test('fetchSpriteIndex：索引为空要重试，重试仍空就报错并**带上形状与期望格数**', async () => {
+test('fetchSpriteIndex: an empty index retries, then fails with shape and expected cell count attached', async () => {
   let shots = 0;
   const fetchImpl = async (url) => {
     const u = String(url);
@@ -213,18 +223,19 @@ test('fetchSpriteIndex：索引为空要重试，重试仍空就报错并**带�
   await assert.rejects(
     () => fetchSpriteIndex({ input: 'BV1ris26hEa2', fetchImpl }),
     (err) => {
-      // #95 里对方明确要的：只有"索引为空"没法判断，要给得出形状
-      assert.match(err.message, /期望 200 格/);
-      assert.match(err.message, /实际 0/);
+      // what #95 explicitly asked for: with only "index empty" there is nothing to judge by,
+      // so the error must carry the shape (producer strings "expected 200 cells" / "actual 0")
+      assert.match(err.message, /expected 200 cells/);
+      assert.match(err.message, /got 0/);
       assert.match(err.message, /cid=7/);
-      assert.match(err.message, /video_storyboard/, '要指路：索引死了还有分镜这条路');
+      assert.match(err.message, /video_storyboard/, 'must point to the fallback: even with a dead index, storyboard still works');
       return true;
     },
   );
-  assert.equal(shots, 3, '第一次 + 重试 2 次');
+  assert.equal(shots, 3, 'first attempt + 2 retries');
 });
 
-test('fetchSpriteIndex：第二次才成功（接口间歇性空数组）也要拿到，不能直接失败', async () => {
+test('fetchSpriteIndex: success on the second try (intermittent empty arrays) must still deliver, not fail', async () => {
   let shots = 0;
   const fetchImpl = async (url) => {
     const u = String(url);
@@ -240,13 +251,13 @@ test('fetchSpriteIndex：第二次才成功（接口间歇性空数组）也要�
   assert.equal(idx.parts[0].index.length, 185);
 });
 
-test('fetchSpriteIndex：页数越界要说清"有几集、合法范围是什么"', async () => {
+test('fetchSpriteIndex: an out-of-range page states how many parts exist and the valid range', async () => {
   const fetchImpl = async (url) => jsonRes({
     code: 0,
     data: [{ cid: 1, page: 1, part: '', duration: 10 }, { cid: 2, page: 2, part: '', duration: 10 }],
   });
   await assert.rejects(
     () => fetchSpriteIndex({ input: 'BV1ris26hEa2', page: 9, fetchImpl }),
-    /page 9 does not exist \(use 1–2, or "all"\)/,
+    /page 9 does not exist \(use 1-2, or "all"\)/,
   );
 });

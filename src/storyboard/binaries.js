@@ -1,21 +1,24 @@
 /**
- * binaries.js — 解析 ffmpeg / ffprobe 可执行文件。
+ * binaries.js — resolve the ffmpeg / ffprobe executables.
  *
- * 优先级：
- *  1. 显式环境变量（DSH_FFMPEG_PATH / FFMPEG_PATH，或 DSH_FFMPEG_DIR）
- *  2. DSH 自己的安装目录：$DSH_HOME/tools/ffmpeg/bin、$DSH_HOME/bin
- *  3. DSH 安装根目录下的 tools/ffmpeg/bin、bin（$DSH_HOME 的上一级）
- *  4. 会话工作区下的 tools/ffmpeg/bin（沙箱只放行工作区时的落点）
- *  5. PATH 上的 ffmpeg / ffprobe
+ * Priority:
+ *  1. Explicit env vars (DSH_FFMPEG_PATH / FFMPEG_PATH, or DSH_FFMPEG_DIR)
+ *  2. DSH's own install dir: $DSH_HOME/tools/ffmpeg/bin, $DSH_HOME/bin
+ *  3. tools/ffmpeg/bin and bin under the DSH install root (one level above $DSH_HOME)
+ *  4. tools/ffmpeg/bin under the session workspace (the landing spot when a sandbox only
+ *     allows the workspace)
+ *  5. ffmpeg / ffprobe on PATH
  *
- * DSH 桌面版常把媒体工具放在安装目录而不进 PATH；这个解析器让插件不必要求
- * 用户改系统 PATH。找不到时保留裸命令名，让底层报错原样暴露。
+ * The DSH desktop build usually keeps media tools inside its install dir instead of PATH; this
+ * resolver spares users from editing their system PATH. When nothing is found the bare command
+ * name is kept so the underlying error surfaces as-is.
  *
- * **为什么要区分"不存在"和"读不到"**：`existsSync()` 把所有错误都吞成 `false`，
- * 于是在 workspace-write 沙箱里（进程只能看见工作区 + 自己的 node_modules）
- * `$HOME/.dsh/tools/ffmpeg/bin/ffprobe.exe` 明明存在、也能手动跑，插件却报
- * "not found" —— 用户会去反复重装 ffmpeg，而真正该做的是把路径指进工作区
- * 或设 DSH_FFPROBE_PATH（issue #76）。所以这里改用 statSync 并保留 errno。
+ * **Why distinguish "missing" from "unreadable"**: `existsSync()` swallows every error into
+ * `false`, so inside a workspace-write sandbox (the process only sees the workspace and its own
+ * node_modules) `$HOME/.dsh/tools/ffmpeg/bin/ffprobe.exe` exists and runs fine by hand, yet the
+ * plugin reports "not found" — users keep reinstalling ffmpeg when what actually helps is moving
+ * the binaries into the workspace or setting DSH_FFPROBE_PATH (issue #76). So this module uses
+ * statSync and keeps the errno.
  */
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -23,7 +26,7 @@ import { dirname, join } from 'node:path';
 
 const exeSuffix = (platform) => (platform === 'win32' ? '.exe' : '');
 
-/** 探一个候选：区分"没有"和"有但进程读不到"。 */
+/** Probe one candidate: distinguish "missing" from "present but unreadable by this process". */
 export function probeBinary(path) {
   try {
     return statSync(path).isFile() ? { ok: true, code: 'OK' } : { ok: false, code: 'EISDIR' };
@@ -55,7 +58,8 @@ export function mediaCandidates(name, { env = process.env, platform = process.pl
     out.push({ path, source, explicit });
   };
 
-  // 显式覆盖：即使文件暂时不存在也尊重调用方，便于报出它自己配错的路径。
+  // Explicit overrides: honor the caller even when the file is momentarily missing, so error
+  // text can show their own misconfigured path.
   add(env[`DSH_${upper}_PATH`], `env DSH_${upper}_PATH`, true);
   add(env[`${upper}_PATH`], `env ${upper}_PATH`, true);
   const dir = env[`DSH_${upper}_DIR`];
@@ -66,8 +70,9 @@ export function mediaCandidates(name, { env = process.env, platform = process.pl
     add(join(root, 'bin', fileName), `${root}/bin`);
   }
 
-  // 沙箱里唯一稳定可读的地方就是会话工作区。用户把 ffmpeg 拷进工作区后
-  // 不用再设环境变量也能被找到（issue #76 的绕法固化下来）。
+  // Inside a sandbox the only reliably readable place is the session workspace. After copying
+  // ffmpeg into it, users are found without setting any env var (the issue #76 workaround,
+  // made permanent).
   const workspace = env.DSH_WORKSPACE || cwd || process.cwd();
   add(join(workspace, 'tools', 'ffmpeg', 'bin', fileName), `workspace ${join(workspace, 'tools', 'ffmpeg', 'bin')}`);
   add(join(workspace, '.tools', 'ffmpeg', 'bin', fileName), `workspace ${join(workspace, '.tools', 'ffmpeg', 'bin')}`);
@@ -75,7 +80,7 @@ export function mediaCandidates(name, { env = process.env, platform = process.pl
   return out;
 }
 
-/** 返回实际存在的第一个候选；没有则返回 null。 */
+/** Return the first candidate that actually exists; null when none does. */
 export function resolveMediaBinary(name, opts = {}) {
   const probe = opts.probe || probeBinary;
   for (const candidate of mediaCandidates(name, opts)) {
@@ -85,8 +90,9 @@ export function resolveMediaBinary(name, opts = {}) {
 }
 
 /**
- * 给错误信息用的"我试过哪些路径"，不包含任何密钥。
- * 读不到的候选会标注原因 —— 这是"文件不存在"和"沙箱挡住了"的唯一区分点。
+ * "Which paths did I try", for error messages; contains no secrets.
+ * Unreadable candidates are annotated with the reason — the only place "file missing" and
+ * "sandbox blocked it" are told apart.
  */
 export function describeMediaSearch(name, opts = {}) {
   const probe = opts.probe || probeBinary;

@@ -1,22 +1,22 @@
-"""OCR 桥：给 Node 侧调用，负责"找字幕带 + 只识别"。
+"""OCR bridge: called from the Node side; handles "find the subtitle band + recognition only".
 
-为什么要单独一个 Python 脚本：OCR 生态（rapidocr / PaddleOCR）都在 Python 侧，
-而插件是 Node。走一次 subprocess 换 JSON，比在 Node 里重造一套中文 OCR 现实得多。
+Why a separate Python script: the OCR ecosystem (rapidocr / PaddleOCR) lives on the Python side,
+while this plugin is Node. One subprocess exchanging JSON beats rebuilding a Chinese OCR stack in Node.
 
-两个模式：
-  detect  全图检测 2–3 帧，找出"字幕带"（宽、居中、置信度够的文字行的 y 区间）
-  read    已知字幕带，只跑识别（不做检测）—— 实测 3108 ms/帧 → 261 ms/帧
+Two modes:
+  detect  whole-image detection over 2–3 frames to find the "subtitle band" (the y range of wide, centered text lines with decent confidence)
+  read    with the band known, recognition only (no detection) — measured: 3108 ms/frame → 261 ms/frame
 
-输出一律是 JSON，失败也返回 {"ok": false, "error": ...}，不抛栈给 Node。
+Output is always JSON; failures also return {"ok": false, "error": ...} instead of throwing a traceback at Node.
 
-## 两个包，两套 API（这是最容易踩的一脚）
+## Two packages, two APIs (the easiest foot-gun here)
 
   rapidocr              3.x   Python >=3.8    engine(img, use_det=False) → RapidOCROutput / TextRecOutput
   rapidocr_onnxruntime  1.x   Python <3.13    engine(img) → (list, elapse)
 
-1.x 在 Python 3.13 上**根本装不上**（requires_python 写死 <3.13），所以新机器只能用 3.x，
-而 3.x 的构造参数只剩 `config_path` / `params`，`RapidOCR(use_det=False)` 会直接 TypeError。
-两边的返回形状也不一样，下面 `_rows()` 把它们压成同一种。
+1.x **cannot be installed at all** on Python 3.13 (requires_python is pinned to <3.13), so new machines can only use 3.x,
+and 3.x's constructor takes only `config_path` / `params`; `RapidOCR(use_det=False)` raises a TypeError outright.
+The two return shapes differ too; `_rows()` below flattens them into one form.
 """
 
 import json
@@ -24,7 +24,7 @@ import os
 import sys
 import tempfile
 
-# 同 watch_smtc.py：Windows 默认 cp936，中文会变乱码
+# Same as watch_smtc.py: Windows defaults to cp936 and garbles Chinese output
 try:
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:                       # noqa: BLE001
@@ -37,7 +37,7 @@ def _fail(msg):
 
 
 def _load():
-    """返回 (RapidOCR, 包名)。新包优先 —— 它是唯一还支持 Python 3.13 的那个。"""
+    """Return (RapidOCR, package name). New package first — it's the only one still supporting Python 3.13."""
     try:
         from rapidocr import RapidOCR
         return RapidOCR, "rapidocr"
@@ -51,7 +51,7 @@ def _load():
 
 
 def _box(b):
-    """统一成 [[x,y]*4]；numpy 数组先降到 list。拿不到就 None。"""
+    """Normalize to [[x,y]*4]; numpy arrays are lowered to list first. None when unavailable."""
     if b is None:
         return None
     if hasattr(b, "tolist"):
@@ -63,12 +63,12 @@ def _box(b):
 
 
 def _rows(res):
-    """把各版本的返回值压成 [(box|None, text, conf), ...]。
+    """Flatten the per-version return shapes into [(box|None, text, conf), ...].
 
-    3.8+：RapidOCROutput / TextRecOutput，字段是 .txts / .scores / .boxes
-    1.x ：engine() 返回 (result, elapse)，result 是 [[box, text, conf], ...]
+    3.8+: RapidOCROutput / TextRecOutput with fields .txts / .scores / .boxes
+    1.x : engine() returns (result, elapse), where result is [[box, text, conf], ...]
     """
-    if isinstance(res, tuple):          # 1.x 的 (result, elapse)
+    if isinstance(res, tuple):          # 1.x's (result, elapse)
         res = res[0] if len(res) == 2 else res
 
     txts = getattr(res, "txts", None)
@@ -90,7 +90,7 @@ def _rows(res):
 
 
 def _make(RapidOCR, engine_name, read_only=False):
-    """read_only 只是少算一步检测；3.x 用 per-call 参数，1.x 只能走构造参数。"""
+    """read_only merely skips one detection pass; 3.x takes per-call args, 1.x only constructor args."""
     if read_only and engine_name == "rapidocr-onnxruntime":
         try:
             return RapidOCR(use_det=False, use_cls=False, use_rec=True)
@@ -110,19 +110,19 @@ def detect(paths):
     ocr = _make(RapidOCR, engine_name)
     from PIL import Image
 
-    # 字幕候选分两档：**画面下半部分**的优先，下半屏一个都没有才退回全帧。
+    # Subtitle candidates come in two tiers: **the lower half of the frame** first; fall back to the whole frame only when it holds none.
     #
-    # 判据的实测依据（1280×720，同一支片的两类帧）：
+    # Measured basis for the thresholds (1280×720, two kinds of frames from one film):
     #
-    #   双语字幕帧   中文 w=26.4% h=7.6% cy=91% conf=1.00
-    #                英文 w=30.4% h=6.2% cy=97% conf=0.99
-    #   画面大字帧   w=18–28% h=31–83% cy=40–84% conf=0.6–1.0
+    #   bilingual-subtitle frame  Chinese w=26.4% h=7.6% cy=91% conf=1.00
+    #                             English w=30.4% h=6.2% cy=97% conf=0.99
+    #   big on-screen text frame  w=18–28% h=31–83% cy=40–84% conf=0.6–1.0
     #
-    # 于是两条结论：
-    #   · **宽度门槛不能是 35%**（那是照着"平台推广横幅"定的），真字幕只有 26–30%，
-    #     原判据在这一帧上两条全砍，band 直接落回兜底 —— #39 报告人看到的 [0,1] 也是这个来源。
-    #   · **真正能分开字幕和画面元素的是高度**：字幕是扁的一条（6–8%），
-    #     画面里的大字/海报字是 31–83%。卡 15% 比卡宽度可靠得多。
+    # Hence two conclusions:
+    #   · **The width threshold cannot be 35%** (that was sized for "platform promo banners"); real subtitles measure only 26–30%,
+    #     so the old rule cut both lines on such a frame and the band fell straight back to fallback — the [0,1] the #39 reporter saw came from here too.
+    #   · **What actually separates subtitles from on-screen elements is height**: a subtitle is one flat strip (6–8%),
+    #     while big on-screen/poster text runs 31–83%. A 15% cap is far more reliable than one on width.
     lower, every = [], []
     width = height = None
     for p in paths:
@@ -135,7 +135,7 @@ def detect(paths):
             ys = [pt[1] for pt in box]
             w = max(xs) - min(xs)
             h = max(ys) - min(ys)
-            # 字幕的特征：够宽、扁、置信度不太低
+            # What a subtitle looks like: wide enough, flat, confidence not too low
             if w / width < 0.18 or conf < 0.55:
                 continue
             if h / height > 0.15:
@@ -153,7 +153,7 @@ def detect(paths):
         pad = (y1 - y0) * 0.6 + 8
         band = [max(0.0, (y0 - pad) / height), min(1.0, (y1 + pad) / height)]
     else:
-        # 没找到也不失败：给中下区域兜底，让调用方决定要不要信
+        # Finding none is not a failure: fall back to the lower-middle band and let the caller decide whether to trust it
         band = [0.42, 0.68]
 
     print(json.dumps({
@@ -187,14 +187,14 @@ def read(paths):
 
 
 def frames(paths):
-    """**整帧完整 OCR（det+cls+rec）**，逐图返回该帧里所有文字拼起来的串。
+    """**Full-frame OCR (det+cls+rec)**: per image, return all text in that frame joined into one string.
 
-    和 `read` 的区别：`read` 走 `use_det=False`，是把整张图当成一行来识别，
-    只能用于**已经裁好的字幕带** —— 拿它读全帧永远返回空串（踩过：
-    30 张游戏/讲座截图全空，一开始还以为是片子没字）。
+    vs `read`: `read` runs with `use_det=False`, treating the whole image as a single line,
+    which only works on an **already-cropped subtitle band** — fed a full frame it returns an empty string forever (learned the hard way:
+    30 game/lecture screenshots came back all empty, and at first we thought the video had no text).
 
-    和 `detect` 的区别：`detect` 只返回"像字幕"的那几条 box，而且是**跨图混在一起**的，
-    没法归到某一帧。这里每张图一条，用于离线统计"哪一秒有可读内容"。
+    vs `detect`: `detect` returns only the boxes that "look like subtitles", and they are **mixed across images**,
+    impossible to attribute to one frame. Here each image gets its own entry, for offline stats on "which second has readable content".
     """
     RapidOCR, engine_name = _load()
     ocr = _make(RapidOCR, engine_name)
@@ -215,14 +215,14 @@ def frames(paths):
 
 
 def subs(probe_n, paths):
-    """一次进程做完 detect + read。
+    """One process does detect + read.
 
-    为什么要合并：每次起 Python 都要重新加载三个 onnx 模型（≈1.5 s），
-    而这条链路本来就是两次调用（先 3 张探针帧定字幕带，再识别 N 条）。
-    合并后省掉一次加载，整条 OCR 从 ~5.0 s 降到 ~3.4 s。
+    Why merge: every Python start reloads the three onnx models (≈1.5 s),
+    and this chain was already two calls (3 probe frames fix the band, then N lines get recognized).
+    Merging saves one load; the whole OCR path drops from ~5.0 s to ~3.4 s.
 
-    入参全是**全图**：前 `probe_n` 张只用来定字幕带，其余按这条带子
-    **在这里裁**（Node 侧不必再起 N 次 ffmpeg 去裁，也不用把 band 传回去）。
+    All inputs are **full frames**: the first `probe_n` only fix the subtitle band, the rest are cropped to it
+    **right here** (the Node side needn't spawn N more ffmpeg crops, nor pass the band back).
     """
     RapidOCR, engine_name = _load()
     probes = paths[:probe_n]
@@ -268,15 +268,15 @@ def subs(probe_n, paths):
                 im = Image.open(p).convert("RGB")
                 w, h = im.size
                 strip = im.crop((0, int(h * band[0]), w, int(h * band[1])))
-                # 宽 1280：rapidocr 的识别模型在这个量级上最稳；源比它窄就放大，
-                # 比它宽就缩小 —— 都是同一条带子，只是换了个尺度。
+                # Width 1280: rapidocr's recognition model is most stable at this scale; upscale narrower sources,
+                # downscale wider ones — same strip, just a different scale.
                 if strip.width != 1280:
                     ratio = 1280 / strip.width
                     strip = strip.resize((1280, max(8, int(strip.height * ratio))),
                                         Image.LANCZOS)
-                # **落成临时文件再识别**，不要传 ndarray：rapidocr 对 ndarray 按 BGR 理解
-                # （cv2 约定），PIL 给的是 RGB —— 通道颠倒会吃掉字形边缘，实测把"句"读成"旬"，
-                # 然后这条错字被当成"OCR 校正"写进台词。
+                # **Land it in a temp file before recognizing**; don't pass an ndarray: rapidocr reads ndarrays as BGR
+                # (the cv2 convention) while PIL hands over RGB — swapping channels eats the glyph edges, measured: it read "句" as "旬",
+                # and that wrong character then entered the dialogue as an "OCR correction".
                 tmp = os.path.join(tempfile.gettempdir(), f"dsh-ocr-{os.getpid()}-{idx}.jpg")
                 strip.save(tmp, quality=95)
                 rows = _rows(_run(ocr_read, engine_name, tmp, read_only=True))

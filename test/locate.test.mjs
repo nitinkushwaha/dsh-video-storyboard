@@ -4,40 +4,47 @@ import { readFileSync } from 'node:fs';
 
 import { forgetSegments, formatMatches, matchSegments, recallSegments, rememberSegments } from '../src/storyboard/locate.js';
 
+// Fixture lines are real Chinese transcript text (that is what the matcher scores against,
+// CJK included), kept as unicode escapes so this file stays ASCII.
 const segs = [
-  { from: 0, to: 2, text: '所以你连他也要忘记吗' },
-  { from: 2, to: 4, text: '记忆管理局的人来了' },
-  { from: 84.75, to: 86.2, text: '记忆管理局' },
+  { from: 0, to: 2, text: '\u6240\u4ee5\u4f60\u8fde\u4ed6\u4e5f\u8981\u5fd8\u8bb0\u5417' },
+  { from: 2, to: 4, text: '\u8bb0\u5fc6\u7ba1\u7406\u5c40\u7684\u4eba\u6765\u4e86' },
+  { from: 84.75, to: 86.2, text: '\u8bb0\u5fc6\u7ba1\u7406\u5c40' },
 ];
 
-test('matchSegments: 完全包含的排最前，并带时间码', () => {
-  const m = matchSegments(segs, '记忆管理局');
-  assert.equal(m.length, 2, '第一句没有这几个字，不该命中');
-  assert.equal(m[0].from, 84.75, '短句完全匹配应该排第一');
-  assert.ok(m[0].text.length <= m[1].text.length, '同分时短句在前');
+test('matchSegments: fully contained matches rank first and carry timecodes', () => {
+  // "Memory Bureau"
+  const m = matchSegments(segs, '\u8bb0\u5fc6\u7ba1\u7406\u5c40');
+  assert.equal(m.length, 2, 'the first line lacks those characters and must not hit');
+  assert.equal(m[0].from, 84.75, 'the exact short match should rank first');
+  assert.ok(m[0].text.length <= m[1].text.length, 'on ties the shorter line wins');
 });
 
-test('matchSegments: 标点与空格不影响匹配', () => {
-  const m = matchSegments(segs, '记忆管理局。');
+test('matchSegments: punctuation and whitespace do not affect matching', () => {
+  // "Memory Bureau." with a full-width stop
+  const m = matchSegments(segs, '\u8bb0\u5fc6\u7ba1\u7406\u5c40\u3002');
   assert.ok(m.length >= 1);
   assert.equal(m[0].from, 84.75);
 });
 
-test('matchSegments: 完全不沾边的查询返回空', () => {
-  assert.deepEqual(matchSegments(segs, '如何在三天内学会画画'), []);
+test('matchSegments: a completely unrelated query returns empty', () => {
+  // "how to learn drawing in three days"
+  assert.deepEqual(matchSegments(segs, '\u5982\u4f55\u5728\u4e09\u5929\u5185\u5b66\u4f1a\u753b\u753b'), []);
 });
 
-test('matchSegments: max 生效', () => {
-  assert.equal(matchSegments(segs, '记', { max: 1 }).length, 1);
+test('matchSegments: max takes effect', () => {
+  // single CJK char "memory"
+  assert.equal(matchSegments(segs, '\u8bb0', { max: 1 }).length, 1);
 });
 
-test('formatMatches: 没有命中时说清下一步，而不是假装知道', () => {
-  const text = formatMatches('不存在的台词', [], { total: 3 });
+test('formatMatches: on no hits says what to do next instead of pretending to know', () => {
+  // "the line that does not exist"
+  const text = formatMatches('\u4e0d\u5b58\u5728\u7684\u53f0\u8bcd', [], { total: 3 });
   assert.match(text, /no line matched/);
   assert.match(text, /shorter keywords/);
 });
 
-test('rememberSegments: 同路径覆盖、可跨调用复用', () => {
+test('rememberSegments: same-path overwrite and reuse across calls', () => {
   forgetSegments();
   rememberSegments('/v/a.mp4', segs);
   assert.equal(recallSegments('/v/a.mp4').length, 3);
@@ -47,15 +54,15 @@ test('rememberSegments: 同路径覆盖、可跨调用复用', () => {
 });
 
 /**
- * #94 的全部内容：`rememberSegments` 定义得好好的，**pipeline 一次都没调用**。
- *
- * 所以上面那条往返测试一直是绿的，而 `video_locate` 每次都在报
- * "no transcript available"。这里守的是**调用点存在**，不是缓存本身 ——
- * 写缓存的地方必须在 `runStoryboard()` 里（跑 `tools/locate.js` 那条补跑路径时，
- * 跑完要靠它把结果塞回缓存），参数写成 `rememberSegments(input, …)`。
+ * The entire point of #94: `rememberSegments` was perfectly defined yet **the pipeline never
+ * called it once**. So the round-trip test above kept passing while `video_locate` reported
+ * "no transcript available" every time. What is guarded here is that **the call site
+ * exists**, not the cache itself - the write must happen inside `runStoryboard()` (when the
+ * textOnly catch-up path in `tools/locate.js` runs, it needs this to store results back
+ * into the cache), with args shaped `rememberSegments(input, ...)`.
  */
-test('pipeline 真的把转写写进 locate 的缓存（#94）', () => {
+test('pipeline actually writes transcripts into locate cache (#94)', () => {
   const src = readFileSync(new URL('../src/storyboard/pipeline.js', import.meta.url), 'utf8');
   assert.match(src, /rememberSegments\(\s*input\s*,/,
-    'pipeline.js 必须在转写确定之后写缓存，否则 video_locate 永远拿不到台词');
+    'pipeline.js must write the cache once the transcript is final, otherwise video_locate never sees any lines');
 });

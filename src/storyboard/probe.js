@@ -1,10 +1,12 @@
 /**
- * probe.js — ffprobe 封装 + 旋转归一。纯 IO 层，不做决策。
+ * probe.js — ffprobe wrapper + rotation normalization. Pure IO layer, makes no decisions.
  *
- * 两个安静出错的坑（都有测试）：
- *  1. 手机竖拍常是"编码 1920×1080 + rotation 90"，ffmpeg 解码会转正，ffprobe 报的是编码尺寸；
- *     拿编码尺寸去算 scale 会把画面拉扁。
- *  2. 末尾边界没有帧：时长的最后一帧在 duration - 1/fps 附近，-ss duration 抽不出东西。
+ * Two quietly-failing traps (both covered by tests):
+ *  1. Portrait phone footage is often "coded 1920×1080 + rotation 90"; ffmpeg decoding stands it
+ *     upright while ffprobe reports the coded size — computing scale from the coded size squashes
+ *     the picture.
+ *  2. The trailing edge has no frame: the last frame of a duration sits near duration - 1/fps,
+ *     so seeking with -ss duration pulls nothing.
  */
 
 import { execFile } from 'node:child_process';
@@ -13,17 +15,18 @@ import { DEFAULT_FFMPEG, DEFAULT_FFPROBE, describeMediaSearch } from './binaries
 import { httpInputArgs } from './http-input.js';
 
 /**
- * 回调式 execFile，**不用 promisify**。
+ * Callback-style execFile, **without promisify**.
  *
- * 有宿主的 `promisify` 实现会丢掉 execFile 的 custom symbol，只把 stdout 字符串当结果交回来
- * （用户实测：probe 的 catch 里读 `stderr.length` 直接 TypeError，报出来像是 ffprobe 坏了，
- * 其实是 promisify 坏了）。回调式的三个参数不会丢，而且这里本来就要 stdout + stderr 两样。
+ * Some hosts' `promisify` implementations drop execFile's custom symbol and hand back only the
+ * stdout string (user-observed: reading `stderr.length` inside probe's catch throws a TypeError,
+ * which looks like ffprobe being broken when promisify is what broke). The callback's three
+ * arguments are never dropped, and we need both stdout and stderr anyway.
  */
 function run(bin, args, opts) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, opts, (error, stdout, stderr) => {
       if (error) {
-        // 把 stdout/stderr 挂在 error 上：调用方要能拿到 ffprobe 的原话去解释失败原因
+        // attach stdout/stderr to the error: callers need ffprobe's own words to explain failures
         reject(Object.assign(error, { stdout, stderr }));
         return;
       }
@@ -35,10 +38,10 @@ function run(bin, args, opts) {
 export { DEFAULT_FFMPEG, DEFAULT_FFPROBE };
 
 /**
- * 从 cropdetect 的 stderr 里取最后一个 `crop=w:h:x:y`。
+ * Take the last `crop=w:h:x:y` from cropdetect's stderr.
  *
- * cropdetect 每帧打一行，前面几帧常常是 `crop=0:0:0:0` 或全画幅（还没累积够），
- * 所以要**取最后一条**，不是第一条。
+ * cropdetect prints one line per frame, and early frames are often `crop=0:0:0:0` or the full
+ * frame (not enough accumulated evidence yet) — so **take the last one**, not the first.
  */
 export function parseCropdetect(stderr) {
   const hits = [...String(stderr ?? '').matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
@@ -50,22 +53,27 @@ export function parseCropdetect(stderr) {
 }
 
 /**
- * **画面里真正有内容的那块矩形**（去掉上下/左右的黑边）。
+ * **The rectangle of the picture that actually has content** (letterbox/pillarbox bars removed).
  *
- * 为什么必须检测：竖屏素材塞进横屏容器后，四成的付费像素是黑的。分镜本身不看那些像素，
- * 但它们照样按 42px 网格收钱，而且把画布比例拽成 16:9 —— 格子里一半是黑边。
+ * Why detect at all: portrait footage stuffed into a landscape container leaves roughly forty
+ * percent of the paid pixels black. The storyboard sheet itself never looks at those pixels, but
+ * they still bill on the 42px grid and drag the canvas ratio toward 16:9 — half of each cell ends
+ * up black bars.
  *
- * 做法：抽两个位置（1/3、2/3）各解 0.6 秒，两次结果取**并集**（更保守：宁可少裁不可多裁），
- * 再夹一层理智检查（面积 <20%、宽或高 <20% 都当检测失败）。
+ * Method: sample two positions (1/3, 2/3) for 0.6s each and take the **union** of both results
+ * (more conservative: under-crop rather than over-crop), then clamp with a sanity check
+ * (area <20%, or width/height <20% both count as detection failure).
  *
- * 失败一律返回 null —— 拿不到就不能瞎裁，宁可留着黑边。
+ * Any failure returns null — with no reliable reading we must not crop blindly; keeping the bars
+ * is preferable.
  *
  * @param {{input:string, width:number, height:number, duration:number,
  *          ffmpegPath?:string, timeoutMs?:number, http?:object|null,
  *          strict?:boolean}} opts
- *   - `http`：远程直链要带 UA/Referer，必须和取帧那一步用同一组头
- *   - `timeoutMs`：**整次检测**的预算，各采样点共享剩余额度
- *   - `strict`：任一采样点失败就整体返回 null（高清取帧分支用；本地仍走宽松模式）
+ *   - `http`: remote direct links need UA/Referer headers, identical to the frame-extraction step
+ *   - `timeoutMs`: budget for the **entire detection**, shared across sampling points as it depletes
+ *   - `strict`: any failed sampling point returns null for the whole call (used by the HD
+ *     frame-extraction branch; local files still run lenient)
  * @returns {Promise<{x:number,y:number,w:number,h:number}|null>}
  */
 export async function detectContentBox({
@@ -80,7 +88,7 @@ export async function detectContentBox({
   const deadline = Date.now() + Math.max(200, Number(timeoutMs) || 0);
   const boxes = [];
   for (const at of spots) {
-    // 共享预算：前一个采样点慢，后面的就只剩残值；耗尽直接判失败
+    // shared budget: when one sampling point is slow the rest get only what's left; empty = fail
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       if (strict) return null;
@@ -98,13 +106,13 @@ export async function detectContentBox({
       if (box) boxes.push(box);
       else if (strict) return null;
     } catch {
-      /* 宽松模式：这一处抽不到就算了，另一处还能用 */
+      /* lenient mode: this sample failed, the other one may still work */
       if (strict) return null;
     }
   }
   if (!boxes.length) return null;
   if (strict && boxes.length < spots.length) return null;
-  // 并集：x 取最小、右边取最大 —— 任一采样点里有内容的地方都不能裁掉
+  // union: smallest x, largest right edge — nowhere any sample found content may be cropped away
   const x0 = Math.min(...boxes.map((b) => b.x));
   const y0 = Math.min(...boxes.map((b) => b.y));
   const x1 = Math.max(...boxes.map((b) => b.x + b.w));
@@ -113,7 +121,7 @@ export async function detectContentBox({
     x: Math.max(0, x0), y: Math.max(0, y0),
     w: Math.min(W, x1) - Math.max(0, x0), h: Math.min(H, y1) - Math.max(0, y0),
   };
-  // 理智检查：检测器抽风时会吐出窄条，照着裁就是把画面切了
+  // sanity check: a glitching detector can emit narrow slivers, and cropping to one slices the picture
   if (!(box.w >= W * 0.2 && box.h >= H * 0.2)) return null;
   if (box.w * box.h < W * H * 0.2) return null;
   return box;
@@ -132,11 +140,11 @@ export function parseRational(value) {
 }
 
 /**
- * 像素宽高比（SAR）：`4:3` / `1:1` / `0:1`。
- * 0:1 或缺失表示"未声明"，按方像素（1:1）处理。
+ * Sample aspect ratio (SAR): `4:3` / `1:1` / `0:1`.
+ * 0:1 or missing means "undeclared"; treat as square pixels (1:1).
  */
 export function parseSar(value) {
-  // ffprobe 的 sample_aspect_ratio 是 `4:3` 这种冒号写法（不是帧率的 `24/1` 斜杠写法）
+  // ffprobe's sample_aspect_ratio uses the colon form `4:3` (not the frame-rate slash form `24/1`)
   if (typeof value !== 'string' || !value.includes(':')) return 1;
   const [num, den = '1'] = value.split(':');
   const a = Number(num);
@@ -146,11 +154,12 @@ export function parseSar(value) {
 }
 
 /**
- * 显示宽高比（DAR）= 编码宽 × SAR / 编码高；转 90° 后取倒数。
+ * Display aspect ratio (DAR) = coded width × SAR / coded height; inverted after a 90° rotation.
  *
- * 为什么不能用 width/height 直接算：非方形像素的素材（DVD 时代的 1440×1080 存成 4:3 SAR、
- * 部分手机的变形录制）编码尺寸和**显示**尺寸不是一回事。用编码尺寸算比例，格子会被压扁/拉长，
- * 而模型对"人脸比例不对"是敏感的。
+ * Why it cannot be computed straight from width/height: for non-square-pixel material (DVD-era
+ * 1440×1080 stored with a 4:3 SAR, anamorphic recording on some phones) the coded size and the
+ * **display** size are not the same thing. Deriving the ratio from coded sizes squashes/stretches
+ * the cells, and models are sensitive to "wrong face proportions".
  */
 export function displayAspect(codedW, codedH, sar, rotation = 0) {
   if (!(codedW > 0) || !(codedH > 0)) return 16 / 9;
@@ -158,7 +167,7 @@ export function displayAspect(codedW, codedH, sar, rotation = 0) {
   return Math.abs(rotation) % 180 === 90 ? 1 / dar : dar;
 }
 
-/** 旋转角归一化到 (-180, 180] */
+/** Normalize a rotation angle to (-180, 180] */
 export function normalizeRotation(raw) {
   const v = Number(raw);
   if (!Number.isFinite(v)) return 0;
@@ -168,14 +177,14 @@ export function normalizeRotation(raw) {
   return Math.round(a);
 }
 
-/** 旋转 90/270 时，观众看到的宽高与编码宽高互换 */
+/** At 90/270 rotation the viewer-facing size swaps with the coded size */
 export function uprightSize(codedWidth, codedHeight, rotation) {
   return Math.abs(rotation) % 180 === 90
     ? { width: codedHeight, height: codedWidth }
     : { width: codedWidth, height: codedHeight };
 }
 
-/** 末尾避让量：等分采样最后一帧若取 duration，会落在"不存在的帧"上 */
+/** Trailing edge allowance: the last equal-split sample at exactly duration would land on a non-existent frame */
 export const endEdge = (fps) => (fps > 0 ? 0.5 / fps : 0.02);
 
 export async function probeVideo(input, {
@@ -214,8 +223,9 @@ export async function probeVideo(input, {
   );
   const coded = { width: Number(video.width) || 0, height: Number(video.height) || 0 };
   const { width, height } = uprightSize(coded.width, coded.height, rotation);
-  // VFR 素材上 r_frame_rate 可能是 1000/1 之类的时间基噪声，avg_frame_rate 才是真实平均帧率。
-  // 我们的窗口扫描要用 fps 换算时长，帧率错 → 时长错 → 格边界错。
+  // On VFR material r_frame_rate can be timebase noise like 1000/1; avg_frame_rate is the real
+  // average frame rate. Window scanning converts fps into durations — wrong fps → wrong duration
+  // → wrong cell boundaries.
   const rFps = parseRational(video.r_frame_rate);
   const avgFps = parseRational(video.avg_frame_rate);
   const fps = (rFps && rFps <= 240 ? rFps : null) ?? avgFps ?? 25;

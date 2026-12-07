@@ -1,8 +1,9 @@
 /**
- * tools/probe.js — `video_probe` 的 execute。
+ * tools/probe.js - execute for `video_probe`.
  *
- * 只读容器头，**不下载**：probe 的全部价值就是"便宜"。链接走 probeUrl（只解析），
- * 本地走 probeVideo（几毫秒）。下载 7 MB 再读头，这个工具就没有意义了。
+ * Reads only container headers, **never downloads**: probe's whole value is being cheap.
+ * URLs go through probeUrl (parse only), local files through probeVideo (milliseconds).
+ * Downloading 7 MB just to read the header would defeat the tool's purpose.
  */
 
 import { probeVideo } from '../storyboard/probe.js';
@@ -20,4 +21,3 @@ export async function execute(ctx, args) {
   const info = { ...(await probeVideo(args.input)), path: args.input };
   return { text: await formatProbe(info) };
 }
-

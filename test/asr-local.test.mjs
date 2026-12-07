@@ -1,10 +1,11 @@
 /**
- * asr-local.test.mjs — 用**本地假服务器**验证 ASR 客户端，不需要 key，也不需要模型。
+ * asr-local.test.mjs — exercise the ASR client against a **local fake server**: no key, no model.
  *
- * 这一步的价值：把"我们这侧对不对"和"服务端有没有跑起来"彻底分开。
- * 如果真机部署后失败，看这个测试是否通过，就能立刻判断是客户端 bug 还是服务端问题。
+ * The value of this layer: it cleanly separates "is our side correct" from "is the server up".
+ * If deployment on a real machine fails, whether this suite passes tells client bug from server
+ * problem instantly.
  *
- * 同时也定义了服务端必须满足的契约（见 docs/ASR-CONTRACT.md）。
+ * It also pins the contract any server must satisfy (see docs/ASR-CONTRACT.md).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,9 +24,9 @@ import { DEFAULT_FFMPEG } from '../src/storyboard/probe.js';
 
 const run = promisify(execFile);
 let hasFfmpeg = false;
-try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* 无 */ }
+try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* none */ }
 
-/** 起一个最小的 OpenAI 兼容转写服务，记录收到的请求 */
+/** Start a minimal OpenAI-compatible transcription server, recording each request */
 async function startFakeAsr(handler) {
   const seen = [];
   const server = createServer(async (req, res) => {
@@ -37,7 +38,7 @@ async function startFakeAsr(handler) {
       auth: req.headers.authorization,
       contentType: req.headers['content-type'] ?? '',
       bytes: body.length,
-      body: body.toString('latin1'),   // 断言 multipart 里的字段用
+      body: body.toString('latin1'),   // used for assertions on multipart fields
     });
     const { status = 200, json } = handler(req, body);
     res.writeHead(status, { 'content-type': 'application/json' });
@@ -55,7 +56,7 @@ async function makeAudio(dir) {
   return out;
 }
 
-test('ASR 客户端：能解析 verbose_json，并把时间码偏移回窗口起点', async (t) => {
+test('ASR client: parses verbose_json and shifts timecodes back by the window start', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-asr-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -81,19 +82,19 @@ test('ASR 客户端：能解析 verbose_json，并把时间码偏移回窗口起
   assert.equal(result.segments.length, 2);
   assert.equal(result.model, 'fake-asr');
   assert.equal(result.language, 'zh');
-  // 服务端返回的是相对时间，客户端必须加上 start
-  assert.ok(Math.abs(result.segments[0].from - 4) < 1e-6, `实得 ${result.segments[0].from}`);
-  assert.ok(Math.abs(result.segments[1].to - 6.4) < 1e-6, `实得 ${result.segments[1].to}`);
+  // the server returns relative times; the client must add start
+  assert.ok(Math.abs(result.segments[0].from - 4) < 1e-6, `got ${result.segments[0].from}`);
+  assert.ok(Math.abs(result.segments[1].to - 6.4) < 1e-6, `got ${result.segments[1].to}`);
 
-  // 请求本身要合规
+  // the request itself must be well-formed
   assert.equal(fake.seen.length, 1);
   assert.match(fake.seen[0].url, /\/v1\/audio\/transcriptions$/);
   assert.equal(fake.seen[0].auth, 'Bearer test-key');
   assert.match(fake.seen[0].contentType, /multipart\/form-data/);
-  assert.ok(fake.seen[0].bytes > 1024, '应该真的上传了音频');
+  assert.ok(fake.seen[0].bytes > 1024, 'the audio must actually be uploaded');
 });
 
-test('ASR 客户端：服务端只给整段 text 时退化成一条', async (t) => {
+test('ASR client: degrades to a single segment when the server only returns whole text', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-asr-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -110,7 +111,7 @@ test('ASR 客户端：服务端只给整段 text 时退化成一条', async (t) 
   assert.equal(result.segments[0].from, 2);
 });
 
-test('ASR 客户端：服务端 4xx 时要抛错（便于上层标 asr-failed）', async (t) => {
+test('ASR client: throws on a server 4xx (so upper layers can mark asr-failed)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-asr-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -125,13 +126,13 @@ test('ASR 客户端：服务端 4xx 时要抛错（便于上层标 asr-failed）
   );
 });
 
-test('ASR 客户端：云端没配 key → 直接返回 null，不发请求', async () => {
-  // 云端必须 key（没有必然 401）。本机服务不在此列 —— 见下一条。
+test('ASR client: cloud with no key configured → returns null without a request', async () => {
+  // cloud endpoints require a key (otherwise always 401). Local services are exempt — see next test.
   const result = await transcribe({ input: 'whatever.mp4', baseUrl: 'https://api.example.com/v1', apiKey: null });
   assert.equal(result, null);
 });
 
-test('ASR 客户端：配了热词就把它作为 hotword 字段发出去', async (t) => {
+test('ASR client: sends configured hotwords as the hotword field', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-hot-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -141,47 +142,50 @@ test('ASR 客户端：配了热词就把它作为 hotword 字段发出去', asyn
 
   await transcribe({ input: file, baseUrl: fake.baseUrl, apiKey: 'x', hotwords: '像差 焦段' });
   const body = fake.seen.at(-1).body;
-  assert.match(body, /name="hotword"/, '必须带 hotword 字段');
-  // multipart 里中文是 UTF-8 原文，转 latin1 会变乱码，用 Buffer 再核对一次
+  assert.match(body, /name="hotword"/, 'the hotword field must be present');
+  // in multipart the CJK text travels as raw UTF-8 and turns to mojibake via latin1; verify once
+  // more through a Buffer
   const raw = Buffer.from(body, 'latin1').toString('utf8');
   assert.match(raw, /像差 焦段/);
 });
 
-test('ASR 客户端：本机服务没配 key 也会真的去请求（不要求假 key）', async () => {
-  // 自己跑的 FunASR 不校验 Authorization；逼用户填 key 只会让"能不能用"取决于文档
+test('ASR client: a local service with no configured key still makes the request (no fake key required)', async () => {
+  // self-run FunASR does not check Authorization; forcing a key would tie "works or not" to the docs
   await assert.rejects(
     () => transcribe({ input: 'whatever.mp4', baseUrl: 'http://127.0.0.1:9/v1', apiKey: null }),
     /./,
-    '应该尝试连接（然后失败），而不是提前 return null',
+    'should attempt the connection (and fail), not return null early',
   );
 });
 
 /**
- * 这两条锁的是**同一个判据的两侧**：`canTranscribe()` 必须和 `transcribe()` 的门同源。
- * 只看 key 的实现会把"本机服务正在跑"误判成"不会转写"，而那正好和事实相反 ——
- * 清单会说"没配 key、不会转写"，调用却真的发出去了。0.4.1 起本机服务不需要 key，
- * 所以判据只能是"有 key 或 baseUrl 指向本机"。
+ * These two tests lock **both sides of the same predicate**: `canTranscribe()` must share its
+ * source of truth with `transcribe()`'s gate. A key-only check would misreport "local service is
+ * running" as "will not transcribe" — the exact opposite of reality: the manifest would claim
+ * "no key configured, will not transcribe" while the request really went out. Since 0.4.1 local
+ * services need no key, so the predicate can only be "has a key or baseUrl points at localhost".
  */
-test('canTranscribe / needsCloudKey: 判据必须和 transcribe() 的门一致', () => {
+test('canTranscribe / needsCloudKey: the predicate must match transcribe()\'s gate', () => {
   const cloud = { baseUrl: 'https://api.example.com/v1', keyEnv: '__NO_SUCH_ENV__' };
   const local = { baseUrl: 'http://127.0.0.1:8000/v1', keyEnv: '__NO_SUCH_ENV__' };
 
   assert.equal(needsCloudKey(cloud.baseUrl, undefined), true);
   assert.equal(needsCloudKey(local.baseUrl, undefined), false);
 
-  assert.equal(canTranscribe(cloud, undefined), false, '云端无 key → 不会转写');
+  assert.equal(canTranscribe(cloud, undefined), false, 'cloud without a key → will not transcribe');
   assert.equal(canTranscribe(cloud, 'k'), true);
-  assert.equal(canTranscribe(local, undefined), true, '本机服务无 key 也会真的发请求');
-  assert.equal(canTranscribe(local, null), true, '显式 null 只是"别查 env"，本机仍然能跑');
+  assert.equal(canTranscribe(local, undefined), true, 'a local service without a key still really sends the request');
+  assert.equal(canTranscribe(local, null), true, 'explicit null only means "skip env"; local still runs');
 });
 
-test('transcribeLong: 本机服务没 key 时返回 empty 而不是 null（真的跑了、只是没听到话）', async (t) => {
+test('transcribeLong: a local service without a key returns empty, not null (it really ran and heard nothing)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-asr-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = await makeAudio(dir);
 
-  // 服务在跑，只是返回 0 段 —— 术语上属于"跑了、没听到话"，不能报成"没跑"
+  // the service is up and returns zero segments — semantically "ran, heard nothing",
+  // never reportable as "did not run"
   const fake = await startFakeAsr(() => ({ json: { text: '', segments: [] } }));
   t.after(() => fake.close());
 
@@ -189,26 +193,26 @@ test('transcribeLong: 本机服务没 key 时返回 empty 而不是 null（真�
     input: file, start: 0, end: 12, maxChunk: 45,
     baseUrl: fake.baseUrl, apiKey: null, model: 'fake-asr',
   });
-  assert.ok(r, '本机服务确实被调用了，不该返回 null');
-  assert.equal(r.empty, true, 'empty 才是"跑了但没结果"的正确表达');
-  assert.equal(fake.seen.length, 1, '必须真的发出了请求');
-  assert.equal(fake.seen[0].auth, undefined, '本机服务不该带 Authorization');
+  assert.ok(r, 'the local service really was called; must not return null');
+  assert.equal(r.empty, true, 'empty is the correct expression of "ran but got nothing"');
+  assert.equal(fake.seen.length, 1, 'a request must really have been sent');
+  assert.equal(fake.seen[0].auth, undefined, 'local services must not send Authorization');
 });
 
 
-/* ---------------------------------------------------------------- 切片与漂移 */
+/* ---------------------------------------------------------------- chunking and drift */
 
-test('chunkWindows: 不超过上限、首尾相接、覆盖全段', () => {
+test('chunkWindows: respects the cap, tiles back-to-back, covers the whole span', () => {
   const w = chunkWindows({ start: 0, end: 100, maxChunk: 45 });
   assert.deepEqual(w.map((x) => [x.from, x.to]), [[0, 45], [45, 90], [90, 100]]);
 });
 
-test('chunkWindows: 短于上限时只有一个窗口', () => {
+test('chunkWindows: a single window when shorter than the cap', () => {
   assert.deepEqual(chunkWindows({ start: 10, end: 40, maxChunk: 45 }), [{ from: 10, to: 40 }]);
 });
 
-test('chunkWindows: 切点优先落在静音中点（不劈词）', () => {
-  // 理想的 45s 处正好有句话，静音在 38.5–40.5
+test('chunkWindows: cut points prefer silence midpoints (no splitting words)', () => {
+  // a line sits exactly at the ideal 45s mark; silences are at 38.5–40.5
   const w = chunkWindows({
     start: 0, end: 100, maxChunk: 45,
     silences: [{ from: 38.5, to: 40.5 }, { from: 82, to: 84 }],
@@ -216,29 +220,29 @@ test('chunkWindows: 切点优先落在静音中点（不劈词）', () => {
   assert.deepEqual(w.map((x) => +x.to.toFixed(1)), [39.5, 83, 100]);
 });
 
-test('chunkWindows: 窗口太短时不采用更近的静音（避免碎请求）', () => {
-  // 静音在 3–4s，太靠近起点，应该忽略它、用固定步长
+test('chunkWindows: ignores a too-close silence when the window would get too short (avoids fragment requests)', () => {
+  // the silence at 3–4s is too close to the start; ignore it and use the fixed step
   const w = chunkWindows({ start: 0, end: 100, maxChunk: 45, silences: [{ from: 3, to: 4 }] });
   assert.equal(w[0].to, 45);
 });
 
-test('mergeSegments: 相邻重复文本只留一个', () => {
+test('mergeSegments: adjacent duplicate text is kept once', () => {
   const merged = mergeSegments([
     { from: 0, to: 1, text: 'A' },
     { from: 0.9, to: 2, text: 'A' },
     { from: 2, to: 3, text: 'B' },
   ]);
   assert.deepEqual(merged.map((s) => s.text), ['A', 'B']);
-  assert.equal(merged[0].to, 2, '重复段应合并成一条并取并集时长');
+  assert.equal(merged[0].to, 2, 'duplicates merge into one segment with the union of their spans');
 });
 
 /**
- * 这个假服务器**复现了实测到的那个 bug**：请求音频越长，时间码压缩越多
- * （SEACO-Paraformer 实测 299s 压早 13s ≈ 4.5%）。
- * 如果客户端不在调用侧切片，长音频的时间码就会整体漂移。
+ * This fake server **reproduces the bug observed in the wild**: the longer the requested audio,
+ * the more timecodes compress (SEACO-Paraformer measured 13s early at 299s ≈ 4.5%).
+ * Without client-side chunking, long-audio timecodes would drift wholesale.
  */
 function driftingHandler(req, body) {
-  const duration = body.length / 32000;            // 16k 单声道 16bit
+  const duration = body.length / 32000;            // 16k mono, 16-bit
   const compress = duration > 6 ? 0.955 : 1;
   const segments = [];
   for (let t = 0; t + 1 <= Math.floor(duration); t += 1) {
@@ -247,7 +251,7 @@ function driftingHandler(req, body) {
   return { json: { text: segments.map((s) => s.text).join(''), segments, model: 'drift-fake', language: 'zh' } };
 }
 
-test('漂移回归：长音频单发会偏移，切片后归位', async (t) => {
+test('drift regression: a single long request drifts, chunking restores the timeline', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-asr-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -256,29 +260,29 @@ test('漂移回归：长音频单发会偏移，切片后归位', async (t) => {
   const fake = await startFakeAsr(driftingHandler);
   t.after(() => fake.close());
 
-  // ① 单发 12s（>6s）→ 假服务器压缩时间码
+  // (1) a single 12s request (>6s) → the fake server compresses timecodes
   const single = await transcribe({ input: file, start: 0, end: 12, baseUrl: fake.baseUrl, apiKey: 'k' });
   const singleLast = single.segments.at(-1).from;
-  assert.ok(singleLast < 10.7, `应复现漂移，实得 ${singleLast}`);
+  assert.ok(singleLast < 10.7, `the drift must reproduce, got ${singleLast}`);
 
-  // ② 切成 4s（<=6s）→ 不压缩，时间码归位
+  // (2) chunked into 4s windows (<=6s) → no compression, timecodes land back
   const chunked = await transcribeLong({
     input: file, start: 0, end: 12, maxChunk: 4, baseUrl: fake.baseUrl, apiKey: 'k',
   });
   const chunkedLast = chunked.segments.at(-1).from;
-  assert.ok(Math.abs(chunkedLast - 11) < 0.2, `切片后末段应≈11s，实得 ${chunkedLast}`);
+  assert.ok(Math.abs(chunkedLast - 11) < 0.2, `after chunking the last segment should be ≈11s, got ${chunkedLast}`);
   assert.equal(chunked.chunks, 3);
-  assert.equal(chunked.model, 'drift-fake', 'model 应回填服务端返回的真身');
-  // 时间码必须单调
+  assert.equal(chunked.model, 'drift-fake', 'model must be backfilled from the server\'s actual id');
+  // timecodes must be monotonic
   for (let i = 1; i < chunked.segments.length; i++) {
     assert.ok(chunked.segments[i].from >= chunked.segments[i - 1].from);
   }
 });
 
 
-/* ---------------------------------------------------------------- 配置解析 */
+/* ---------------------------------------------------------------- config resolution */
 
-test('resolveAsrConfig: 环境变量优先于 asr.json', async () => {
+test('resolveAsrConfig: env vars take priority over asr.json', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   await writeFile(join(dir, 'asr.json'), JSON.stringify({ baseUrl: 'http://file/v1', key: 'file-key', model: 'file-model' }));
   try {
@@ -286,13 +290,13 @@ test('resolveAsrConfig: 环境变量优先于 asr.json', async () => {
     const cfg = resolveAsrConfig(env);
     assert.equal(cfg.baseUrl, 'http://env/v1');
     assert.equal(cfg.source, 'env');
-    assert.equal(cfg.model, 'file-model', '没被 env 覆盖的字段应落到文件');
+    assert.equal(cfg.model, 'file-model', 'fields not overridden by env must fall through to the file');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('resolveAsrConfig: 没有 env 时读 $DSH_HOME/asr.json', async () => {
+test('resolveAsrConfig: reads $DSH_HOME/asr.json when env is unset', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   await writeFile(join(dir, 'asr.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:8000/v1', key: 'local-key' }));
   try {
@@ -306,7 +310,7 @@ test('resolveAsrConfig: 没有 env 时读 $DSH_HOME/asr.json', async () => {
   }
 });
 
-test('resolveAsrConfig: 坏 JSON / 缺文件时退回默认', async () => {
+test('resolveAsrConfig: falls back to defaults on broken JSON / missing file', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   await writeFile(join(dir, 'asr.json'), '{ broken');
   try {
@@ -319,26 +323,26 @@ test('resolveAsrConfig: 坏 JSON / 缺文件时退回默认', async () => {
   }
 });
 
-test('describeAsrTarget: 带出目标与配置来源，但绝不含 key', async () => {
+test('describeAsrTarget: names the target and config source but never the key', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   await writeFile(join(dir, 'asr.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:8000/v1', key: 'super-secret' }));
   try {
     const label = describeAsrTarget(resolveAsrConfig({ DSH_HOME: dir }));
     assert.match(label, /127\.0\.0\.1:8000/);
     assert.match(label, /config file/);
-    assert.ok(!label.includes('super-secret'), '不能把 key 打进日志');
+    assert.ok(!label.includes('super-secret'), 'the key must never reach the log');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-/* ---------------------------------------------------------------- 幻觉段过滤 */
+/* ---------------------------------------------------------------- hallucination-segment filtering */
 
-test('filterSuspectSegments: 长时段+极低字/秒 判为幻觉', () => {
+test('filterSuspectSegments: long span + very low chars/sec is judged a hallucination', () => {
   const { kept, dropped } = filterSuspectSegments([
-    { from: 2.68, to: 5.42, text: '所以你连他也要忘记吗' },      // 9字/2.74s = 3.3 字/秒
-    { from: 45.35, to: 74.33, text: 'the 的不个就是嗯。' },       // 8字/29s = 0.28
-    { from: 13.51, to: 32.35, text: '不多' },                    // 2字/18.8s = 0.11
+    { from: 2.68, to: 5.42, text: '所以你连他也要忘记吗' },      // 9 chars / 2.74s = 3.3 chars/sec
+    { from: 45.35, to: 74.33, text: 'the 的不个就是嗯。' },       // 8 chars / 29s = 0.28
+    { from: 13.51, to: 32.35, text: '不多' },                    // 2 chars / 18.8s = 0.11
   ]);
   assert.equal(kept.length, 1);
   assert.equal(kept[0].from, 2.68);
@@ -347,7 +351,7 @@ test('filterSuspectSegments: 长时段+极低字/秒 判为幻觉', () => {
   assert.ok(dropped[0].charsPerSec < 0.8);
 });
 
-test('filterSuspectSegments: 只有标点的段直接丢', () => {
+test('filterSuspectSegments: punctuation-only segments are dropped outright', () => {
   const { kept, dropped } = filterSuspectSegments([
     { from: 1, to: 2, text: '。' },
     { from: 3, to: 4, text: '  ' },
@@ -358,8 +362,8 @@ test('filterSuspectSegments: 只有标点的段直接丢', () => {
   assert.equal(dropped[0].reason, 'punctuation-only');
 });
 
-test('filterSuspectSegments: 正常长句不会被误杀', () => {
-  // 10 秒说 40 个字 = 4 字/秒，是正常语速
+test('filterSuspectSegments: a normal long sentence is not falsely killed', () => {
+  // 40 chars in 10s = 4 chars/sec, a normal speaking rate
   const { kept, dropped } = filterSuspectSegments([
     { from: 0, to: 10, text: '这一段话有四十个字用来验证正常语速不会被当成音乐噪声处理掉的情况' },
   ]);
@@ -367,14 +371,14 @@ test('filterSuspectSegments: 正常长句不会被误杀', () => {
   assert.equal(dropped.length, 0);
 });
 
-test('filterSuspectSegments: 空输入不炸', () => {
+test('filterSuspectSegments: empty input does not explode', () => {
   assert.deepEqual(filterSuspectSegments([]), { kept: [], dropped: [] });
   assert.deepEqual(filterSuspectSegments(undefined), { kept: [], dropped: [] });
 });
 
-/* ---------------------------------------------------------------- 术语校正 */
+/* ---------------------------------------------------------------- term correction */
 
-test('applyTermMap: 确定性替换，并统计次数', () => {
+test('applyTermMap: deterministic substitution with counted replacements', () => {
   const { segments, replaced, touched } = applyTermMap([
     { from: 0, to: 1, text: '这个绘插很明显，绘插也是' },
     { from: 1, to: 2, text: '无关的一句' },
@@ -385,18 +389,18 @@ test('applyTermMap: 确定性替换，并统计次数', () => {
   assert.equal(segments[1].text, '无关的一句');
 });
 
-test('applyTermMap: 长词优先（像散 vs 像）', () => {
+test('applyTermMap: longer terms win (a term vs its own shorter prefix)', () => {
   const { segments } = applyTermMap([{ from: 0, to: 1, text: '球差彗差像散' }],
     { 像: 'X', 像散: '像散(AST)' });
   assert.equal(segments[0].text, '球差彗差像散(AST)');
 });
 
-test('applyTermMap: 空词典 / 空输入不炸', () => {
+test('applyTermMap: empty dictionary / empty input does not explode', () => {
   assert.deepEqual(applyTermMap([], {}), { segments: [], replaced: 0, touched: 0 });
   assert.deepEqual(applyTermMap(undefined, undefined), { segments: [], replaced: 0, touched: 0 });
 });
 
-test('resolveAsrConfig: 读取 asr.json 里的 terms', async () => {
+test('resolveAsrConfig: reads terms from asr.json', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   await writeFile(join(dir, 'asr.json'), JSON.stringify({
     baseUrl: 'http://127.0.0.1:8000/v1', key: 'k', terms: { 苍野: '沧野' },
@@ -409,15 +413,15 @@ test('resolveAsrConfig: 读取 asr.json 里的 terms', async () => {
   }
 });
 
-test('resolveAsrConfig: 改完 asr.json 立刻生效（不用重启宿主）', async () => {
-  // 用户实测的坑：ASR_DEFAULTS 是模块加载时的快照，改了 asr.json 必须重启整个 DSH。
-  // 现在按 mtime 记忆 —— 文件一改就重读。
+test('resolveAsrConfig: asr.json edits take effect immediately (no host restart)', async () => {
+  // the pitfall users actually hit: ASR_DEFAULTS was a module-load snapshot, so editing asr.json
+  // required restarting all of DSH. Now memoized by mtime — changed means re-read.
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   const cfgPath = join(dir, 'asr.json');
   try {
     await writeFile(cfgPath, JSON.stringify({ baseUrl: 'http://127.0.0.1:8001/v1', key: 'k1' }));
     assert.equal(resolveAsrConfig({ DSH_HOME: dir }).baseUrl, 'http://127.0.0.1:8001/v1');
-    // 睡 10ms 保证 mtime 一定变（同毫秒覆盖会命中记忆）
+    // sleep 10ms so the mtime definitely changes (a same-millisecond overwrite would hit the memo)
     await new Promise((r) => setTimeout(r, 10));
     await writeFile(cfgPath, JSON.stringify({ baseUrl: 'http://127.0.0.1:8002/v1', key: 'k2' }));
     assert.equal(resolveAsrConfig({ DSH_HOME: dir }).baseUrl, 'http://127.0.0.1:8002/v1');
@@ -426,13 +430,13 @@ test('resolveAsrConfig: 改完 asr.json 立刻生效（不用重启宿主）', a
   }
 });
 
-test('ASR_DEFAULTS: 是活视图，不是快照', async () => {
-  // 用 DSH_HOME 指到临时目录，绝不碰用户真实 ~/.dsh/asr.json
+test('ASR_DEFAULTS: a live view, not a snapshot', async () => {
+  // point DSH_HOME at a temp dir; never touch the user's real ~/.dsh/asr.json
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   const prevHome = process.env.DSH_HOME;
   const prevBase = process.env.DSH_ASR_BASE_URL;
   process.env.DSH_HOME = dir;
-  // 环境变量优先级高于文件：不清掉的话这条断言测的是环境，不是文件
+  // env outranks the file: without clearing it, this assertion would test env, not the file
   delete process.env.DSH_ASR_BASE_URL;
   try {
     await writeFile(join(dir, 'asr.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:8123/v1', key: 'k' }));

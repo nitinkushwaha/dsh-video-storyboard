@@ -1,16 +1,22 @@
 /**
- * fetch.js — 「URL → 本地文件」的那一层，以及 zoom 用的高清直链。
+ * fetch.js — the "URL → local file" layer, plus the high-res direct links used by zoom.
  *
- * 设计前提（都在真机上量过，不是推测）：
+ * Design premises (all measured on real hardware, not guesswork):
  *
- *  1. **必须落盘一份低清全片**。`pick:'sharp'` 每段要 3 个候选帧，9 段就是 27 次随机 seek。
- *     实测同一条视频：本地 27 次 9.6s，HTTP 直链 51.8s。那 7MB 是"后面随便跳"的入场费。
- *  2. **高清只在 zoom 时取帧**，一次 2–6 帧，不落盘。
- *  3. **必须登录**。同一条视频匿名只有 480P、登录有 1080P，而且**那一档根本不在列表里**——
- *     模型不会收到任何信号，只会以为自己看的是高清。所以默认拒绝无 cookie 调用。
- *  4. 插件**不打包 yt-dlp**，只调用用户自己装的那个（`docs/设计 §9.5` 已拍板）。
+ *  1. **A low-res full-length copy must land on disk.** `pick:'sharp'` wants 3 candidate
+ *     frames per segment; 9 segments means 27 random seeks. Measured on the same video:
+ *     27 local seeks take 9.6s, HTTP direct links take 51.8s. Those 7MB are the admission
+ *     fee for "seek anywhere afterwards".
+ *  2. **High-res frames are grabbed only during zoom**, 2–6 frames at a time, never on disk.
+ *  3. **Login is required.** The same video gives an anonymous viewer only 480P while a
+ *     logged-in one gets 1080P — and **that tier is simply not in the list**: the model
+ *     receives no signal at all and just assumes it is looking at high-res. So calls without
+ *     cookies are rejected by default.
+ *  4. The plugin **does not bundle yt-dlp**; it only calls the copy the user installed
+ *     themselves (`docs/design §9.5`, settled).
  *
- * 这一层只负责"把东西弄到本地"和"记下能拿到什么"，不碰扫描/取帧。
+ * This layer only handles "getting the file local" and "recording what this link can
+ * provide"; it does not touch scanning / frame extraction.
  */
 
 import {
@@ -21,7 +27,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { DEFAULT_FFMPEG, probeVideo } from './probe.js';
-// 拿不到绝对路径就不传 `--ffmpeg-location`，所以要能再解析一次（会话中途装了 ffmpeg 也算数）
+// When there is no absolute path, `--ffmpeg-location` is not passed at all, so it must be
+// resolvable again (an ffmpeg installed mid-session counts too).
 import { resolveMediaBinary } from './binaries.js';
 import {
   DEFAULT_UA, discoverYtdlp, explainYtdlpError, formatSelector, resolveAuth, runProcess,
@@ -34,20 +41,24 @@ import { assertFetchableUrlResolved, isHttpUrl, normalizeUrl } from './url.js';
 import { directFromSummary, recallDirect, rememberDirect } from './direct-url.js';
 
 /**
- * 下载目录里出现 `video.*` 的不一定是画面轨：B 站的 DASH 源会给出 `video.f30280.m4a`
- * 这种纯音频轨。文件名不能当容器证据（PR #8 的教训），但**扩展名足以判断"这是不是音频"**——
- * 把 m4a 改名成 video.mp4 才是真正的静默坏数据，宁可在这里报错。
+ * A `video.*` entry in the download directory is not necessarily a video track: Bilibili's
+ * DASH source yields audio-only tracks like `video.f30280.m4a`. A filename is no container
+ * evidence (the lesson of PR #8), but **the extension is enough to tell "is this audio"** —
+ * renaming an m4a into video.mp4 is the real silent bad data; better to fail loudly here.
  */
 const AUDIO_EXTS = new Set(['.m4a', '.m4b', '.mp3', '.aac', '.opus', '.ogg', '.oga', '.wav', '.flac', '.weba']);
 
 /**
- * yt-dlp 按**用户全局配置**留下的旁路产物（弹幕 XML、字幕、封面图）—— 见 #91。
+ * Sidecar artifacts yt-dlp leaves per the **user's global config** (danmaku XML, subtitles,
+ * cover images) — see #91.
  *
- * config.txt 里一句 `--embed-subs` 就会让 B 站那个 danmaku XML 走字幕封装，顺手在缓存
- * 目录里留下 `video.danmaku.xml` / `video.jpg`。这些对后续管线毫无用处，留着只会让
- * "这个目录里到底哪个才是片子"更难判断。
+ * One `--embed-subs` line in config.txt routes Bilibili's danmaku XML through the subtitle
+ * muxer, which also drops `video.danmaku.xml` / `video.jpg` into the cache directory. These
+ * are useless to the rest of the pipeline; keeping them only makes "which file in this
+ * directory is actually the video" harder to judge.
  *
- * 只清这几种扩展名：`meta.json` 不在名单里，`video.*` 的视频/音频扩展也不在。
+ * Only these extensions are cleaned: `meta.json` is not on the list, and neither are the
+ * video/audio extensions under `video.*`.
  */
 const SIDECAR_RE = /\.(xml|vtt|srt|ass|ssa|jpg|jpeg|png|webp)$/i;
 
@@ -58,28 +69,31 @@ async function cleanSidecars(dir) {
     try {
       await rm(join(dir, name), { force: true });
       removed.push(name);
-    } catch { /* 正被读着，下次再清 */ }
+    } catch { /* file in use, cleaned next time */ }
   }
   return removed;
 }
 
 /**
- * 跑一次外部命令（只给合并用）。`execFile` 不用 shell，路径里有空格/中文也不会被拆。
- * 失败时把 stderr 带进 Error.message —— ffmpeg 的原因全在那里。
+ * Run one external command (for merging only). `execFile` skips the shell, so paths with
+ * spaces or non-ASCII characters are never split apart. On failure the stderr is carried
+ * into Error.message — that is where ffmpeg's reasons live.
  */
 const runFile = promisify(execFile);
 
 /**
- * 自己把 DASH 的音频轨合进视频里。
+ * Merge DASH's audio track into the video ourselves.
  *
- * 为什么不让 yt-dlp 去合：它要自己找到 ffmpeg，找不到就**静默降级成只下视频**
- * （一行 warning，连退出码都是 0）。而 ffmpeg 本来就是我们自己的依赖 —— 路径就在手上，
- * 与其把成败押在 yt-dlp 的搜索路径上，不如它下完我们自己合（#43/#44 的根因就在这里）。
+ * Why not let yt-dlp merge: it has to locate ffmpeg on its own, and when that fails it
+ * **silently degrades to a video-only download** (one warning line, exit code still 0).
+ * ffmpeg is our own dependency anyway — the path is already in hand, so instead of betting
+ * success on yt-dlp's search paths, we merge ourselves after it downloads (root cause of
+ * #43/#44).
  *
- * `-c copy`：不重编码，几秒钟，也不掉画质。
+ * `-c copy`: no re-encode, takes seconds, and loses no quality.
  *
  * @param {{video:string, audio:string, out?:string, ffmpegPath?:string, timeoutMs?:number}} o
- * @returns {Promise<string>} 合成后的文件路径
+ * @returns {Promise<string>} Path of the merged file
  */
 export async function mergeAudioTracks({
   video, audio, out, ffmpegPath = DEFAULT_FFMPEG, timeoutMs = 120_000,
@@ -89,7 +103,8 @@ export async function mergeAudioTracks({
   await runFile(ffmpegPath, [
     '-hide_banner', '-v', 'error', '-y',
     '-i', video, '-i', audio,
-    // 只取第一条视频流 + 第一条音频流；显式 map 避免把封面图（mjpeg）也塞进去
+    // Take only the first video stream + first audio stream; explicit mapping keeps the
+    // cover image (mjpeg) out.
     '-map', '0:v:0', '-map', '1:a:0',
     '-c', 'copy', '-movflags', '+faststart',
     dest,
@@ -98,16 +113,20 @@ export async function mergeAudioTracks({
 }
 
 /**
- * 这份下载下来的副本，音轨到底是"源本来没有"还是"这次没合进去"？
+ * In this downloaded copy, is the audio missing because "the source never had one" or
+ * because "it was not merged in this time"?
  *
- * 判据以**磁盘证据**为准：yt-dlp 合流失败时会把 DASH 音轨留在旁边
- * （`video.f30280.m4a`），这两个文件并排放着就是铁证 —— 不管 `-J` 的 formats 有没有带
- * acodec、不管这条是刚下的还是从缓存里命中的。issue #43 的现象（清单说
- * "no audio track: grid is visual only"，而目录里躺着 `video.f30280.m4a`）就是这个判据漏了。
+ * The criterion is **disk evidence**: when yt-dlp fails to merge it leaves the DASH audio
+ * track sitting next to the video (`video.f30280.m4a`), and those two files side by side
+ * are ironclad proof — regardless of whether `-J`'s formats carry an acodec and regardless
+ * of whether this copy is fresh or a cache hit. Issue #43's symptom (the manifest said
+ * "no audio track: grid is visual only" while `video.f30280.m4a` lay in the directory) is
+ * exactly this criterion being missed.
  *
- * @param {string} dir 缓存目录
+ * @param {string} dir Cache directory
  * @param {{localHasAudio?:boolean, sourceHasAudio?:boolean}} o
- *   localHasAudio: 成品有没有音轨（probeVideo 的结果）；sourceHasAudio: 源站声明的
+ *   localHasAudio: whether the finished file has an audio track (probeVideo result);
+ *   sourceHasAudio: what the source site declares
  * @returns {Promise<{audioMissing:boolean, companionAudio:string[], reason:'unmerged-dash'|'silent-copy'|null}>}
  */
 export async function audioEvidence(dir, { localHasAudio, sourceHasAudio } = {}) {
@@ -117,13 +136,15 @@ export async function audioEvidence(dir, { localHasAudio, sourceHasAudio } = {})
     const ext = name.slice(name.lastIndexOf('.')).toLowerCase();
     return AUDIO_EXTS.has(ext);
   });
-  // 成品确认有音轨 = 没问题（旁边的残留音轨文件不代表这一次没合进去）
+  // Finished file confirmed to have audio = no problem (leftover companion files do not
+  // mean the merge was skipped this time)
   if (localHasAudio === true) {
     return { audioMissing: false, companionAudio, reason: null };
   }
-  // 成品没音轨、或者读不出来（ffprobe 失败）时：
-  //  - 旁边躺着 `video.<id>.m4a` → 合流没跑，铁证（yt-dlp 合流成功会删掉这两条输入流）
-  //  - 没有旁边的文件，但源站声明过有音轨 → 这次下的副本是静音的
+  // Finished file has no audio, or could not be read (ffprobe failed):
+  //  - a `video.<id>.m4a` sits next to it → the merge never ran, ironclad proof
+  //    (a successful yt-dlp merge deletes both input streams)
+  //  - no companion file, but the source declared audio → this download is a silent copy
   const audioMissing = companionAudio.length > 0
     || (localHasAudio === false && sourceHasAudio === true);
   return {
@@ -135,15 +156,20 @@ export async function audioEvidence(dir, { localHasAudio, sourceHasAudio } = {})
 
 
 /**
- * 同一条链接**已经落过盘的别的副本**（清晰度不同的那个目录）。
+ * Another **already-on-disk copy of the same link** (the directory with a different
+ * resolution).
  *
- * 缓存键是 `mediaKey(url, height)`，而各入口的落盘清晰度口径本来就不同：分镜默认 720
- * （预算 ≥300k）或 480，zoom / 陪看是 360。于是"先分镜、再 zoom"必然 miss 一次 ——
- * 整片就躺在隔壁目录里，却要重新解析（2.4 s）+ 重新下载；这条重下对匿名高清源就是
- * `HTTP Error 503`，**失败点还是"为了拿一个只用来兜底的本地文件"**（2026-11-02 实报）。
+ * The cache key is `mediaKey(url, height)`, and entry points disagree on what resolution
+ * lands on disk by design: the storyboard sheet defaults to 720 (budget ≥300k) or 480,
+ * while zoom / watch-along use 360. So "storyboard first, then zoom" necessarily misses
+ * once — the full video lies in the neighboring directory but still gets re-probed (2.4s)
+ * and re-downloaded; for anonymous high-res sources that re-download is an
+ * `HTTP Error 503`, and **the failure point is still "all this for a local file used only
+ * as a fallback"** (reported 2026-11-02).
  *
- * 只给 `reuseCached` 的入口用（zoom / 陪看：本地副本只做探测和兜底）。
- * **分镜不能用** —— 它的本地副本就是产出源，清晰度必须严格照参数走。
+ * For entry points with `reuseCached` only (zoom / watch-along: the local copy serves
+ * probing and fallback only). **The storyboard sheet must not use it** — its local copy is
+ * the production source, so resolution must strictly follow the parameter.
  *
  * @returns {Promise<null|{path:string,dir:string,stat:object,meta:object,height:number}>}
  */
@@ -163,7 +189,7 @@ async function findCachedCopy(normalized, { wantHeight = 0, env = process.env } 
     try {
       meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8'));
     } catch {
-      continue;                        // 没 meta 的老目录无法确认是哪条链接，不猜
+      continue;                        // no meta: cannot tie the directory to a link, do not guess
     }
     if (!meta?.url || normalizeUrl(meta.url) !== normalized) continue;
     const path = join(dir, 'video.mp4');
@@ -177,23 +203,25 @@ async function findCachedCopy(normalized, { wantHeight = 0, env = process.env } 
     hits.push({ path, dir, stat: st, meta, height: Number(meta.scanHeight) || 0 });
   }
   if (hits.length === 0) return null;
-  // 优先"不比要的更低"里最矮的那份：够用就行，解码还便宜。都不够就退最高的那份。
+  // Prefer the shortest copy that is "not lower than wanted": good enough, and cheaper to
+  // decode. When none suffices, fall back to the tallest.
   const enough = hits.filter((h) => h.height >= wantHeight).sort((a, b) => a.height - b.height);
   return enough[0] ?? hits.sort((a, b) => b.height - a.height)[0];
 }
 
 /**
- * 把 URL 变成一份可以喂给现有管线的本地文件，并把"这条链接能拿到什么"记下来。
+ * Turn a URL into a local file the existing pipeline can consume, and record "what this
+ * link can provide".
  *
- * @param {string} input  http(s) 链接
+ * @param {string} input  http(s) URL
  * @param {object} opts
- * @param {number} [opts.scanHeight=360]   落盘用的清晰度上限
- * @param {number} [opts.zoomHeight=1080]  只记录，供 zoom 用
- * @param {boolean} [opts.reuseCached=false] 键 miss 时复用同一链接的别的清晰度副本（zoom / 陪看）
+ * @param {number} [opts.scanHeight=360]   Resolution cap for the on-disk copy
+ * @param {number} [opts.zoomHeight=1080]  Recorded only, for zoom's use
+ * @param {boolean} [opts.reuseCached=false] On key miss, reuse another resolution's copy of the same link (zoom / watch-along)
  * @param {string} [opts.cookies]
  * @param {boolean} [opts.allowAnonymous=false]
- * @param {string} [opts.ffmpegPath]  传给 yt-dlp 的 ffmpeg 路径（合流用）
- * @param {{bin:string,prefix:string[]}} [opts.ytdlp]  测试注入，正常走发现逻辑
+ * @param {string} [opts.ffmpegPath]  ffmpeg path handed to yt-dlp (for merging)
+ * @param {{bin:string,prefix:string[]}} [opts.ytdlp]  Test injection; normal runs use discovery
  * @param {(p:object)=>void} [opts.onProgress]
  * @returns {Promise<{path:string, source:object}>}
  */
@@ -204,8 +232,9 @@ export async function fetchMedia(input, opts = {}) {
     reuseCached = false,
     cookies,
     allowAnonymous = false,
-    // yt-dlp 自己不会去 DSH 的 bin 目录找 ffmpeg；不告诉它路径时，DASH 的 `+ba` 合流
-    // 会静默失败，只留下 video.<id>.mp4 和 audio.<id>.m4a 两个文件。见 issue #18。
+    // yt-dlp does not search DSH's bin directory for ffmpeg on its own; without being told
+    // the path, DASH `+ba` merging fails silently and leaves just video.<id>.mp4 plus
+    // audio.<id>.m4a. See issue #18.
     ffmpegPath = DEFAULT_FFMPEG,
     env = process.env,
     ytdlp,
@@ -218,17 +247,20 @@ export async function fetchMedia(input, opts = {}) {
   const auth = await resolveAuth({ cookies, allowAnonymous, env });
   const tool = ytdlp || await discoverYtdlp({ env, run });
 
-  // `DEFAULT_FFMPEG` 是模块加载那一刻的快照：用户在会话中间装了 ffmpeg、或者刚设了
-  // DSH_FFMPEG_PATH，这里必须能捡到。拿不到绝对路径就不传 `--ffmpeg-location`（传个裸名
-  // 等于没传），改为在下完货之后用**磁盘证据**把"音轨没合进去"说清楚。
+  // `DEFAULT_FFMPEG` is a snapshot from module load time: if the user installed ffmpeg
+  // mid-session or just set DSH_FFMPEG_PATH, it must be picked up here. With no absolute
+  // path available, skip `--ffmpeg-location` entirely (a bare name equals passing nothing)
+  // and instead, once the download lands, use **disk evidence** to spell out "the audio
+  // track was not merged".
   const ffmpegAbs = isAbsolute(ffmpegPath) ? ffmpegPath : (resolveMediaBinary('ffmpeg', { env }) ?? null);
 
   const key = mediaKey(normalized, scanHeight);
   let dir = join(mediaDir(env), key);
   let target = join(dir, 'video.mp4');
 
-  // 键里带清晰度，所以 zoom（360）看分镜存下的 720 副本一定是 miss。
-  // 允许复用隔壁副本：整片已经在本地时，**不该为了一个兜底文件再走一次网络**。
+  // The key carries the resolution, so zoom (360) looking at the storyboard's stored 720
+  // copy is always a miss. Reusing the neighboring copy is allowed: once the full video is
+  // local, **no extra network round-trip should be spent on a fallback file**.
   if (reuseCached && !(await fileExists(target))) {
     const copy = await findCachedCopy(normalized, { wantHeight: scanHeight, env });
     if (copy) {
@@ -238,10 +270,11 @@ export async function fetchMedia(input, opts = {}) {
     }
   }
 
-  /**
-   * 用旁边的音轨文件把 video.mp4 补成有声的（`-c copy`，不重编码）。
-   * 成功返回新的 stat，失败/合不上返回 null —— 调用方据此决定"继续报丢音"还是"重新下载"。
-   */
+   /**
+    * Use the companion audio file to make video.mp4 audible (`-c copy`, no re-encode).
+    * Returns the new stat on success, null on failure / unmergeable — the caller then
+    * decides between "keep reporting missing audio" and "re-download".
+    */
   const repairAudio = async (companion) => {
     if (!companion?.length) return null;
     const tmp = join(dir, 'video.merged.mp4');
@@ -265,18 +298,19 @@ export async function fetchMedia(input, opts = {}) {
     }
   };
 
-  // ---- 命中：连 meta.json 一起读回来，否则 source 会缺 maxAvailable/zoomTarget
+  // ---- Cache hit: read meta.json back too, otherwise source loses maxAvailable/zoomTarget
   if (await fileExists(target)) {
     const st = await stat(target);
     if (st.size > 0) {
       let meta = null;
       try {
         meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8'));
-      } catch { /* 老缓存没有 meta，退回最小信息 */ }
-      // 旧版本（或无 ffmpeg 的环境）可能把 video-only 的 mp4 缓存下来。
-      // 现在的顺序是：**先就地补合**（音轨可能还在旁边，几秒就能修好，不用重下 26MB），
-      // 合不上再走"用当前 ffmpeg 失效重下"；同一个 ffmpeg 仍合不上就把 audioMergeRetry
-      // 记进 meta，避免每次重下。
+      } catch { /* old cache has no meta; fall back to minimal info */ }
+      // Older versions (or environments without ffmpeg) may have cached a video-only mp4.
+      // The order now: **repair in place first** (the audio track may still sit next door;
+      // fixable in seconds, no 26MB re-download), then fall back to "invalidate and
+      // re-download with the current ffmpeg"; if the same ffmpeg still cannot merge it,
+      // record audioMergeRetry in meta so this does not repeat on every run.
       const cachedDirect0 = recallDirect(normalized, zoomHeight);
       const cachedInfo0 = await probeVideo(target).catch(() => null);
       const ev0 = await audioEvidence(dir, {
@@ -290,7 +324,8 @@ export async function fetchMedia(input, opts = {}) {
         if (fixed) {
           repaired = true;
           stNow = fixed;
-          // 修好了就把"丢音"的标记从 meta 里摘掉（留着会让下次再走失效重下）
+          // Once repaired, strip the "missing audio" marker from meta (leaving it would
+          // trigger invalidate-and-redownload next time)
           meta = { ...(meta ?? {}), audioMerged: true };
           delete meta.audioMissing;
           delete meta.audioMergeRetry;
@@ -309,16 +344,19 @@ export async function fetchMedia(input, opts = {}) {
       } else {
         const cachedDirect = cachedDirect0;
         onProgress?.({ phase: 'cache-hit', path: target });
-        // 老缓存可能根本没有 meta（早期版本在失败路径留下的目录，见 #91）→ 补一份最小的。
-        // 不补的话 footer 一直显示 auth=undefined，下次也还是不知道这个目录是怎么来的。
-        // maxAvailable / zoomTarget 补不了：那要重新 -J（2.4s），而缓存命中的意义就是别再跑一次。
+        // Old caches may have no meta at all (directories left behind by early versions on
+        // failure paths, see #91) → write a minimal one. Without it the footer keeps showing
+        // auth=undefined and there is still no record of how this directory came to be.
+        // maxAvailable / zoomTarget cannot be backfilled: that needs another -J (2.4s), and
+        // the whole point of a cache hit is not running it again.
         if (!meta) {
           meta = { kind: 'url', url, bytes: stNow.size, scanHeight, auth: 'unknown' };
           await writeFile(join(dir, 'meta.json'), JSON.stringify(meta, null, 0), 'utf8').catch(() => {});
         }
-        // 缓存命中也得重新判一次音轨：老版本写的 meta 里根本没有 audioMissing 这一项，
-        // 直接信它就会把"音轨没合进去"报成"这片子没声音"（#43 就是踩在这上面）。
-        // 代价只有一次本地 ffprobe（~50ms），换掉的是"整条音频链无声且说不出原因"。
+        // A cache hit must still re-judge the audio track: meta written by old versions has
+        // no audioMissing field at all, and trusting it blindly reports "the track was not
+        // merged" as "this video has no sound" (#43 stumbled exactly here). The cost is one
+        // local ffprobe (~50ms), traded for "a silent audio chain with no explainable cause".
         const cachedEvidence = repaired
           ? { audioMissing: false, reason: null }
           : ev0;
@@ -336,7 +374,8 @@ export async function fetchMedia(input, opts = {}) {
             ...(cachedEvidence.audioMissing ? { audioMissing: true } : {}),
             ...(cachedEvidence.reason ? { audioMissingReason: cachedEvidence.reason } : {}),
             ...(repaired ? { audioMerged: true } : {}),
-            // `cached` 必须排在展开之后：meta.json 里存的是写入那一刻的 false，会把这里覆盖掉
+            // `cached` must come after the spreads: meta.json stores the false from write
+            // time, which would override this value.
             cached: true,
           },
         };
@@ -344,16 +383,17 @@ export async function fetchMedia(input, opts = {}) {
     }
   }
 
-  // ---- 解析
+  // ---- Probe
   onProgress?.({ phase: 'resolve', url });
   const { summary, authKind, warning: authNote, raw: info } = await probeSummary({ url, auth, tool, env, run });
 
-  // 顺手把 zoom 要用的高清直链挑出来并记住 —— formats 已经在手里了，这一步零成本。
-  // 否则 zoom 会再跑一次 `-J`（2.4 s），而它每次都紧跟在这个调用后面。
+  // While here, pick out and remember the high-res direct link zoom will need — formats
+  // are already in hand, so this step is free. Otherwise zoom would run `-J` again (2.4s),
+  // and it always immediately follows this call.
   const zoomDirect = directFromSummary(summary, zoomHeight);
   if (zoomDirect) rememberDirect(normalized, zoomHeight, zoomDirect);
 
-  // ---- 空间检查（下载前，按估算大小拒绝，不静默降质）
+  // ---- Space check (before downloading; reject on estimated size, no silent downgrade)
   const wantHeight = summary.heights.length > 0
     ? summary.heights.filter((h) => h <= scanHeight).at(-1) ?? summary.heights[0]
     : null;
@@ -370,26 +410,31 @@ export async function fetchMedia(input, opts = {}) {
     }
   }
 
-  // ---- 下载
+  // ---- Download
   await mkdir(dir, { recursive: true });
   onProgress?.({ phase: 'download', height: wantHeight });
   const dlArgs = [
     '-f', formatSelector(scanHeight),
-    // 按"短边"就近取：竖屏视频的 res 是宽（360/480/720），不是 height。
+    // Match by "short side": for portrait videos res is the width (360/480/720), not height.
     ...(Number.isFinite(scanHeight) && scanHeight > 0 ? ['-S', `res:${Math.round(scanHeight)}`] : []),
-    // DSH 桌面版常把 ffmpeg 放在 $DSH_HOME/bin 而不进 PATH；yt-dlp 只认 PATH 或这个参数。
+    // The DSH desktop build often keeps ffmpeg in $DSH_HOME/bin without adding it to PATH;
+    // yt-dlp only honors PATH or this flag.
     ...(ffmpegAbs ? ['--ffmpeg-location', ffmpegAbs] : []),
-    // **不要 --no-warnings**：yt-dlp 找不到 ffmpeg 时只打一行 warning 就**静默降级成只下视频**，
-    // 关掉警告等于把唯一的现场证据扔掉（#43/#44 都是这么"什么错都不报"的）。
-    // 警告不刷屏：只在音轨缺失时才取出来写进清单。
-    // **不读用户的全局 config.txt**（#91）：全局里一句 `--embed-subs` 就会让 B 站那个
-    // danmaku XML 走字幕封装，ffmpeg 封不进 mp4 → 后处理失败、退出码 1，
-    // 而视频其实已经合好了。插件只认自己传的参数，不继承用户机器上的偏好。
+    // **No --no-warnings**: when yt-dlp cannot find ffmpeg it prints one warning and
+    // **silently degrades to a video-only download**; suppressing warnings throws away the
+    // only on-scene evidence (#43/#44 both failed as "no error reported at all").
+    // Warnings must not flood the log: they are extracted into the manifest only when the
+    // audio track is missing.
+    // **Do not read the user's global config.txt** (#91): one `--embed-subs` line there
+    // routes Bilibili's danmaku XML through the subtitle muxer, which ffmpeg cannot mux
+    // into mp4 → post-processing fails with exit code 1 while the video itself merged fine.
+    // The plugin trusts only its own arguments and inherits no user-machine preferences.
     '--ignore-config',
     '--no-playlist', '--no-progress',
-    // 断点续传：网络抖了下次接着下，而不是从头再来
+    // Resume support: a flaky network continues next run instead of starting over
     '--continue',
-    // CDN 抖动很常见（站点风控尤其），默认只重试 10 次整包，分片不重试
+    // CDN flakiness is common (site rate limiting especially); yt-dlp's default retries the
+    // whole file 10 times and never retries fragments.
     '--retries', '3', '--fragment-retries', '5',
     '--merge-output-format', 'mp4',
     '-o', join(dir, 'video.%(ext)s'),
@@ -399,12 +444,14 @@ export async function fetchMedia(input, opts = {}) {
 
   let downloaded = await run(tool, dlArgs, { timeoutMs: 600_000 });
 
-  // 风控 / 限流（412 / 429 / 567）：带一个**正常的浏览器请求**再试一次 ——
-  // 用浏览器 UA，Referer 指向**这个 URL 自己的源站**（防盗链检查的就是"是不是从本站点的页面点进来的"）。
-  // 不去猜任何站点的风控算法，也不换代理、不轮换账号：就是一次普通重试，失败就如实报出来。
+  // Risk control / rate limiting (412 / 429 / 567): retry once with a **normal browser
+  // request** — browser UA, Referer pointing at **this URL's own origin site** (hotlink
+  // protection checks exactly "did the request come from a page on this site"). Do not
+  // guess any site's risk-control algorithm, switch proxies, or rotate accounts: one plain
+  // retry, and failures are reported as they are.
   if (downloaded.code !== 0 && /HTTP Error (?:412|429|567)/i.test(downloaded.stderr ?? '')) {
     let referer = null;
-    try { const u = new URL(url); referer = `${u.protocol}//${u.host}/`; } catch { /* 不是 http(s)，跳过 */ }
+    try { const u = new URL(url); referer = `${u.protocol}//${u.host}/`; } catch { /* not http(s), skip */ }
     const retryArgs = dlArgs.slice(0, -1).concat([
       ...(referer ? ['--add-header', `Referer:${referer}`] : []),
       '--user-agent',
@@ -416,19 +463,23 @@ export async function fetchMedia(input, opts = {}) {
     downloaded = await run(tool, retryArgs, { timeoutMs: 600_000 });
   }
 
-  // 退出码非 0 **不一定没有可用产物**（#91）：yt-dlp 的后处理（全局配置里的
-  // `--embed-subs` / `--embed-thumbnail`）失败时，视频本身往往已经合并完成 ——
-  // 用户看到的是"下载坏了"，而原样再调一次反而成功（走缓存）。所以这里不判死：
-  // 先把产物收拢出来，能 probe 出视频流就降级成"成功 + 一条警告"。
+  // A non-zero exit code **does not necessarily mean no usable artifact** (#91): when
+  // yt-dlp's post-processing (the global config's `--embed-subs` / `--embed-thumbnail`)
+  // fails, the video itself has usually finished merging — the user sees "download broken",
+  // yet re-running it as-is succeeds (via cache). So do not call it dead here: gather the
+  // artifacts first, and if a video stream can be probed, degrade to "success + one warning".
   //
-  // **不要删目录**：yt-dlp 的 .part 是断点续传的本钱。
-  // 原来这里 `rm -rf` 掉整个缓存目录，于是网络一抖就"下到一半清零、从头再来"——
-  // 用户实测表现为"越下越慢"（繁星-夏夜反馈）。残留的 .part 由 pruneMedia 按时间清。
+  // **Do not delete the directory**: yt-dlp's .part files are the resume capital.
+  // This used to `rm -rf` the whole cache directory, so one network hiccup meant
+  // "half-download wiped, start over" — users experienced it as "downloads get slower the
+  // longer they run" (reported by Fanxing-Xiaye). Leftover .part files are time-cleaned
+  // by pruneMedia.
   const downloadFailed = downloaded.code !== 0;
   const downloadError = downloadFailed ? explainYtdlpError(downloaded.stderr, downloaded.code) : null;
-  // yt-dlp 有时会把 DASH 流写成 video.f100022.mp4（格式 id 进了文件名），
-  // 而不是 --merge-output-format 期望的 video.mp4。文件名不是容器判定的依据：
-  // 取目录里实际产出、最大的那个视频文件，收敛到稳定的 video.mp4 再交给管线。
+  // yt-dlp sometimes writes the DASH stream as video.f100022.mp4 (format id inside the
+  // filename) instead of the video.mp4 --merge-output-format expects. The filename is no
+  // container evidence: take the largest video file actually produced in the directory and
+  // converge it to a stable video.mp4 before handing it to the pipeline.
   let st = await stat(target).catch(() => null);
   if (!st || st.size === 0) {
     const candidates = [];
@@ -441,7 +492,7 @@ export async function fetchMedia(input, opts = {}) {
         if (!info.isFile() || info.size === 0) continue;
         if (AUDIO_EXTS.has(ext)) { audioOnly.push(name); continue; }
         candidates.push({ path: join(dir, name), size: info.size, ext });
-      } catch { /* 半成品被并发删除 */ }
+      } catch { /* half-finished file removed concurrently */ }
     }
     if (candidates.length === 0) {
       if (audioOnly.length > 0) {
@@ -462,30 +513,36 @@ export async function fetchMedia(input, opts = {}) {
     await rename(candidates[0].path, target);
     st = await stat(target);
   }
-  // 旁路产物（#91）：全局配置留下的 video.danmaku.xml / video.jpg 清掉，
-  // 免得下次判"哪个才是片子"时被带偏。
+  // Sidecar artifacts (#91): clean up the video.danmaku.xml / video.jpg left by the global
+  // config so next time's "which one is the video" judgment is not misled.
   const sidecarsRemoved = await cleanSidecars(dir);
-  // 目标清晰度：请求的和实际能给的取小 —— 这正是"片源判断"要留在清单里的东西
+  // Target resolution: the smaller of requested and actually available — exactly what
+  // "judging the source" needs recorded in the manifest.
   const zoomTarget = summary.heights.length > 0
     ? Math.min(zoomHeight, summary.maxHeight ?? zoomHeight)
     : zoomHeight;
 
-  // 匿名/低档位拿到的副本可能**没有音轨**（B 站最低档只有画面），
-  // 于是整条音频链沉默（transcript=no-audio、meanLufs=null），用户以为是插件坏了。
-  // 这里明确区分"源本来就没声音"和"这次下载的副本没声音"（xingyueDanYang 报的观察）。
+  // A copy fetched anonymously / at a low tier may have **no audio track** (Bilibili's
+  // lowest tier is video-only), leaving the whole audio chain silent (transcript=no-audio,
+  // meanLufs=null) while the user thinks the plugin is broken.
+  // Distinguish explicitly between "the source never had sound" and "this downloaded copy
+  // has no sound" (observation reported by xingyueDanYang).
   const sourceHasAudio = (summary.formats ?? []).some((f) => f.acodec && f.acodec !== 'none');
   const localInfo = await probeVideo(target).catch(() => null);
-  // 降级的前一半：文件是收拢出来了，但根本 probe 不出视频流 —— 那就是真坏了，
-  // 把 yt-dlp 的原始错误抛出去，别让一个半截的 mp4 混进管线。
+  // First half of the degradation: the file was gathered, but no video stream can be probed
+  // — it is truly broken. Re-throw yt-dlp's original error; do not let a half-baked mp4
+  // slip into the pipeline.
   if (downloadError && !localInfo) throw new Error(downloadError);
-  // 判据以**磁盘证据**为准（旁边有没有留下音轨文件），`summary.formats` 只是辅助：
-  // 缓存命中 / 直链路径 / 老版本写的 meta 里都可能拿不到 acodec，光看它会漏判成
-  // "这条片子本来就没声音"（#43 的现象就是这样）。
+  // The criterion is **disk evidence** (did a companion audio file get left behind);
+  // `summary.formats` is only auxiliary: cache hits / direct-link paths / meta written by
+  // old versions may all lack an acodec, and judging on it alone misreports "this video
+  // never had sound" (#43's symptom was exactly that).
   const evidence0 = await audioEvidence(dir, { localHasAudio: localInfo?.hasAudio, sourceHasAudio });
   let { audioMissing, companionAudio, reason: audioMissingReason } = evidence0;
 
-  // ---- 合流补救：yt-dlp 没合上（多半是它找不到 ffmpeg），但我们自己就有 ffmpeg。
-  // 它已经把两条流都下下来了，`-c copy` 几秒钟就能拼好 —— 不该让用户"再下一个带声音的喂本地文件"。
+  // ---- Merge recovery: yt-dlp failed to merge (usually it cannot find ffmpeg), but we
+  // have ffmpeg ourselves. It already downloaded both streams; `-c copy` stitches them in
+  // seconds — the user should not be told to "download one with sound and feed a local file".
   let mergedAudio = false;
   if (audioMissing && companionAudio.length > 0) {
     const fixed = await repairAudio(companionAudio);
@@ -498,7 +555,8 @@ export async function fetchMedia(input, opts = {}) {
       onProgress?.({ phase: 'audio-merged', path: target });
     }
   }
-  // yt-dlp 的 warning 只在"音轨真的缺了"时才写进清单 —— 平时它太吵（提取器回退之类）
+  // yt-dlp warnings enter the manifest only when the audio track is genuinely missing —
+  // they are too noisy otherwise (extractor fallbacks and the like)
   const audioWarnings = audioMissing
     ? String(downloaded.stderr ?? '').split('\n').filter((l) => /warn|ffmpeg|merg/i.test(l))
       .map((l) => l.trim()).filter(Boolean).slice(0, 3)
@@ -508,13 +566,16 @@ export async function fetchMedia(input, opts = {}) {
     kind: 'url',
     ...(audioMissing ? { audioMissing: true } : {}),
     ...(audioMissingReason ? { audioMissingReason } : {}),
-    // 自己合流补回来的：清单要说一句，否则用户会以为"这条片子本来就没声音"
+    // Repaired by our own merge: the manifest should say so, otherwise users assume
+    // "this video never had sound"
     ...(mergedAudio ? { audioMerged: true } : {}),
     ...(audioWarnings.length > 0 ? { audioWarnings } : {}),
-    // 让下一次命中知道"这份坏缓存已经用哪个 ffmpeg 重试过"；换了 ffmpeg 才值得再试。
+    // Let the next hit know "which ffmpeg already retried this bad cache"; only a changed
+    // ffmpeg is worth another try.
     ...(audioMissing && isAbsolute(ffmpegAbs) ? { audioMergeRetry: ffmpegAbs } : {}),
     url,
-    // yt-dlp 退出码非 0、但产物可用 —— 如实记一笔，别让"能用"掩盖"出过错"（#91）
+    // yt-dlp exited non-zero but the artifact is usable — record it honestly; "usable"
+    // must not paper over "an error happened" (#91)
     ...(downloadError ? { downloadWarning: downloadError } : {}),
     ...(sidecarsRemoved.length > 0 ? { sidecarsRemoved } : {}),
     cached: false,
@@ -527,28 +588,34 @@ export async function fetchMedia(input, opts = {}) {
     title: summary.title,
     duration: summary.duration,
     auth: authKind,
-    // 站点自己声明的登录门槛（subtitle / paywalled）—— 清单据此要求用户提供 cookies
+    // Login gates the site itself declares (subtitle / paywalled) — the manifest uses them
+    // to ask the user for cookies
     ...(Array.isArray(summary.loginGates) && summary.loginGates.length > 0
       ? { needLogin: summary.loginGates } : {}),
-    // 只有"匿名 + 确实拿不到目标档"才说一句。匿名但够高清时闭嘴 ——
-    // 早期版本无条件报错，实测把"匿名本来就有 1080P"的视频也拦了，纯属帮倒忙。
+    // Speak up only for "anonymous + genuinely cannot reach the target tier". Anonymous but
+    // already high-res enough: stay silent —
+    // early versions raised this unconditionally and, in practice, also blocked videos
+    // where the anonymous tier already had 1080P; purely counterproductive.
     ...((authKind === 'anonymous' && zoomTarget < zoomHeight) || authNote
       ? { authWarning: authNote ?? auth.warning } : {}),
     ...(zoomTarget < zoomHeight ? { degraded: [`source-max-${summary.maxHeight ?? '?'}p`] } : {}),
   };
 
-  // 落一份元信息，让"第二次看同一条链接"不用再解析（-J 要 2.4 s）。
-  // 里面**没有直链**：那是带签名的凭证，只活在进程内存里。
+  // Write the metadata so "watching the same link a second time" needs no re-probe
+  // (-J costs 2.4s).
+  // It contains **no direct link**: that is a signed credential, alive only in process memory.
   await writeFile(join(dir, 'meta.json'), JSON.stringify(source, null, 0), 'utf8').catch(() => {});
 
-  // 刚下好的这个目录不能被自己这行删掉（issue #81：长片 720p 副本 > 上限时，
-  // 它是"最旧的"也是"最新的"，按 mtime 淘汰等于下载完立刻自删）。
+  // This freshly downloaded directory must not be deleted by its own call (issue #81: when
+  // a long video's 720p copy exceeds the cap it is both "oldest" and "newest", so mtime
+  // eviction means self-deletion right after download).
   await pruneMedia({ dir: mediaDir(env), maxBytes: mediaMaxBytes(env), exclude: dir });
   onProgress?.({ phase: 'done', bytes: st.size });
 
   return {
     path: target,
-    // frameSource 只进管线，**不进 manifest** —— 直链是带签名的临时凭证
+    // frameSource goes only into the pipeline, **never the manifest** — a direct link is a
+    // signed temporary credential
     frameSource: zoomDirect
       ? { uri: zoomDirect.url, userAgent: zoomDirect.userAgent, referer: zoomDirect.referer, height: zoomDirect.height, expiresAt: zoomDirect.expiresAt }
       : null,
@@ -556,19 +623,21 @@ export async function fetchMedia(input, opts = {}) {
   };
 }
 
-/* ------------------------------------------------------------------ 只探测不下载 */
+/* ------------------------------------------------------------------ probe only, no download */
 
 /**
- * 链接版的 probe：只跑 `-J`，**不下载**。
- * 让模型在花掉 7 MB 和 10 秒之前，先知道"这条多长、最高能到多少"。
+ * The URL flavor of probe: runs only `-J`, **no download**.
+ * Lets the model learn "how long is this and how high can it go" before spending 7MB and
+ * 10 seconds.
  * @returns {Promise<{url:string, title:string|null, duration:number|null,
  *                    heights:number[], maxHeight:number|null, auth:string}>}
  */
 
 /**
- * 带 cookies 探测，并处理"有 cookies 反而更少"的真实事故：
- * 过期/低权限的 SESSDATA 会让 B 站降级，实测同一支视频带 cookies 只有 480p、匿名却有 1080p。
- * 只在 maxHeight ≤ 720 时多探一次（可疑才付这 3–5 秒）。
+ * Probe with cookies, and handle the real incident of "cookies make it worse":
+ * an expired / low-privilege SESSDATA makes Bilibili downgrade — measured on the same
+ * video: with cookies only 480p, anonymous reaches 1080p. Probes anonymously once more,
+ * but only when maxHeight ≤ 720 (pay the extra 3–5 seconds only when suspicious).
  *
  * @returns {{summary:object, authKind:string, warning?:string}}
  */
@@ -600,11 +669,11 @@ async function probeSummary({ url, auth, tool, env, run }) {
       summary: { ...a, title: a.title || summary.title },
       raw: anonInfo,
       authKind: 'anonymous',
-      warning: 'cookies 只允许 ' + summary.maxHeight + 'p，匿名反而能拿到 ' + a.maxHeight + 'p' +
-        ' —— SESSDATA 可能过期或权限不足，建议重新导出 cookies.txt',
+      warning: 'cookies only reach ' + summary.maxHeight + 'p while anonymous gets ' + a.maxHeight + 'p' +
+        ' — SESSDATA may be expired or lack privileges; re-export cookies.txt',
     };
   } catch {
-    return { summary, authKind: auth.kind, raw };   // 匿名探失败不影响主结果
+    return { summary, authKind: auth.kind, raw };   // anonymous probe failing does not affect the main result
   }
 }
 
@@ -631,10 +700,11 @@ export async function probeUrl(input, opts = {}) {
   };
 }
 
-/* ------------------------------------------------------------------ 统一入口 */
+/* ------------------------------------------------------------------ unified entry point */
 
 /**
- * pipeline 唯一要调的函数：本地路径原样返回，链接则换成本地文件。
+ * The one function the pipeline needs to call: local paths come back as-is; URLs are
+ * swapped for a local file.
  * @returns {Promise<{path:string, source:object|null, frameSource:object|null}>}
  */
 export async function resolveInput(input, opts = {}) {
@@ -642,4 +712,3 @@ export async function resolveInput(input, opts = {}) {
   const { path, source, frameSource } = await fetchMedia(input, opts);
   return { path, source, frameSource };
 }
-

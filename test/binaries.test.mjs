@@ -19,14 +19,14 @@ function fixture(t) {
   return root;
 }
 
-test('binaries: 显式环境变量优先，即使文件不存在', () => {
+test('binaries: explicit env vars win even when the file is missing', () => {
   const path = join(tmpdir(), 'configured-ffmpeg');
   assert.equal(resolveMediaBinary('ffmpeg', {
     env: { DSH_FFMPEG_PATH: path }, platform: 'linux',
   }), path);
 });
 
-test('binaries: 先找 $DSH_HOME/tools/ffmpeg/bin，再找 $DSH_HOME/bin', (t) => {
+test('binaries: checks $DSH_HOME/tools/ffmpeg/bin before $DSH_HOME/bin', (t) => {
   const home = fixture(t);
   const tools = join(home, 'tools', 'ffmpeg', 'bin', 'ffmpeg');
   const bin = join(home, 'bin', 'ffmpeg');
@@ -42,7 +42,7 @@ test('binaries: 先找 $DSH_HOME/tools/ffmpeg/bin，再找 $DSH_HOME/bin', (t) =
   }).some((c) => c.path === bin));
 });
 
-test('binaries: 支持 DSH 安装根目录（$DSH_HOME 的上一级）', (t) => {
+test('binaries: honors the DSH install root (one level above $DSH_HOME)', (t) => {
   const root = fixture(t);
   const home = join(root, '.dsh-home');
   const installRoot = join(root, 'app');
@@ -55,7 +55,7 @@ test('binaries: 支持 DSH 安装根目录（$DSH_HOME 的上一级）', (t) => 
   assert.equal(found, path);
 });
 
-test('binaries: Windows 使用 .exe 后缀', (t) => {
+test('binaries: appends the .exe suffix on Windows', (t) => {
   const home = fixture(t);
   const path = join(home, 'bin', 'ffmpeg.exe');
   touch(path);
@@ -65,7 +65,7 @@ test('binaries: Windows 使用 .exe 后缀', (t) => {
   }), path);
 });
 
-test('binaries: 找不到时回退裸命令，并在描述里列出搜索路径', (t) => {
+test('binaries: falls back to the bare command and lists searched paths in the description', (t) => {
   const home = fixture(t);
   assert.equal(resolveMediaBinary('ffprobe', {
     env: { DSH_HOME: home }, platform: 'linux',
@@ -77,9 +77,9 @@ test('binaries: 找不到时回退裸命令，并在描述里列出搜索路径'
   assert.match(text, /tools\/ffmpeg\/bin/);
 });
 
-// issue #76：沙箱里 existsSync 会把 EACCES 吞成 false，报"not found"。
-// 这两种情况必须能分开说，否则用户会一直重装 ffmpeg。
-test('binaries: 读不到（EACCES）和不存在要分开报', (t) => {
+// issue #76: inside a sandbox existsSync swallows EACCES into false and reports "not found".
+// The two cases must stay distinguishable, or users keep reinstalling ffmpeg forever.
+test('binaries: unreadable (EACCES) and missing are reported distinctly', (t) => {
   const home = fixture(t);
   const opts = {
     env: { DSH_HOME: home },
@@ -92,7 +92,7 @@ test('binaries: 读不到（EACCES）和不存在要分开报', (t) => {
   assert.match(text, /DSH_FFPROBE_PATH/);
 });
 
-test('binaries: 全部 ENOENT 时不出现"读不到"的提示', (t) => {
+test('binaries: with all-ENOENT, no "unreadable" hint appears', (t) => {
   const home = fixture(t);
   const text = describeMediaSearch('ffprobe', {
     env: { DSH_HOME: home },
@@ -102,7 +102,7 @@ test('binaries: 全部 ENOENT 时不出现"读不到"的提示', (t) => {
   assert.doesNotMatch(text, /cannot read/);
 });
 
-test('binaries: 会话工作区里的 tools/ffmpeg/bin 也在候选里', (t) => {
+test('binaries: the session workspace\'s tools/ffmpeg/bin is also a candidate', (t) => {
   const home = fixture(t);
   const workspace = join(home, 'ws');
   const path = join(workspace, 'tools', 'ffmpeg', 'bin', 'ffmpeg');

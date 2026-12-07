@@ -1,8 +1,8 @@
 /**
- * transcript-cache.test.mjs — ASR 转一次，后面任何子窗口都该免费复用。
+ * transcript-cache.test.mjs — ASR runs once; every later sub-window reuses it for free.
  *
- * 守两条：① 只有**完整覆盖**才算命中（半段转写被当成完整结果 = 模型以为这段没台词）；
- * ② 后端换了（模型/切片长度/热词）就不能复用，否则会拿旧模型的错字当新结果。
+ * Two guarantees: ① only a **full cover** counts as a hit (a half transcription passing as complete = the model thinks this stretch has no dialogue);
+ * ② once the backend changes (model / chunk length / hotwords), results must not be reused, or the old model's mishearing poses as a new result.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,7 +26,7 @@ async function setup(t) {
   return file;
 }
 
-test('按片缓存：窗口被完整覆盖才命中，切出来的句子夹在窗口内', async (t) => {
+test('per-media cache: hits only on full window coverage, and sliced segments stay inside the window', async (t) => {
   const file = await setup(t);
   await rememberTranscript(file, {
     from: 0, to: 120,
@@ -39,21 +39,21 @@ test('按片缓存：窗口被完整覆盖才命中，切出来的句子夹在�
   });
 
   const hit = await cachedTranscript(file, { from: 48, to: 60, backend: 'b1' });
-  assert.ok(hit, '0-120 应覆盖 48-60');
+  assert.ok(hit, '0-120 should cover 48-60');
   assert.equal(hit.segments.length, 1);
   assert.equal(hit.segments[0].text, '二');
-  assert.equal(hit.segments[0].from, 50, '句子起点在窗口内，不该被裁');
+  assert.equal(hit.segments[0].from, 50, 'segment starts inside the window, it must not be trimmed');
 
   const clipped = await cachedTranscript(file, { from: 52, to: 60, backend: 'b1' });
-  assert.equal(clipped.segments[0].from, 52, '跨越窗口起点的句子要裁到窗口内');
+  assert.equal(clipped.segments[0].from, 52, 'a segment straddling the window start must be clipped into it');
 
   assert.equal(await cachedTranscript(file, { from: 0, to: 200, backend: 'b1' }), null,
-    '窗口超出已转写范围就不算命中 —— 不能用半段结果冒充整段');
+    'a window past the transcribed range is not a hit — half a result must never pose as the whole');
   assert.equal(await cachedTranscript(file, { from: 0, to: 120, backend: 'b2' }), null,
-    '换后端不能复用');
+    'a different backend must not reuse results');
 });
 
-test('按片缓存：新段包含旧段时不留重复句子', async (t) => {
+test('per-media cache: a new stretch that contains an old one leaves no duplicate segments', async (t) => {
   const file = await setup(t);
   await rememberTranscript(file, {
     from: 0, to: 60, segments: [{ from: 1, to: 2, text: '旧' }], backend: 'b1',

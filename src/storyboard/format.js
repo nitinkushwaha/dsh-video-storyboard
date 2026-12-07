@@ -1,11 +1,13 @@
 /**
- * format.js — 把一次运行的结果渲染成**给人/模型读的文本**（清单、时间线、证据文件）。
+ * format.js — renders the result of one run as **text for humans/models** (the manifest, the
+ * timeline, evidence files).
  *
- * 从 pipeline.js 拆出来的：编排要知道"怎么取帧"，而这里只管"怎么把已经取到的东西说清楚"。
- * 两者改动的理由完全不同（一个为了画面准，一个为了 token 省），放一起改一次要读 1500 行。
+ * Split out of pipeline.js: orchestration needs to know "how frames are taken"; this file only
+ * decides how to explain what was already taken. The two change for different reasons (one for
+ * picture accuracy, one to save tokens) — editing them together means reading 1500 lines.
  *
- * 这一层是**纯函数 + 落盘**，不碰 ffmpeg、不碰网络 —— 所以能单测，也能被 CLI / 工具 / 陪看
- * 三条入口各自按不同预算调用。
+ * This layer is **pure functions + writes to disk**, no ffmpeg, no network — so it can be unit
+ * tested and called by the three entries (CLI / tools / watch), each under its own budget.
  */
 
 import { writeFile } from 'node:fs/promises';
@@ -21,7 +23,7 @@ import {
   readabilityOf,
 } from './tiers.js';
 
-/** 三档台词预算（字符）：low 只判断"这段在讲什么"，high 要能引用原话。定义在 board.js，这里转出。 */
+/** Transcript budget (chars) for the three detail tiers: low only needs "what is being said here", high must support verbatim quotes. Defined in board.js, re-exported here. */
 export { DETAIL_CHARS };
 
 const tc = (t) => {
@@ -30,18 +32,21 @@ const tc = (t) => {
 };
 
 /**
- * 一张图花多少钱，**按它自己的尺寸算**，别再写常数。
+ * What one image costs, **computed from its own dimensions** — no more hardcoded constants.
  *
- * 官方（2026-11）口径：小于约 544×544 放大、更大的缩到约 1300×1300、单张封顶 1024。
- * 换算是 `tiers.imageTokens()` 一处算的 —— 清单这边只调用，不自己手写 384。
- * 旧代码写死 384（旧版文档的 800² 口径），把 800×450 的实际 218 说高了 76%。
+ * Official (2026-11) rule: below ~544×544 gets upscaled, larger images shrink to about
+ * 1300×1300, capped at 1024 for a single sheet.
+ * The conversion lives in one place, `tiers.imageTokens()` — the manifest only calls it instead
+ * of hand-writing 384.
+ * The old code hardcoded 384 (the legacy docs' 800² figure), overstating the actual 218 for
+ * 800×450 by 76%.
  */
 
 /**
- * 每格的机器可读记录：时间、帧时刻、刀数、字数、原文。
+ * Machine-readable record per cell: time range, frame moment, cut count, char count, raw text.
  *
- * 清单是给模型读的散文，这份是**给人和脚本复核用的**：想知道"第 5 格真的是 3:29 吗"，
- * 不用重跑，对着时间码回看原片就行。
+ * The manifest is prose for the model; this one is **for humans and scripts to audit**: to check
+ * "is cell 5 really at 3:29", no re-run is needed — read the video back against these timecodes.
  */
 export function buildEvidence(result) {
   const cells = [];
@@ -72,12 +77,13 @@ export function buildEvidence(result) {
   };
 }
 
-/** 把结果编码成 PNG 落盘（CLI 用；插件走附件服务，不落盘） */
+/** Encode the result to PNG files on disk (CLI path; the plugin ships images via the attachment service instead) */
 export async function saveStoryboards(result, outPath, { ffmpegPath = DEFAULT_FFMPEG, quality, evidence = true } = {}) {
   const paths = [];
   for (const s of result.sheets) {
-    // 多张图时要保证文件名唯一：原来只认 `.png` 后缀，
-    // 传 `out.jpg` 时替换不生效 → 每张都写到同一个路径，最后只剩最后一张。
+    // With several sheets the filenames must stay unique: the old code only matched a `.png`
+    // suffix, so passing `out.jpg` made the replacement a no-op → every sheet wrote to the same
+    // path and only the last one survived.
     const path = result.sheets.length === 1
       ? outPath
       : withSheetSuffix(outPath, s.sheet);
@@ -85,7 +91,7 @@ export async function saveStoryboards(result, outPath, { ffmpegPath = DEFAULT_FF
     paths.push(path);
   }
   if (evidence) {
-    // 证据文件跟图放一起：图给人/模型看，json 给脚本和复核用
+    // Evidence file sits next to the images: images for humans/models, json for scripts and audits
     const sidecar = `${outPath.replace(/\.[^./\\]+$/, '')}.evidence.json`;
     await writeFile(sidecar, `${JSON.stringify(buildEvidence(result), null, 2)}\n`, 'utf8');
     result.evidencePath = sidecar;
@@ -93,7 +99,7 @@ export async function saveStoryboards(result, outPath, { ffmpegPath = DEFAULT_FF
   return paths;
 }
 
-/** `out.png` + 2 → `out-2.png`；`out.jpg` + 2 → `out-2.jpg`（任何扩展名都成立） */
+/** `out.png` + 2 → `out-2.png`; `out.jpg` + 2 → `out-2.jpg` (works for any extension) */
 export function withSheetSuffix(outPath, sheet) {
   const m = /^(.*?)(\.[^./\\]+)?$/.exec(String(outPath));
   const base = m?.[1] ?? outPath;
@@ -102,24 +108,29 @@ export function withSheetSuffix(outPath, sheet) {
 }
 
 /**
- * 一格里的台词：**两句以上就逐句标时间**。
+ * Speech lines in one cell: **two or more lines get per-line timestamps**.
  *
- * 为什么必须标：ASR 的段起点比人真正开口**早 0.3–1 秒**（VAD 把起音前的气口也算了进去，
- * 实测 101 段对照站方 CC 字幕：中位 -0.29s、p10 -2.8s）。一格只有 1–2 秒时，
- * 这半秒就足以让一句台词看起来属于上一格。标上每句自己的时间，模型能自己算，
- * 不用在"这段字到底从格的哪里开始"上瞎猜。
+ * Why stamping is required: ASR segment starts run **0.3–1 s ahead of the actual voice onset**
+ * (VAD counts the breath before it; measured on 101 segments against the site's CC subtitles:
+ * median -0.29s, p10 -2.8s). When a cell lasts only 1–2 s, that half second can make one line
+ * look like it belongs to the previous cell. With each line's own timestamp the model works that
+ * out itself instead of guessing where in the cell the words begin.
  *
- * 只有一句时不标（格的中点是够用的近似），省下来的 token 比那点精度值钱。
+ * A single line is not stamped (the cell midpoint approximates well enough) — the tokens saved
+ * are worth more than that precision.
  *
- * `budget`（字符）是**整格**的预算，不是每句的。以前这条路径完全不受 `maxCellChars` 约束：
- * 一格 5 句就印 5 条完整台词，实测一页 21 格的索引因此涨到一万多 token。
- * 现在累加到预算就用 ` …` 收尾，并说明还剩几句没印。
+ * `budget` (chars) is the **whole-cell** budget, not per line. This path used to sit entirely
+ * outside `maxCellChars`: 5 lines in a cell printed 5 full transcripts, and one 21-cell page's
+ * index was measured at over ten thousand tokens because of it.
+ * Now the accumulated text ends with ` …` once the budget is spent, plus a note of how many
+ * lines were left out.
  */
 function speechOf(cell, text, budget = Infinity) {
   const lines = Array.isArray(cell.lines) ? cell.lines : null;
   if (!lines || lines.length < 2) return `"${text}"`;
-  // 相邻重复的句子先折叠：循环副歌在一格里会印出 3 遍同样的字，
-  // 那不是三条信息，是一条信息 ×3（21 格 × 3 句 = 63 次，见 formatManifest 的 shared 段）。
+  // Fold adjacent duplicates first: a looping chorus would print the same words 3 times inside
+  // one cell — not three facts, one fact ×3 (21 cells × 3 repeats = 63; see the shared section
+  // of formatManifest).
   const uniq = [];
   for (const l of lines) {
     const raw = String(l.text ?? '').trim();
@@ -137,7 +148,7 @@ function speechOf(cell, text, budget = Infinity) {
   let dropped = 0;
   for (const l of uniq) {
     const part = `[${tc(l.from)}]${l.text}${l.n > 1 ? ` ×${l.n}` : ''}`;
-    // +1 是后面那个空格；装不下就停（至少留第一句：一句都没有的格子没有意义）
+    // +1 covers the following space; stop when it no longer fits (always keep the first line: a cell printing nothing is pointless)
     if (parts.length > 0 && used + part.length + 1 > budget) { dropped += 1; continue; }
     parts.push(part);
     used += part.length + 1;
@@ -147,8 +158,9 @@ function speechOf(cell, text, budget = Infinity) {
 }
 
 /**
- * 把一组格号压成紧凑写法：`3-9,12,15-17`。
- * 共享台词的头行要用它 —— 一句词横跨十几格时，"cells 3-9"比列 7 个数字短得多。
+ * Compress a set of cell numbers into the compact form: `3-9,12,15-17`.
+ * Used for shared-transcript headers — when one line spans a dozen cells, "cells 3-9" is far
+ * shorter than listing 7 numbers.
  */
 export function compressRanges(nums = []) {
   const a = [...nums].sort((x, y) => x - y);
@@ -163,14 +175,15 @@ export function compressRanges(nums = []) {
 }
 
 /**
- * 数一下有多少句台词落在"被判静音"的区间里。
+ * Count how many transcript lines fall inside intervals that were judged silent.
  *
- * 两种成因都值得知道：**轻声说话被 -40 dB 阈值吞了**，或者 **ASR 在静音段编了字**。
- * 纯内存比较（句子数 × 静音段数，实测 222 × 11 ≈ 2400 次），不额外跑 ffmpeg，<1ms。
+ * Both causes are worth knowing: **quiet speech swallowed by the -40 dB gate**, or
+ * **ASR inventing words in silence**. Pure in-memory comparison (lines × silences; measured
+ * 222 × 11 ≈ 2400 comparisons), no extra ffmpeg run, <1ms.
  *
  * @param {Array<{from:number,to:number}>} segments
  * @param {Array<{from:number,to:number}>} silences
- * @param {number} ratio 句子有多大比例压在静音里才算（默认 0.6）
+ * @param {number} ratio fraction of a line that must sit inside silence to count (default 0.6)
  */
 export function countTextInSilence(segments, silences, ratio = 0.6) {
   if (!segments?.length || !silences?.length) return 0;
@@ -189,8 +202,8 @@ export function countTextInSilence(segments, silences, ratio = 0.6) {
 }
 
 /**
- * video_probe 的文本：容器信息 + 一个"该怎么读"的建议。
- * 不扫描、不取帧，只花 ffprobe 的时间（几毫秒）。
+ * Text for video_probe: container info + one "how to read it" recommendation.
+ * No scan, no frame grabs — it only pays for ffprobe (a few milliseconds).
  */
 export async function formatProbe(info) {
   const mins = info.duration / 60;
@@ -202,15 +215,17 @@ export async function formatProbe(info) {
       `audio="${info.hasAudio ? (info.audioCodec ?? 'yes') : 'no'}" ` +
       `subtitles="${info.hasSubtitle ? 'yes' : 'no'}" />`,
   ];
-  // 两种读法，**明确标出哪种会剧透**。
-  // 追剧情时不能先看全片总览：一张盖住片尾的图等于把结局摆在你脸上。
-  // 短片不铺这些：一句话能说完的片子，给一条建议就够，别用通用模板灌水。
+  // Two ways to read it, **explicitly labeled which one spoils**.
+  // When following a story, never look at the whole-film overview first: one image covering the
+  // ending puts the finale right in your face.
+  // Short videos skip all this: for a video one sentence can sum up, a single recommendation
+  // suffices — no boilerplate padding.
   if (mins > 8) {
-    // 只看时长给个粗估（不调扫描：probe 没有切点，算不出档位）
+    // Rough estimate from duration alone (no scan call: probe has no cut points, so it cannot compute the tier)
     const segSec = 300;
     const totalSeg = Math.max(1, Math.ceil(info.duration / segSec));
     const estSheets = Math.min(8, Math.max(2, Math.ceil(info.duration / 1200)));
-    // 用**默认画布**算每格像素：探针要让模型在花第一张图之前就知道"这个配方能不能看清"。
+    // Per-cell pixels computed from the **default canvas**: the probe must let the model judge "is this recipe readable" before spending its first image.
     const canvas = fitCanvas(info.aspect || 16 / 9);
     const perImage = imageTokens(canvas.width, canvas.height);
     const px = { w: Math.round(canvas.width / 3), h: Math.round(canvas.height / 3) };
@@ -238,7 +253,7 @@ export async function formatProbe(info) {
 
   if (!info.hasAudio) lines.push('no audio track: transcript will be empty, the grid is visual only.');
   else if (!info.hasSubtitle) lines.push('no subtitle track: transcript (if any) must come from ASR.');
-  // 有内嵌字幕轨就不用 ASR（免费又最准），没音轨更没得转 —— 这两种情况都不必提 ASR 能不能跑。
+  // With an embedded subtitle track there is no need for ASR (free and most accurate), and with no audio track there is nothing to transcribe — in both cases ASR availability needs no mention.
   const asrCfg = resolveAsrConfig();
   if (info.hasAudio && !info.hasSubtitle && !canTranscribe(asrCfg)) {
     lines.push(`transcription is OFF: this ASR backend needs a key and none is configured ` +
@@ -250,8 +265,9 @@ export async function formatProbe(info) {
 }
 
 /**
- * 链接版的 probe 清单。和本地版的关键差别：**什么都没下载**，所以要说清楚"下一步会发生什么"，
- * 否则模型会以为已经看过这条视频了。
+ * Link-based probe manifest. The key difference from the local version: **nothing was
+ * downloaded**, so it must state what happens next — otherwise the model assumes it has already
+ * seen this video.
  */
 export function formatRemoteProbe(remote) {
   const lines = [`link: ${remote.url}`];
@@ -283,18 +299,20 @@ export function formatRemoteProbe(remote) {
 }
 
 /**
- * 在**句末**截断，而不是从第 N 个字符硬切。
+ * Truncate **at a sentence end**, not at the Nth character.
  *
- * 硬切的坏处很具体：`"…而且都混在一"` 这种半截句子会让模型以为台词本身就这样断了。
- * 规则：
- *  1. 文本不超限 → 原样返回；
- *  2. 在 `[limit*0.5, limit]` 里找最后一个句末标点（中英都认），在那之后截且补 `…`；
- *  3. 找不到 → 退回硬切（总比丢了整段好）。
+ * Hard cuts have a concrete cost: half sentences like `"…and they all blend in"` make the model
+ * believe the transcript itself breaks off there.
+ * Rules:
+ *  1. within limit → return unchanged;
+ *  2. find the last sentence-end punctuation inside `[limit*0.5, limit]` (CJK and Latin both
+ *     recognized), cut after it and append `…`;
+ *  3. not found → fall back to a hard cut (still better than dropping the whole remainder).
  */
 export function truncateAtSentence(text, limit) {
   const src = String(text ?? '');
   if (!(limit > 0) || src.length <= limit) return src;
-  // 省略号本身占一格：内容只取 limit-1，保证总长不超过 limit（方便预算）
+  // The ellipsis itself takes one character: content is capped at limit-1 so the total never exceeds limit (keeps budgeting simple)
   const room = Math.max(1, limit - 1);
   const head = src.slice(0, room);
   const re = /[。！？；…!?;]|\.(?=\s|$)/g;
@@ -308,17 +326,17 @@ export function truncateAtSentence(text, limit) {
 }
 
 /**
- * 多窗口批处理的汇总表（Markdown）。
+ * Summary table (Markdown) for multi-window batch runs.
  *
- * 一部 2 小时半的电影按 5 分钟读 = 24 个窗口，人只需要看这一张表：
- * 它把 24 张图串成一条时间线。
+ * A 2.5-hour film read in 5-minute windows = 24 windows; a human only needs this one table:
+ * it strings the 24 images into a single timeline.
  */
 export function formatTimeline(rows, { title = 'batch timeline' } = {}) {
   const total = rows.reduce((n, r) => n + (r.to - r.from), 0);
   const totalCells = rows.reduce((n, r) => n + r.cells, 0);
   const totalChars = rows.reduce((n, r) => n + (r.chars ?? 0), 0);
-  // 单张的钱从**默认画布**现算，别写死 800×450 = 233：
-  // fitCanvas 会把宽度对齐到 42px 计费格（798×449 = 222），写死就会把账报错。
+  // One image's cost is computed from the **default canvas** on the fly — never hardcode 800×450 = 233:
+  // fitCanvas aligns width to the 42px billing grid (798×449 = 222), so a hardcoded figure reports the wrong bill.
   const def = fitCanvas(16 / 9);
   const perImage = imageTokens(def.width, def.height);
   const lines = [
@@ -327,7 +345,7 @@ export function formatTimeline(rows, { title = 'batch timeline' } = {}) {
     `- windows: **${rows.length}** · total ${tc(total)} · cells ${totalCells} · transcript ${totalChars} chars`,
     `- tokens: ${rows.length} image(s) ≈ **${rows.length * perImage}** ` +
       `(est. at the default ${def.width}×${def.height} canvas = ${perImage} each; ` +
-      'a wider canvas is billed by its own token grid, 42px 一格)',
+      'a wider canvas is billed by its own token grid, 42px per cell)',
     '',
     '| # | window | cells | cuts | chars | image |',
     '|---|---|---|---|---|---|',
@@ -339,10 +357,12 @@ export function formatTimeline(rows, { title = 'batch timeline' } = {}) {
 }
 
 /**
- * 一行说清"这次是怎么排的"：策略、帧数、张数、档位分布、几何、代价。
+ * One line stating how this run was laid out: strategy, frames, images, tier distribution,
+ * geometry, cost.
  *
- * 这一行存在的意义是**可复核**：模型看到 1/8 档有 30 帧，就知道那一段被切成小格子了；
- * 看到 fill 只有 60%，就知道那张图有 40% 是黑底，不是"图里没东西"。
+ * The line exists for **auditability**: seeing 30 frames on the 1/8 tier tells the model that
+ * stretch was cut into small cells; seeing fill of only 60% tells it 40% of that image is black
+ * bars, not "nothing there".
  */
 function formatPlanLine(plan) {
   if (!plan?.inputs) return null;
@@ -354,20 +374,21 @@ function formatPlanLine(plan) {
     .map(([k, v]) => (k === '0' ? `free×${v}` : `1/${k}×${v}`)).join(' ');
   const geo = [];
   if (plan.canvas) geo.push(`canvas=${plan.canvas.width}x${plan.canvas.height}`);
-  // 画面自带黑边时画布是照着**内容**算的：不说清楚，模型会以为比例错了
+  // When the picture carries black bars the canvas is sized to the **content**: unstated, the model assumes the aspect ratio is wrong
   if (plan.trimmed) geo.push(`trimmed=${plan.trimmed.to} (bars cut, was ${plan.trimmed.from})`);
-  // 报**最小格**：模型实际看到的最糊那一张就是它，报平均会让它高估小格的可读性
+  // Report the **smallest cell**: that is exactly the blurriest one the model sees; an average would make it overestimate small-cell readability
   if (plan.cell) geo.push(`cell>=${plan.cell.w}x${plan.cell.h} (${plan.cell.readability}, smallest)`);
-  // 画布已裁到内容（图上不会有灰条），这个 fill 是**裁之前**占理想画布的比例
+  // The canvas is already cropped to content (no grey bars on the image); this fill is the **pre-crop** fraction of the ideal canvas
   if (Number.isFinite(plan.fill)) geo.push(`fill=${plan.fill}% (before crop)`);
-  // 多张时把**每张**的填充率也报出来：平均 79% 可能是"四张 95% + 一张 50%"，
-  // 那张图的下一半就是灰条，不说清楚模型会以为"那里没内容"。
+  // With several sheets also report **each one's** fill: an average of 79% can be "four sheets
+  // at 95% + one at 50%" — the lower half of that sheet is grey bars, and unstated the model
+  // assumes "no content there".
   if (Array.isArray(plan.sheetFill) && plan.sheetFill.length > 1) {
     geo.push(`sheetFill=${plan.sheetFill.join('/')}%`);
   }
-  // 0 表示不封顶：写成 0 会让模型以为"只能取 0 帧"
+  // 0 means uncapped: printing 0 would make the model think "only 0 frames may be taken"
   geo.push(plan.maxFrames > 0 ? `maxFrames=${plan.maxFrames}` : 'maxFrames=unlimited');
-  // 模型自己设的档位覆盖：写出来才复核得了（否则"我要 1 档全变大"没生效也看不出来）
+  // Tier overrides set by the model must be printed to be auditable (otherwise a "make all my cells bigger" override that failed to apply is invisible)
   if (plan.tierMap && Object.keys(plan.tierMap).length > 0) {
     geo.push(`tierMap=${Object.entries(plan.tierMap).map(([k, v]) => `${k}->${v}`).join(',')}`);
   }
@@ -381,15 +402,18 @@ function formatPlanLine(plan) {
 }
 
 /**
- * 覆盖（#93）：**预算和覆盖是两笔账**，只报 token 不报"最长有多久没人看"，
- * 读的人（尤其是模型）会自动把"便宜"读成"够用"。
+ * Coverage (#93): **budget and coverage are two separate accounts** — reporting tokens without
+ * "how long went unseen at most" makes the reader (especially a model) read "cheap" as
+ * "sufficient".
  *
- * 而清单里 `cell 1 = 00:00.00-00:12.08` 这种区间会被当成"这 12 秒我看过" ——
- * 实际只有 `frame@00:04.31` 这一瞬。所以这里按**实际发出的帧**算（`t_frame`），
- * 不按格子算：`frames-merged:29->9` 时格子间距会小于真实采样间距，按格子算会系统性少报。
+ * And in the manifest an interval like `cell 1 = 00:00.00-00:12.08` gets read as "I saw those
+ * 12 seconds" — when only the instant `frame@00:04.31` was actually captured. So this is computed
+ * from **actually emitted frames** (`t_frame`), not cells: with `frames-merged:29->9` the cell
+ * spacing is finer than the real sampling spacing, and per-cell math systematically underreports.
  *
- * 边界要写清楚：largest gap 只界定「有没有人看过」，**不界定「有没有漏掉事件」** ——
- * 0.3 秒的手可以藏在 1.2 秒的空档里，它不能替代切点密度，两者要一起读。
+ * The boundary must be stated: largest gap only bounds "was anything looked at" and **not
+ * whether an event was missed** — a 0.3 s hand gesture can hide inside a 1.2 s gap; it cannot
+ * replace cut density, read the two together.
  */
 function formatCoverageLine(cells, window) {
   if (!Array.isArray(cells) || cells.length === 0) return null;
@@ -401,7 +425,7 @@ function formatCoverageLine(cells, window) {
     .filter((t) => Number.isFinite(t))
     .sort((a, b) => a - b);
   if (marks.length === 0) return null;
-  // 两端也算"没人看的时段"：片头到第一帧、最后一帧到片尾
+  // Both ends count as unseen time too: film start to first frame, last frame to film end
   const edges = [from, ...marks, to];
   let gap = 0;
   let at = from;
@@ -409,19 +433,21 @@ function formatCoverageLine(cells, window) {
     const d = edges[k] - edges[k - 1];
     if (d > gap) { gap = d; at = edges[k - 1]; }
   }
-  // 只报实际值，不写 "≤"：撞上限就照实写（#89 的 longest 也是这个口径）
+  // Report the actual value, never "≤": if the cap was hit, say so plainly (same accounting as #89's longest)
   return `coverage: ${marks.length} frames over ${(to - from).toFixed(1)}s · ` +
     `largest gap ${gap.toFixed(1)}s at ${tc(at)}–${tc(at + gap)} ` +
     '(no frame inside that gap — it does not mean nothing happened there)';
 }
 
 /**
- * 可读性告警：**格子小到看不清时必须主动说**。
+ * Readability warning: **when cells are too small to read, say so proactively**.
  *
- * 旧版对"看不清"完全沉默 —— 模型只能从 286×118 这个数字自己推断，
- * 而它没有像素尺（不知道该多大才读得清），于是把糊图当成了片子本身的画质。
+ * The old version said nothing about illegibility — the model could only infer from a number
+ * like 286×118, and with no pixel ruler (no idea how big is readable) it mistook blurry images
+ * for the video's native quality.
  *
- * 建议必须可执行，而且要说清代价：这套几何下"加预算"是没用的（800 是硬上限）。
+ * Advice must be actionable and state its cost: under this geometry "raise the budget" does
+ * nothing (800 is a hard cap).
  */
 export function readabilityAdvice(plan) {
   if (!plan?.cell) return null;
@@ -442,12 +468,14 @@ export function readabilityAdvice(plan) {
 }
 
 /**
- * 按 `<detail>` 渲染清单：每格多少字由它决定，三个入口共用。
+ * Render the manifest per `<detail>`: it decides how many characters each cell gets; shared by
+ * all three entries.
  *
- * 以前 storyboard 用 detail、zoom 写死 med、watch 写死 80 —— 同一个"仔细程度"在三条路上
- * 是三个值。现在只有一个换算点：low/med/high = 60/120/400 字每格。
+ * Previously storyboard used `detail`, zoom hardcoded med, watch hardcoded 80 — one notion of
+ * thoroughness with three values across the three paths. There is now a single conversion point:
+ * low/med/high = 60/120/400 chars per cell.
  *
- * @param {object} result runStoryboard 的返回值
+ * @param {object} result the return value of runStoryboard
  * @param {{detail?: 'low'|'med'|'high', maxChars?: number, cellRange?: number[]|null}} [o]
  */
 export function formatForDetail(result, { detail = 'med', maxChars, cellRange = null } = {}) {
@@ -459,13 +487,15 @@ export function formatForDetail(result, { detail = 'med', maxChars, cellRange = 
 }
 
 /**
- * 预演（`dryRun: true`）的文本：**只回报"多少刀、每档几张图"**，一张图都不出。
+ * Text for the dry run (`dryRun: true`): **reports only cut counts and images per tier**,
+ * without producing a single image.
  *
- * 为什么需要它：schema 里写"默认值"是没用的 —— 模型看不见代价，就会照着枚举里第一个名字选。
- * 与其让它先花 3 张图试错，不如给它一次几十毫秒的纯文本调用：切点数、帧数、四个档位的真实
- * 张数和最小格尺寸都摆在面前，下一句它自己就能选对。
+ * Why it exists: writing "defaults" into the schema is useless — the model cannot see cost, so
+ * it picks the first name in the enum. Rather than let it burn 3 images on trial and error, give
+ * it a tens-of-milliseconds text-only call: cut count, frame count, real image counts for all
+ * four tiers and smallest-cell sizes laid out — its next sentence picks correctly on its own.
  *
- * @param {object} result runStoryboard({ planOnly: true }) 的返回值
+ * @param {object} result the return value of runStoryboard({ planOnly: true })
  */
 export function formatPlanPreview(result) {
   const { info, window: win, plan } = result;
@@ -474,7 +504,8 @@ export function formatPlanPreview(result) {
     ? `cuts="${cuts} (avg ${(win.duration / cuts).toFixed(1)}s)"` : 'cuts="0 (no cut detected)"';
   const canvas = plan.canvas ?? { width: 0, height: 0 };
   const variants = Array.isArray(result.variants) ? result.variants : [];
-  // 失控被强行压过时，别推荐 full —— 那正是 344 张的那一版；推荐 auto 才会再走一次护栏。
+  // When a runaway layout was force-capped, do not recommend full — that is exactly the
+  // 344-image variant; recommending auto re-runs the guardrail.
   const overBudget = plan.auto?.relaxed?.overBudget;
   const rec = overBudget
     ? AUTO_STRATEGY
@@ -505,13 +536,14 @@ export function formatPlanPreview(result) {
       + '(cells get smaller, but you still see every shot). Do NOT pass "full": that is the uncapped one.'
     : `recommended: **${rec}** — the cheapest policy that still keeps every cell readable `
       + '(>= "shot": you can tell whether two frames are the same shot).');
-  // 张数预算是"按时长"算的（见 tiers.autoSheetCap）：三行张数是"不封顶"的代价，
-  // 实际交付会先压到这段时长该有的张数，压到看不清才往回退。
+  // The image budget is time-based (see tiers.autoSheetCap): the per-variant counts above are the
+  // "uncapped" cost; actual delivery first caps to what this duration should spend, backing off
+  // only when cells would become unreadable.
   const cap = autoSheetCap(win.duration);
   const minsPer = +(win.duration / cap / 60).toFixed(1);
-  // 写了"1 image"就必须真的是 1 张（或被 relaxed 顶回来说明原因），否则这句是撒谎。
+  // If it says "1 image" it must truly be 1 (or the relaxed path explains why not) — otherwise this line is a lie.
   const auto = result.plan?.auto;
-  // 预算压不进去时，把 skim 的价码摆出来 —— 只报数，不替调用方决定要不要更糊。
+  // When the budget cannot fit, surface skim's price — report the number; do not decide for the caller whether blur is acceptable.
   const skimHint = auto?.relaxed?.skimBins
     ? ` If you only need the gist, strategy:"skim" is ≤${auto.relaxed.skimBins} image(s) (1/8 cells).`
     : '';
@@ -538,7 +570,7 @@ export function formatPlanPreview(result) {
         + `**${auto.relaxed.keptBins}** at the cost of cell size. Pass maxSheets to change the cap, `
         + `or read shorter windows.${skimHint}`);
     } else if (auto?.relaxed) {
-      // 说了 aims at N 就必须解释为什么最后不是 N，否则模型会以为工具算错了
+      // If it says "aims at N" it must explain why the final count is not N, otherwise the model assumes the tool miscalculated
       lines.push(`duration budget: ${aim} — but ${auto.relaxed.cuts} cuts in this window is `
         + `${(win.duration / auto.relaxed.cuts).toFixed(1)} s per shot, and squeezing it into `
         + `${auto.relaxed.triedBins} sheet(s) left cells too small to tell shots apart, so it kept `
@@ -559,21 +591,23 @@ export function formatPlanPreview(result) {
     lines.push('note: cut count is unreliable on this file (continuous camera motion, not edits) — '
       + 'read the pictures, do not quote cuts=N as pacing.');
   }
-  // 说明书只在扫描新鲜时印一次：第二次干跑同一窗口会命中缓存，那时不再重复。
+  // Print the manual only once, while the scan is fresh: a second dry run of the same window hits the cache and must not repeat it.
   if (!result.cached) lines.push(DRY_RUN_MANUAL);
   return lines.join('\n');
 }
 
 /**
- * 干跑时印一次说明书：**只在扫描是新鲜的时候**（`!result.cached`）。
+ * Print the manual once on a dry run: **only while the scan is fresh** (`!result.cached`).
  *
- * **正文不在这里** —— 在 `./help.js`，`video_help` 读的是同一份。以前这里另抄了一份，
- * 改档位只改了一处，两份就开始说不同的话。
+ * The body lives elsewhere — in `./help.js`; `video_help` reads the same copy. This file used to
+ * keep its own duplicate, and once tiers changed in one place only, the two copies started to
+ * disagree.
  *
- * 为什么只在干跑时印：五个工具的 schema 每轮 API 请求都要重发一次，把调优细节写在参数描述里
- * 等于按"轮数"收费（实测 22,855 字符 ≈ 14.9k token/轮）。挪进干跑结果只收一次钱，
- * 而且模型真要动手之前本来就会先干跑一次 —— 那时候它最需要这些数字。
- * schema 里因此只留"调用前必须知道"的：类型、默认值、枚举。
+ * Why dry runs only: five tools' schemas are re-sent on every API round, so tuning detail inside
+ * parameter descriptions bills per round (measured 22,855 chars ≈ 14.9k tokens/round). Moving it
+ * into the dry-run result bills once — and a model always dry-runs before acting, exactly when
+ * it needs these numbers.
+ * The schema therefore keeps only what must be known before calling: types, defaults, enums.
  */
 const DRY_RUN_MANUAL = [
   '',
@@ -583,40 +617,47 @@ const DRY_RUN_MANUAL = [
 ].join('\n');
 
 /**
- * 把结果渲染成给模型看的文本清单。
+ * Render the result as the text manifest the model reads.
  *
- * **为什么要有预算**：一部 2 小时 35 分的电影，64 个 cell 的完整清单约 75KB。宿主对单次工具
- * 结果有上限，超出部分会被折进磁盘上的溢出文件，而模型往往不会去读它（实测发生过：44% 的文本
- * 被折叠，中段 44 分钟的台词等于没给）。所以这里做四件事：
+ * **Why there is a budget**: the full 64-cell manifest of a 2 h 35 min film runs about 75 KB.
+ * Hosts cap single tool results and fold the excess into an on-disk overflow file, which models
+ * rarely read (observed: 44% of the text folded — 44 minutes of mid-film transcript effectively
+ * never delivered). So this does four things:
  *
- *   1. 每格台词默认截到 `maxCellChars` 字符 —— 总览只需要"这一段在说什么"；
- *   2. **重复文本只印一次**：同一句话横跨多格时抽到 shared 段（PV / 歌词向视频的常态）；
- *   3. 总量超过 `maxChars` 时**在 cell 边界**截断，并写明续读方式（不切断句子、不丢格）；
- *   4. `cellRange` 只取一段，配合 `textOnly` 二次调用可以零成本把剩下的台词取回来。
+ *   1. cell transcripts default to a `maxCellChars` truncation — the overview only needs
+ *      "what is being said here";
+ *   2. **repeated text prints once**: a line spanning many cells is extracted into the shared
+ *      section (the norm for PVs / lyric videos);
+ *   3. past `maxChars`, cut **at a cell boundary** and say how to continue (no mid-sentence
+ *      cuts, no lost cells);
+ *   4. `cellRange` takes one slice; a follow-up `textOnly` call retrieves the remaining
+ *      transcript at zero image cost.
  *
- * @param {object} result runStoryboard 的返回值
+ * @param {object} result the return value of runStoryboard
  * @param {{maxCellChars?:number, maxChars?:number, cellRange?:[number,number]}} opts
  */
 export function formatManifest(result, {
   maxCellChars = 120, maxChars = 12_000, cellRange = null,
-  // **不重复台词**：陪看把字和画面分成两次投喂，图这一次只给格子时间。
-  // 实测一段台词 ~400 token、画面 ~300；如果图这里再带一遍词，2 小时 24 段要多 9k token（+50%）。
+  // **No duplicated transcript**: watch mode feeds words and pictures as two separate deliveries,
+  // so the image call only carries cell times.
+  // Measured: one window's transcript ~400 tokens, picture ~300; carrying the words again here
+  // would add 9k tokens (+50%) over a 24-window, 2-hour film.
   omitTranscript = false,
 } = {}) {
   const { info, window: win, plan } = result;
-  // 站点有字幕轨但要登录：明说，别让用户以为这视频没字幕（也解释了为什么在用 ASR）
+  // The site has a subtitle track but requires login: say so plainly, or users conclude the video has no subtitles (it also explains why ASR is running)
   const subtitleNote = result.transcript?.subtitleNeedsLogin
     ? 'NOTE: this video HAS a subtitle track, but the site only serves it to a signed-in account. '
       + 'The transcript below is ASR, not the author\'s text. Re-export cookies to get exact text.'
     : null;
   const hasSheets = Boolean(result.sheets?.length);
   const sheet0 = result.sheets?.[0];
-  // 画布裁到内容之后每张高度不同，尺寸要去重后列出来
+  // After cropping canvases to content, sheet heights differ — list the sizes deduplicated
   const sizes = hasSheets ? [...new Set(result.sheets.map((s2) => `${s2.width}x${s2.height}`))] : [];
   const sizesText = sizes.length <= 3 ? sizes.join(' / ')
     : `${sizes.slice(0, 3).join(' / ')} … (${sizes.length} distinct sizes)`;
 
-  // 统一成一条平坦的 cell 列表：有图时从 sheets 里取（带行列），textOnly 时从 cells 里取
+  // Normalize into one flat cell list: from sheets when images exist (with row/col), from cells in textOnly mode
   const all = [];
   if (hasSheets) {
     for (const sheet of result.sheets) {
@@ -631,10 +672,11 @@ export function formatManifest(result, {
     : [1, total];
   const picked = all.filter((c) => c.i >= lo && c.i <= hi);
 
-  // 报**最小格**（模型看到的最糊那张）：计划里的 `cell` 就是它，见 pipeline 的 planInfo。
+  // Report the **smallest cell** (the blurriest one the model sees): plan.cell is exactly it — see planInfo in pipeline.
   const cellAttr = hasSheets && plan.cell ? ` cell>=${plan.cell.w}x${plan.cell.h}` : '';
-  // 每张图花多少钱：**按它自己的尺寸算**（裁切后每张高宽都不同）。
-  // 别写常数 —— 像素才是钱（tiers.imageTokens：42px 一格、地板 544²、封顶 994）。
+  // What each image costs: computed from **its own dimensions** (height/width differ per sheet
+  // after cropping).
+  // No constants — pixels are money (tiers.imageTokens: 42px cells, floor 544², cap 994).
   const perImageList = hasSheets
     ? result.sheets.map((s) => imageTokens(s.width, s.height)) : [];
   const totalImageTokens = perImageList.reduce((n, v) => n + v, 0);
@@ -643,8 +685,9 @@ export function formatManifest(result, {
       + (perImageList.length > 1 && new Set(perImageList).size > 1
         ? ` (per-sheet: ${perImageList.join('/')})` : '')
     : '';
-  // 头一行必须写**实际出了多少帧**：档位是上游算的，帧数是排布的结果，
-  // 写 plan.cells 那种"每张几格"会让模型以为自己看了那么多瞬间。
+  // The header line must state **how many frames were actually produced**: tiers come from
+  // upstream, frames are what layout decided; a plan.cells-style "cells per image" would make
+  // the model believe it saw that many instants.
   const producedCells = hasSheets
     ? result.sheets.reduce((n, s) => n + (s.cells?.length ?? 0), 0)
     : (plan.produced ?? 0);
@@ -653,43 +696,46 @@ export function formatManifest(result, {
     ...(subtitleNote ? [subtitleNote] : []),
     `<storyboard path="${info.path ?? 'video'}" duration="${info.duration.toFixed(2)}" ` +
       `window="${win.from.toFixed(2)}-${win.to.toFixed(2)}" ` +
-      // 每张图裁到内容后高度不同（行数不一样），多张时必须把尺寸列出来，
-      // 否则模型会以为所有图一样大、按第一张的比例去估别的图
+      // Each sheet's height differs after cropping to content (different row counts); with
+      // multiple sheets the sizes must be listed, or the model assumes all images are equal and
+      // extrapolates from the first one's proportions
       `image="${hasSheets ? sizesText : 'none (text only)'}" ` +
       `${gridsText} burn="${plan.burn}"` +
       `${cellAttr}${tokensAttr}` +
       `${result.provenance?.ffmpeg ? ` ffmpeg="${result.provenance.ffmpeg}"` : ''}` +
       `${result.provenance?.sha256 ? ` sha256="${result.provenance.sha256}"` : ''}` +
-      // 条带被跳过（整段静音）时不要再报 footer，否则模型会去图里找一条不存在的波形
+      // When the strip was skipped (whole window silent) do not report a footer, or the model hunts the image for a waveform that does not exist
       `${sheet0?.stripH ? ` footer="audio-strip(${sheet0.stripH}px)"` : ''}` +
-      // 音轨到底在不在，是这一层最容易被误读的事实（"no-key" 常被读成"视频没声音"）
+      // Whether the audio track exists is the fact most often misread at this layer ("no-key" frequently gets read as "the video has no sound")
       ` audio="${info?.hasAudio ? 'present' : 'absent'}"` +
       `${result.transcript?.source ? ` transcript="${result.transcript.source}"` : ''}` +
-      // 具体走了哪条轨（`site-cc:ai-zh` / `embedded` / `file:srt`）。`source` 只说"字幕"，
-      // 不说是站点 CC 还是容器内嵌 —— 排查时这两件事的处理方式完全不同（issue #86）
+      // Which track actually served (`site-cc:ai-zh` / `embedded` / `file:srt`). `source` only
+      // says "subtitle", not whether it was site CC or container-embedded — debugging those two
+      // is completely different (issue #86)
       `${result.transcript?.model ? ` transcript-model="${result.transcript.model}"` : ''}` +
       (cellRange ? ` cells="${lo}-${hi} of ${total}"` : '') +
       (result.cuts?.length
         ? ` cuts="${result.cuts.length} (avg ${(result.window.duration / Math.max(1, result.cuts.length)).toFixed(1)}s)"`
         : '') + '>',
   ];
-  // 图上跳号的原因说清楚：模型数格子时会以为漏读了
+  // Explain why numbering skips on the image: when counting cells the model assumes it missed some
   {
     const marks = (hasSheets ? all : []).filter((c) => c.via === 'mark').length;
     if (marks > 0) {
-      // 一句话说完三件事：为什么跳号 / 它们是真帧 / 怎么引用。三句拆开读起来更顺，
-      // 但这段每次调用都在（换一支视频也照印），省下的是真金白银。
+      // One sentence covers three things: why numbers skip / they are real frames / how to cite.
+      // Three separate sentences would read better, but this text ships on every call (any video
+      // gets it), so the savings are real money.
       lines.push(`badges: ${marks} of ${all.length} cells are integral-sample points (long take split `
         + 'every ~6 s) — no number on the image, still real frames; cite by cell number.');
     }
   }
   const planLine = formatPlanLine(result.plan);
   if (planLine) lines.push(planLine);
-  // 覆盖行紧跟 plan：预算（token）和覆盖（多大一段没人看）必须并排出现，
-  // 否则"便宜"会被读成"够用"（#93）。
+  // The coverage line follows plan right away: budget (tokens) and coverage (how much went
+  // unseen) must appear side by side, or "cheap" reads as "sufficient" (#93).
   const coverageLine = formatCoverageLine(picked, result.window);
   if (coverageLine) lines.push(coverageLine);
-  // 预算落进地板档（<544²）时必须说明：画得更小一分钱不省，只会更糊。
+  // When the budget lands in the floor tier (<544²) it must be explained: drawing smaller saves nothing and only blurs.
   if (result.plan?.budgetRaisedFrom) {
     const used = result.plan.budget;
     lines.push(`budget: you asked for ${result.plan.budgetRaisedFrom} px, but anything under 544×544 is`
@@ -698,8 +744,10 @@ export function formatManifest(result, {
       + ' would not be cheaper, only blurrier. To spend less, ask for fewer frames/images.'
       + ' (Pass budget >= 295936 to see the exact number you get.)');
   }
-  // auto 选档的对照表：模型看不见"多一张图多少钱"。只有把同一批帧在三个档位下的真实张数
-  // 摊开，它下一轮才有依据覆盖默认 —— 否则只能照 schema 里第一个名字猜，full 就是这么被选中的。
+  // The tier comparison table for auto: the model cannot see "what one more image costs". Only
+  // by laying out real image counts for the same frames across tiers does its next round have
+  // grounds to override the default — otherwise it guesses from the first enum name; that is
+  // exactly how full got picked.
   {
     const auto = result.plan?.auto;
     if (auto?.options?.length) {
@@ -709,8 +757,9 @@ export function formatManifest(result, {
       const capped = auto.capSheets > 0
         ? ` — capped to ${auto.capSheets} image(s) (≈${(win.duration / auto.capSheets / 60).toFixed(1)} min`
           + ' of video each), so the shortest shots were merged into their neighbours' : '';
-      // 压不出可读的格子时预算主动让步：钱多花了一点，但画面不是色块 —— 必须说出来，
-      // 否则用户会以为"预算没生效"。
+      // When readable cells cannot be squeezed out, the budget yields on its own: a little more
+      // money for pictures that are not colour blocks — this must be stated, or users conclude
+      // "the budget did nothing".
       const relaxed = auto.relaxed
         ? (auto.relaxed.overBudget
           ? ` Uncapped this window would need **${auto.relaxed.overBudget} images**`
@@ -726,7 +775,7 @@ export function formatManifest(result, {
         + `${chosen ? ` — smallest cell ${chosen.minW}x${chosen.minH} (${chosen.readability})` : ''}`
         + `${minsPerImage ? `, ≈${minsPerImage} min of video per image` : ''}${capped}.${relaxed}`);
       const rows = auto.options.map((o) => `${o.name}=${o.bins}img/${o.minW}x${o.minH}`);
-      // 一张图在这个画布上多少钱：让"别的档要几张"能直接换算成钱（模型看不见单价就会乱选）
+      // What one image costs on this canvas: lets "how many images the other tiers need" convert straight into money (without a unit price the model picks wildly)
       const perSheet = plan.canvas ? imageTokens(plan.canvas.width, plan.canvas.height) : 0;
       lines.push(`other policies: ${rows.join(' · ')}`
         + ` (${perSheet} vision tokens/img here) — **"full" is the expensive one, not the fuller one**;`
@@ -737,25 +786,29 @@ export function formatManifest(result, {
     lines.push('[transcript omitted here: the sentences for this window were sent separately — '
       + 'match them to cells by their timestamps. Cell times below are the picture side.]');
   }
-  // 多张图时先把"每张各管一段"说清楚：图上的抬头就是证据，模型容易把几张串成一条时间轴。
+  // With multiple sheets, first make clear each covers its own window: the header on the image
+  // is the proof — models tend to stitch several sheets into one timeline.
   if (hasSheets && result.sheets.length > 1) {
     lines.push(`${result.sheets.length} sheets = that many separate windows, not one strip — each `
       + 'header is that sheet\'s own range + index. Read the numbers on the image before stitching.');
   }
-  // 格子小到看不清时**主动说**，并给三条可执行的改法（旧版对"看不清"完全沉默）
+  // When cells are too small to read **say so proactively**, with three actionable fixes
+  // (the old version stayed silent about illegibility)
   const advice = readabilityAdvice(result.plan);
   if (advice) lines.push(advice);
   /**
-   * **静态长镜头：密度是按时间兜底的，不是数出来的**（issue #87）。
+   * **Static long takes: density is a time-based fallback, not counted** (issue #87).
    *
-   * 不说这一句，模型会以为"这段只有 N 个镜头"，于是照着 N 个格子讲 —— 而 PPT / 课件
-   * 这种片子一格里翻过好几页，中间的内容它根本没见过。说清楚之后它至少知道
-   * "要看细节得 `video_zoom`，或者 `from`+`segment` 分段扫"。
+   * Without this line the model believes "this stretch has N shots" and narrates exactly N
+   * cells — but PPT / slide material flips several pages inside one cell, content it has never
+   * seen. Told plainly, it at least knows "use `video_zoom` for detail, or sweep
+   * `from`+`segment` window by window".
    */
   if (result.plan?.staticLongshot) {
     const { frames, maxSec } = result.plan.staticLongshot;
-    // 报**实际最长那一格**，不是目标值：撞了帧数封顶时会有比 maxSec 更长的格子
-    // （issue #89 实测 39.6 秒），写死 "≤30s each" 等于让下游照着对不上账。
+    // Report the **actual longest cell**, not the target: hitting the frame cap yields cells
+    // longer than maxSec (39.6 s measured, issue #89), and hardcoding "≤30s each" makes
+    // downstream reconcile against numbers that never match.
     const longest = all.reduce(
       (m, c) => Math.max(m, (Number(c.t_end) || 0) - (Number(c.t_start) || 0)), 0,
     );
@@ -764,21 +817,23 @@ export function formatManifest(result, {
       : `≤${maxSec}s each`;
     lines.push(`density: static-longshot fallback — this window has ≤1 hard cut, so frame placement `
       + `cannot come from shot changes. Split by time instead (${frames} frames, ${shape}).`);
-    lines.push('  → 这类片子（PPT / 课件 / 单机位讲座）翻页不产生切点，一格里可能翻过好几页。'
-      + '要看清某一页：`video_zoom` 带上那一格的 from/to；要逐页扫：`from` + `segment` 分段调。');
+    lines.push('  → For this kind of video (PPT / slides / single-camera lecture) page turns produce no cut points, '
+      + 'and one cell may span several pages. To read a specific page: `video_zoom` with the from/to of that cell; '
+      + 'to sweep page by page: call in `from` + `segment` windows.');
   }
-  // 成本只报两件事：图数×token、ASR 秒数。CPU 秒数对模型没有决策价值。
+  // Cost reports exactly two things: images x tokens, ASR seconds. CPU seconds carry no decision value for the model.
   {
     const cost = [];
     if (hasSheets) {
-      // 单价按**实际尺寸**报：同一批图裁切后高度不同，价格也就不同。
+      // Per-image price by **actual size**: heights differ after cropping, so prices differ too.
       const avg = Math.round(totalImageTokens / result.sheets.length);
       cost.push(`${result.sheets.length} image(s) ≈ ~${totalImageTokens} vision tokens `
         + `(${avg}/img avg; 42px token grid, floor 544², cap 994)`);
     }
     const tr = result.transcript;
-    // `omitTranscript` 时台词已经在另一条消息里发过了，但 ASR 的账**是真花掉的**，
-    // 删了会显得"这段没转写"（模型会去重转一次）。所以留账，只在后面点一句"词在别处"。
+    // With `omitTranscript` the words already went out in a separate message, but the ASR bill
+    // **was really paid**; dropping it would read as "nothing was transcribed" (the model would
+    // re-transcribe). Keep the bill and just note below where the words are.
     const tail = omitTranscript ? ' (words sent separately)' : '';
     if (tr?.asrSeconds !== undefined) {
       cost.push((tr.asrCached ? 'transcript reused from cache (0 s)' : `ASR ${tr.asrSeconds} s`) + tail);
@@ -788,12 +843,14 @@ export function formatManifest(result, {
       cost.push('transcript skipped by request');
     }
     if (cost.length) lines.push(`cost: ${cost.join(' · ')}`);
-    // 一次买很多张 = 一次把整片摊开。对叙事内容是反模式（剧透 + 贵），要提醒换 SEQUENCE。
+    // Many images in one call = the whole film flattened at once. An anti-pattern for narrative
+    // content (spoilers + cost) — remind to switch to SEQUENCE.
     if (result.sheets?.length > 8) {
       lines.push(`wide pass: ${result.sheets.length} images in one call. For a film/episode, ` +
         'SEQUENCE (`from` + `segment`) is cheaper and does not put later scenes on screen early.');
-      // 显式点了档位又开出一堆图：把"自动会花几张"摆出来。模型看不见这个数，
-      // 就会把 full 当成"更完整"而不是"贵 3~50 倍"。
+      // An explicit tier was requested yet a pile of images came out: surface "how many auto
+      // would spend". Without that number the model treats full as "more complete" instead of
+      // "3-50x more expensive".
       if (!result.plan?.auto) {
         const target = Math.max(2, autoSheetCap(win.duration));
         lines.push(`cost check: strategy="${plan.strategy}" produced ${result.sheets.length} image(s) ≈ ` +
@@ -803,7 +860,7 @@ export function formatManifest(result, {
       }
     }
   }
-  // SEQUENCE 的进度：不用调用方自己记时间，也不容易停在中途就忘。
+  // SEQUENCE progress: callers need not track the time themselves, and stopping mid-film is less likely to be forgotten.
   if (result.segment) {
     const sg = result.segment;
     const totalDur = result.info?.duration ?? 0;
@@ -826,12 +883,14 @@ export function formatManifest(result, {
   if (result.audio) {
     lines.push('footer: teal = loudness (taller = louder), grey = silence, yellow ticks = cuts.');
   }
-  // 这一句专治"把格的起点当画面时刻"：标题板常常出现在格的中后段，
-  // 不给 frame@ 的话，模型会以为格首就是标题板，整段判断提前几十秒。
+  // This line targets "treating the cell start as the picture's moment": title cards often sit
+  // in the middle or late part of a cell, so without frame@ the model takes the first moment of
+  // the cell as the title card and shifts its whole read tens of seconds earlier.
   //
-  // #93 的更正：`frame@` 只在 **pick !== 'mid'** 时打，而 **默认就是 mid**（`board.js`：
-  // `pick: args.pick ?? 'mid'`）—— 所以默认配置下一格 `frame@` 都没有，模型照样会把格首
-  // 当成画面时刻。这条误读在默认路径上更常见，必须单独说一句。
+  // Correction to #93: `frame@` only prints when **pick !== 'mid'**, and **the default is mid**
+  // (`board.js`: `pick: args.pick ?? 'mid'`) — so under default configuration no cell carries
+  // `frame@`, and the model still mistakes cell starts for picture moments. This misreading is
+  // common on the default path, so it gets its own line.
   if (plan.pick !== 'mid' && picked.some((c) => Number.isFinite(c.t_frame))) {
     lines.push('frame@ = the exact moment the cell\'s picture was taken ('
       + (plan.pick === 'thumb' ? 'histogram-closest frame' : 'sharpest of 3 candidates')
@@ -844,16 +903,18 @@ export function formatManifest(result, {
     lines.push('a [m:ss.s] marker inside a cell means the speech breaks there: that cell covers two ' +
       'separate statements, so do not treat the cell start as the start of the new topic.');
   }
-  // 链接来源：模型必须知道"我看的是一份下载副本，而且只有 360p"。
-  // 不说的话，它会把"这格字看不清"归因成视频本身糊，而不是"扫描用的是低清版、细看要 zoom"。
+  // Link provenance: the model must know "I am looking at a downloaded copy, and only 360p".
+  // Unstated, it attributes "can't read this cell's text" to the video itself being blurry
+  // instead of "the scan used a low-res copy; zoom in for detail".
   if (result.source) {
     const s = result.source;
     lines.push(`source: ${s.url} (auth=${s.auth ?? 'unknown'}${s.cached ? ', cached' : ''}); ` +
       `scanned at ${s.scanActual ?? s.scanHeight}p` +
       (s.maxAvailable ? `, source max ${s.maxAvailable}p` : '') +
       (s.zoomTarget ? `; video_zoom reads ${s.zoomTarget}p from the original stream` : '') + '.');
-    // yt-dlp 退出码非 0、但产物可用（#91）：必须说出来 —— 否则用户以为一次就成功了，
-    // 换台机器又撞同一个错，还以为是"网络不好"。
+    // yt-dlp exited non-zero yet the artifact is usable (#91): this must be surfaced — otherwise
+    // users believe it worked first try, hit the same error on another machine and blame "the
+    // network".
     if (s.downloadWarning) {
       lines.push(`warning: yt-dlp exited non-zero, but the downloaded file is usable ` +
         `(${s.downloadWarning}). Check the yt-dlp config file (~/yt-dlp.conf) for options ` +
@@ -868,7 +929,7 @@ export function formatManifest(result, {
       lines.push('warning: scanned anonymously, so the resolution was not guaranteed. ' +
         'Configure cookies to get a predictable source tier.');
     }
-    // 站点明确说"登录才给"的时候，不能装作读过 —— 要打断用户去要 cookies。
+    // When the site explicitly says "login required", do not pretend to have read it — interrupt and ask the user for cookies.
     const gates = Array.isArray(s.needLogin) ? s.needLogin : [];
     if (gates.length > 0) {
       const what = gates.includes('subtitle') && gates.includes('paywalled')
@@ -886,16 +947,16 @@ export function formatManifest(result, {
     lines.push(`${result.frameFallbacks} cell(s) fell back to the low-resolution copy ` +
       '(direct URL expired or the CDN hiccuped) — those cells are softer than the rest.');
   }
-  // 切点数字不可信时必须说出来 —— 否则模型会拿 cuts=N 当节奏依据
+  // When cut counts are untrustworthy it must be said — otherwise the model uses cuts=N as its pacing evidence
   if (result.degraded === 'motion') {
     lines.push('cut count unreliable here: median shot under 0.5s with many frames above the threshold — ' +
       'this is likely continuous camera motion being cut into pieces. Read the pictures; do not quote cuts=N as pacing.');
   }
 
-  // 切点类型：告诉模型"这一刀是不是新镜头"。
-  // 一个切点都没删，但 flash / dissolve / black / white 这些不是"换了镜头"，
-  // 模型要是把它们当成剪辑点，就会把一段连续画面读成好几个镜头。
-  // 没有标签时（复用缓存的老数据）整段跳过，不写空话。
+  // Cut types: tell the model "whether this cut starts a new shot".
+  // Not one cut was dropped, but flash / dissolve / black / white are not "shot changes"; if the
+  // model treats them as edit points it splits one continuous picture into several shots.
+  // With no labels (old cached data) skip the whole section — no empty words.
   {
     const CUT_TYPE_DESC = {
       flash: 'brightness pulse, the shot continues',
@@ -904,7 +965,7 @@ export function formatManifest(result, {
       dissolve: 'gradual blend, not a hard cut',
       motion: 'possibly camera motion rather than a cut',
     };
-    // 只列**有描述**的类型：unknown / null 没有对应文案，列出来只是噪音
+    // List only types **with descriptions**: unknown / null have no copy, listing them is just noise
     const typed = (result.cuts ?? []).filter((c) => c.type && c.type !== 'hardcut' && CUT_TYPE_DESC[c.type]);
     if (typed.length > 0) {
       const byType = {};
@@ -914,7 +975,7 @@ export function formatManifest(result, {
     }
   }
 
-  // 细扫过的窗口：镜头数才是可信的，必须说出来（粗扫看不见 0.35s 以下的刀）
+  // Windows re-scanned finely: only these shot counts are trustworthy, and that must be said (the coarse pass cannot see cuts under 0.35 s)
   if (result.refinedBursts?.length) {
     const r = result.refinedBursts
       .map((b) => `${tc(b.from)}-${tc(b.to)} ${b.fine} shots (coarse saw ${b.coarse})`)
@@ -922,24 +983,27 @@ export function formatManifest(result, {
     lines.push(`re-read at one-frame granularity: ${r} — these include cuts the coarse pass merged away.`);
   }
 
-  // 快剪爆发点：只给"密度"和"每格几刀"还不够——模型不知道"哪一段是连拍的"。
-  // 这一行把片段区间和镜头数直接说出来，并给出可执行的下一步。
+  // Fast-cut bursts: "density" plus "cuts per cell" is not enough — the model does not know
+  // which stretch is machine-gunned. This line names the spans and their shot counts directly,
+  // with an actionable next step.
   if (result.plan?.bursts?.length) {
     const top = [...result.plan.bursts].sort((a, b) => (b.shots ?? 0) - (a.shots ?? 0)).slice(0, 3);
     lines.push(`fast cuts: ${top.map((b) => `${tc(b.from)}-${tc(b.to)} (${b.shots} shots)`).join(', ')}` +
       ' — video_zoom({ from, to, maxFrames: 6, scanGap: 0.4 }) splits these into single shots.');
   }
 
-  // 切点不多时直接列出精确时间：条带只能读个 ±2~4 秒的大概，而这一行是 0.01 秒的准确值。
-  // 多于 24 个就不列（总览只需要知道"多密"，精确值留给 zoom）。
+  // With few cut points, list exact times: the strip reads only ±2-4 s, while this line is
+  // precise to 0.01 s.
+  // Above 24 they are not listed (the overview only needs "how dense"; exact values belong to
+  // zoom).
   const inWin = (result.cuts ?? []).filter((c) => c.t >= win.from && c.t <= win.to);
   if (inWin.length > 0 && inWin.length <= 24) {
-    // 非硬切的点就地打标：fl(flash) / wh(white) / bl(black) / ds(dissolve) / mo(motion)
+    // Tag non-hard cuts inline: fl(flash) / wh(white) / bl(black) / ds(dissolve) / mo(motion)
     const ABBR = { flash: 'fl', white: 'wh', black: 'bl', dissolve: 'ds', motion: 'mo' };
     const fmtCut = (c) => (c.type && ABBR[c.type] ? `${tc(c.t)}(${ABBR[c.type]})` : tc(c.t));
     lines.push(`cut points (${inWin.length}): ${inWin.map(fmtCut).join(', ')}`);
   }
-  // 声音事件只写"稀疏"的片子：口播片几十次起伏会把真正重要的信息淹掉
+  // Audio events print only for "sparse" videos: in talking-head footage dozens of level changes drown what actually matters
   if (result.audio?.events?.length && result.audio.events.length <= 20) {
     const list = [...result.audio.events]
       .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))
@@ -950,18 +1014,20 @@ export function formatManifest(result, {
       ' — the picture may be static here; the change is in the sound.');
   }
 
-  // ---- 文本索引压缩 ①：**跨格重复的句子只印一次**
+  // ---- text index compaction (1): sentences repeated across cells print only once
   //
-  // PV / 歌词向视频里一句词会横跨十几格，`alignCells` 把它原样塞进每一格。
-  // 实测 21 格 × 同一句歌词 = 2600 字，而信息量只有一行 —— 这段文字还会跟着整个会话
-  // 每一轮重发，是这张会话里"文字比图贵"的那一半。
+  // In PVs / lyric videos one line can span a dozen-plus cells; `alignCells` copies it verbatim
+  // into every cell. Measured: the same lyric across 21 cells = 2600 chars carrying one line of
+  // information — and this text is re-sent with the conversation every round, making it the
+  // "text costlier than images" half of the session.
   const textOf = new Map();
   for (const c of picked) {
     if (omitTranscript) { textOf.set(c.i, ''); continue; }
     textOf.set(c.i, speechOf(c, truncateAtSentence(c.text, maxCellChars), maxCellChars));
   }
-  // 归并的键**去掉句内时间码**：同一句词落在相邻两格时，两格里的 `[00:03.20]` `[00:07.30]`
-  // 本来就不同，带着时间码去比等于不去重。时间信息不会丢 —— 每格自己的时间范围就在行首。
+  // The merge key **strips in-line timecodes**: the same words landing in adjacent cells carry
+  // different `[00:03.20]` / `[00:07.30]`, and comparing with timecodes included means never
+  // deduplicating. No time information is lost — each cell's own range opens its line.
   const stripStamps = (t) => String(t).replace(/\[\d{2}:\d{2}\.\d{2}\]/g, '').replace(/\s+/g, ' ').trim();
   const groups = new Map();
   if (!omitTranscript) {
@@ -975,9 +1041,11 @@ export function formatManifest(result, {
       else groups.set(key, [c.i]);
     }
   }
-  // 抽出来值不值，按**估算的净省字数**判断，而不是"文本够不够长"：
-  //   省下 (n-1)×len，花掉 legend 一行（~24）+ 每个格子一个 `→ L1`（~5）。
-  // 一句 23 字的歌词重复 21 次净省 330 字；两句不同的 60 字台词各重复一次反而亏 —— 那种不抽。
+  // Whether extraction pays is judged by **estimated net chars saved**, not "is the text long
+  // enough":
+  //   save (n-1)×len, spend one legend line (~24) plus a `→ L1` pointer per cell (~5).
+  // A 23-char lyric repeated 21 times nets ~330 chars; two different 60-char lines each seen
+  // twice lose money — those stay inline.
   const SHARED_MIN_SAVING = 60;
   const sharedGain = (t, n) => (n - 1) * t.length - 5 * n - 24;
   const shared = [...groups.entries()]
@@ -989,25 +1057,26 @@ export function formatManifest(result, {
   for (const g of shared) for (const i of g.cells) sharedByCell.set(i, g.id);
 
   /**
-   * **重复但不够本抽 legend 的那几组**（issue #89 第 3 条）：后出现的那格写
-   * `→ same as cell 4`，不再把同一句话重印一遍。
+   * **Groups that repeat but do not pay for a legend entry** (issue #89, item 3): the later
+   * cell writes `→ same as cell 4` instead of reprinting the sentence.
    *
-   * 抽 legend 的成本是表头一行（~24）+ 每格一个 `→ L1`；一句 30 字的台词只落在
-   * 两格时这笔账算不过来（净亏），于是以前两格各印一次 —— 用户看到的是"同一句
-   * 话占了两遍 token"。指针不用表头，19 个字就够，所以短句重复也有得赚。
-   * 阈值取 24 字：更短的句子指针反而更长。
+   * A legend entry costs one header line (~24) plus a `→ L1` per cell; a 30-char line landing
+   * in just two cells loses on that math (net negative), so both used to print — the user paid
+   * tokens for the same sentence twice. Pointers skip the header: 19 chars suffice, so short
+   * repeats pay too.
+   * The threshold is 24 chars: shorter sentences make the pointer longer than the sentence.
    */
   const DUP_MIN_CHARS = 24;
   const dupOf = new Map();
   for (const [key, cells2] of groups) {
     if (cells2.length < 2 || key.length < DUP_MIN_CHARS) continue;
-    if (sharedByCell.has(cells2[0])) continue;            // 已经进 legend 了
+    if (sharedByCell.has(cells2[0])) continue;            // already in the legend
     const first = Math.min(...cells2);
-    if (first < lo || first > hi) continue;               // 首现在别的分页里，指针指不到
+    if (first < lo || first > hi) continue;               // its first cell sits outside this page, the pointer would dangle
     for (const i of cells2) if (i !== first) dupOf.set(i, first);
   }
 
-  // ---- 压缩 ②：整窗同一档位时，别在每个格子上重复同一个 k=
+  // ---- compaction (2): with one tier across the window, stop repeating the same k= on every cell
   const tierSet = new Set(picked.map((c) => c.tier).filter((t) => Number.isFinite(t)));
   const uniformTier = picked.length > 1 && tierSet.size === 1 ? [...tierSet][0] : null;
   if (shared.length > 0) {
@@ -1029,20 +1098,24 @@ export function formatManifest(result, {
   let used = lines.join('\n').length;
   let stoppedAt = null;
   for (const c of picked) {
-    // 可变网格没有"第几行第几列"这回事，只有"第几张图的第几格"。
+    // A variable grid has no "row x, column y" — only "cell n of image m".
     const where = result.sheets.length > 1 ? ` (image ${c.sheet})` : '';
     const text = textOf.get(c.i) ?? '';
     const ref = sharedByCell.get(c.i) ?? null;
-    // sharp 只留在 JSON 清单里：给模型一个 "479.7" 它无法判断好坏，纯占字符
-    // frame@ 只在 pick='sharp' 时给：mid 的取帧时刻就是格中点，模型自己能算，
-    // 而 sharp 是"3 个候选里选最锐的那个"，**推不出来** —— 少了它就等于暗示"画面在格首"。
+    // sharp stays in the JSON manifest only: handing the model "479.7" gives it no way to
+    // judge, pure character spend.
+    // frame@ prints only when pick='sharp': with mid the grab moment is by definition the cell
+    // midpoint, which the model can derive itself;
+    // sharp is "sharpest of 3 candidates", **not derivable** — omitting it implies the picture
+    // sits at the cell start.
     const showFrame = Number.isFinite(c.t_frame) && plan.pick !== 'mid';
-    // 档位写进每一格：同一张图上有的格子 800 宽、有的 100 宽，
-    // 不给 k 的话模型会以为所有格子一样清楚，然后拿 1/8 那张去描述细节。
-    // 全窗统一时不重复写（上面已经有一行），省下每格 11 个字符。
+    // The tier goes on every cell: on one image some cells are 800px wide, others 100px; without
+    // k the model assumes uniform sharpness and then describes detail off a 1/8 cell.
+    // When the window is uniform it is not repeated (the line above covers it), saving 11 chars
+    // per cell.
     const tierTag = c.tier === 0 ? '  k=free (size set by the packer)'
       : (Number.isFinite(c.tier) && uniformTier === null ? `  k=${c.tier} (1/${c.tier})` : '');
-    // 积分采样点：图上没编号，这里标一下，否则模型数格子会对不上（编号会跳号）
+    // Integral-sample points carry no number on the image; tag them here or cell counting misaligns (numbers skip)
     const markTag = c.via === 'mark' ? '  [integral]' : '';
     const head = `cell ${c.i}${where} = ${tc(c.t_start)}-${tc(c.t_end)}` +
       (showFrame ? ` frame@${tc(c.t_frame)}` : '') +
@@ -1060,7 +1133,7 @@ export function formatManifest(result, {
       `call again with cellRange: [${stoppedAt + 1}, ${hi}] and textOnly: true to read the rest]`);
   }
   if (result.transcript?.source === 'asr' && !omitTranscript) {
-    // OCR 真修过东西时这条泛泛的警告就多余了：具体修了哪句已经单独写了
+    // When OCR actually fixed something this generic warning is redundant: what was fixed is listed separately
     if (!(result.ocr?.status === 'applied' && result.ocr.fixed > 0)) {
       lines.push('transcript is ASR output (not a subtitle track): technical terms and names may be ' +
         'misheard — cross-check against on-screen text before quoting them.');
@@ -1082,21 +1155,26 @@ export function formatManifest(result, {
   }
   if (result.ocr) {
     if (result.ocr.status === 'applied') {
-      // 报告行要短：它每一格都在清单里占 token，而"修了几条"本来就是次要信息
+      // Keep the report line short: it sits in every manifest and spends tokens, while "how many
+      // were fixed" is secondary information anyway
       if (result.ocr.fixed > 0) {
-        // 措辞必须撑住"这是抽检"：不能让人读成"整片台词已核对"
+        // The wording must hold up "this is a spot check": it cannot read as "the whole film's
+        // transcript was verified"
         const basis = result.ocr.basedOn === 'low-res-copy' ? ` [from the ${result.ocr.copyHeight}p scan copy]` : '';
         lines.push(`on-screen subs: spot-checked ${result.ocr.checked} lines, corrected ${result.ocr.fixed}` +
           `${basis}: ${result.ocr.changes.map((c) => `${c.from.toFixed(1)}s "${c.was}"→"${c.now}"`).join(' · ')}`);
       } else {
-        // fixed=0 不能静默：否则“OCR 跑过但一条没改”和“根本没开 OCR”在清单里一模一样。
-        // 一行足够，且必须明确“没有一条达到替换门槛”，不能让人读成“已核对”。
+        // fixed=0 must not be silent: otherwise "OCR ran but changed nothing" and "OCR was never
+        // enabled" look identical in the manifest.
+        // One line is enough, and it must say plainly "none met the replace threshold" — never
+        // readable as "verified".
         lines.push(`on-screen subs: spot-checked ${result.ocr.checked} lines, ` +
           'none met the replace threshold (ASR text left unchanged)');
       }
     } else {
       const reason = String(result.ocr.reason ?? result.ocr.status);
-      // 环境问题 ≠ 片子没有字幕。分不清时模型会照着"这片没字幕"往下编（#39 的代价之一）。
+      // An environment problem is not "the film has no subtitles". When the distinction is unclear
+      // the model invents onward from "no subs in this film" (one of #39's costs).
       const setup = /^(bridge-|interpreter-|no-python)/.test(reason);
       lines.push(`on-screen subtitle correction skipped (${reason}) — ` +
         (setup ? 'the OCR bridge is unusable on this machine (setup problem, NOT a property of the video); ' : '') +
@@ -1105,15 +1183,17 @@ export function formatManifest(result, {
   }
   if (result.transcript?.source === 'asr-failed') {
     lines.push(`transcript unavailable: ${result.transcript.error ?? 'ASR call failed'}`);
-    lines.push('  → 告诉用户：听音服务连不上（装了但没启动，或地址/端口不对），'
-      + '不是这条片子没人说话 —— 起一下本机服务就好。');
+    lines.push('  → Tell the user: the ASR service is unreachable (installed but not running, or wrong host/port), '
+      + 'not that nobody speaks in this video — start the local service and it works.');
   }
   if (result.transcript?.source === 'subtitle-failed') {
     /**
-     * **抓站点字幕这一步自己坏了**，不是"这视频没字幕"，也不是"没配 ASR"（issue #86）。
+     * **The site-subtitle fetch itself broke** — not "this video has no subtitles", and not
+     * "no ASR configured" (issue #86).
      *
-     * 这两个动作对用户是完全相反的：一个去装/修 yt-dlp，一个去配听音服务。
-     * 以前它和 `no-key` 长得一模一样，只能靠猜。
+     * The two remedies are opposites for the user: one installs/fixes yt-dlp, the other
+     * configures the ASR service.
+     * It used to look identical to `no-key`; all one could do was guess.
      */
     const why = String(result.transcript.reason ?? 'failed');
     const detail = String(result.transcript.detail ?? '').trim();
@@ -1121,56 +1201,69 @@ export function formatManifest(result, {
       (detail ? `: ${detail.slice(0, 200)}` : '') +
       ' — this is NOT "the video has no subtitles" and NOT "no ASR key": the subtitle fetch itself broke.');
     lines.push(why === 'no-ytdlp'
-      ? '  → 告诉用户：这台机器上找不到 yt-dlp（读 B 站 CC 字幕要它）。装一个，或者把路径写进 '
-        + 'DSH_YTDLP_PATH / `~/.dsh/video.json`；也可以直接给 ASR 配一个本地服务，两条路都行。'
-      : '  → 告诉用户：yt-dlp 装了但这次执行失败了（常见是子进程写不进临时目录、或 cookie 文件读不了）。'
-        + '先看上面 detail 里的原文；临时可以让它用本地文件跑，或先把 ASR 配上。');
+      ? '  → Tell the user: yt-dlp is not installed on this machine (needed to read Bilibili CC subtitles). '
+        + 'Install it, or put the path in DSH_YTDLP_PATH / `~/.dsh/video.json`; alternatively configure a '
+        + 'local ASR service — either route works.'
+      : '  → Tell the user: yt-dlp is installed but this run failed (commonly a subprocess could not write '
+        + 'its temp dir, or the cookie file is unreadable). Check the raw error in detail above; as a '
+        + 'stopgap run from a local file, or configure ASR first.');
   }
   /**
-   * **站点字幕被拒**（issue #99）：B 站的 AI 字幕轨有竞态，会返回**别的视频**的字幕。
-   * 采用前用时长验过，判为不属于本片的一律不采用。
+   * **Site subtitles refused** (issue #99): Bilibili's AI subtitle track has a race and can
+   * return the subtitles of **a different video**.
+   * Duration is verified before adoption; anything judged foreign to this film is never used.
    *
-   * 这一档必须自己说话。它和"没字幕""ASR 坏了""没配 key"全都不同：其余几种让人去
-   * 修自己的环境，这一种是**站点给了错数据**，装什么都解决不了，只能换一路拿字。
+   * This case must speak for itself. It differs from "no subtitles", "ASR broken" and "missing
+   * key": those ask the user to fix their environment; this one is **the site serving wrong
+   * data** — nothing installed fixes it, the words must come via another route.
    */
   if (result.transcript?.siteSubtitleRejected) {
     lines.push(`transcript: ${result.transcript.siteSubtitleRejected} — REFUSED, not used.`);
     if (result.transcript.source === 'subtitle-mismatch') {
-      lines.push('  → 告诉用户：B 站这次给的字幕轨是**别的视频**的（站点侧的竞态，不是他能修的东西），'
-        + '已经拒绝采用，所以这一段没有台词。**这不等于片子没有对白** —— '
-        + '要看画面上烧死的字幕可以用 `video_subtitles`，或给 ASR 配一个本地服务。'
-        + '不要拿别处的台词硬凑，也不要说"这片子没人说话"。');
+      lines.push('  → Tell the user: the subtitle track Bilibili served this time belongs to **a different video** '
+        + '(a site-side race, nothing they can fix), and it was refused, so this window has no transcript. '
+        + '**That does not mean the video has no dialogue** — burned-in subtitles on screen can be read '
+        + 'with `video_subtitles`, or configure a local ASR service. Do not pad with dialogue from '
+        + 'elsewhere, and do not say "nobody speaks in this video".');
     } else {
-      lines.push(`  → 下面的台词来自 ${result.transcript.source === 'subtitle' ? '内嵌字幕轨' : 'ASR'}，`
-        + '不是站点那份；讲这条片子时以这里为准。');
+      lines.push(`  → The transcript below came from ${result.transcript.source === 'subtitle' ? 'the embedded subtitle track' : 'ASR'}, `
+        + 'not the site copy; treat it as authoritative for this film.');
     }
   }
   /**
-   * **站点字幕可疑但采用了**（#99 追评）：只有很少几句，或只覆盖了开头。
+   * **Site subtitles suspect but adopted** (#99 follow-up): only a few lines, or coverage stops
+   * after the opening.
    *
-   * 为什么不硬拒：覆盖率低有正当情形（只有片头有人说话、正片无对白），拒掉等于把真字幕
-   * 换成 ASR，还可能写出一句"这不是本片台词"的假话。但也不能静默 —— 模型得知道
-   * 这份台词**可能不全**，别把"这 5 句"当成整条片子说过的话。
+   * Why not refuse outright: low coverage has legitimate causes (only the intro has speech, the
+   * feature has no dialogue), and refusing would trade real subtitles for ASR — possibly writing
+   * a false "this is not this film's dialogue". But it cannot stay silent either — the model
+   * must know this transcript is **possibly incomplete** and not treat "these 5 lines" as
+   * everything said in the film.
    */
   if (result.transcript?.siteSubtitleSuspect) {
     lines.push(`transcript: ${result.transcript.siteSubtitleSuspect} — USED, but possibly incomplete.`);
-    lines.push('  → 告诉用户：B 站这条字幕轨只有很少几句（或者只到片子前半段），'
-      + '**可能不完整**；台词以清单里这几句为准，但别当作"这条片子从头到尾说过的话"，'
-      + '也别据此推断"后面没人说话"。要看画面上的硬字幕可以用 `video_subtitles`。');
+    lines.push('  → Tell the user: this Bilibili subtitle track holds only a few lines (or stops partway in), '
+      + '**possibly incomplete**; trust the lines listed here, but do not treat them as "everything said '
+      + 'in this film", and do not infer "nobody speaks later" from them. Burned-in subtitles on screen '
+      + 'can be read with `video_subtitles`.');
   }
   if (result.transcript?.source === 'no-key') {    lines.push(`transcript: NOT attempted — this ASR backend needs a key and none is configured, so ` +
       'nothing was listened to. This is neither "no dialogue" nor a subtitle-track failure. Set the key ' +
       '(docs/SETUP.zh.md), point baseUrl at a local service (no key needed), or pass transcriptFile / use ' +
       'a video with an embedded subtitle track.');
-    // **必须让用户听到这句话，而不是让模型自己消化。** 否则模型只会说"我听不到声音"，
-    // 用户以为插件坏了 —— 2026-11-01 评论区被问了十几遍的就是这件事。
-    // 三件事必须一次说清：①画面没问题，缺的只是台词；②免费路线到底是哪两条（历史上提示说
-    // sherpa-onnx、INSTALL 第 3 步却只写 FunASR，用户照着搜不到）；③cookie 那条路怎么落地。
-    lines.push('  → 先用一句中文告诉用户：**画面正常，只是没有台词** —— 这台机器没配听音（ASR），'
-      + '我只能看画面，没听声音。想让它有词，两条免费路线二选一（都不联网，约 15 分钟）：'
-      + 'sherpa-onnx（体积小、冷启动快）或 FunASR，两条的操作步骤都在 docs/INSTALL.zh.md 第 3 步；'
-      + '也可以给 B 站 cookie 让我直接读它的 CC 字幕（写进 ~/.dsh/video.json 的 cookies 字段，'
-      + '导出方式见 docs/CONFIG.zh.md §3，不需要装 ASR）。**不要**只说"我听不到"。');
+    // **The user must hear this sentence, not have the model digest it silently.** Otherwise the
+    // model just says "I can't hear anything" and users think the plugin is broken — exactly what
+    // filled the 2026-11-01 comment thread a dozen times over.
+    // Three things must be said at once: (1) the picture is fine, only the words are missing;
+    // (2) which two free routes exist (historically the hint named sherpa-onnx and INSTALL step 3
+    // only mentioned FunASR, which users could not find); (3) how the cookies route actually works.
+    lines.push('  → First tell the user, in one sentence of Chinese: **the picture is fine — only the transcript '
+      + 'is missing**. This machine has no ASR configured, so I can only see the picture, not hear it. '
+      + 'To give it words, pick one of two free routes (both offline, about 15 minutes): '
+      + 'sherpa-onnx (small, fast cold start) or FunASR — steps for both are in docs/INSTALL.zh.md step 3; '
+      + 'or hand over Bilibili cookies so I can read its CC subtitles directly (put them in the cookies '
+      + 'field of ~/.dsh/video.json; export steps in docs/CONFIG.zh.md §3, no ASR install needed). '
+      + '**Do not** just say "I cannot hear it".');
   }
   if (result.transcript?.source === 'asr-empty') {
     lines.push('transcript: ASR ran and found no speech here — treat this as a video with no dialogue ' +
@@ -1181,14 +1274,17 @@ export function formatManifest(result, {
       'Nothing was listened to; re-run without transcript:"off" (or pass transcriptFile) if you need the words.');
   }
   if (result.source?.audioMerged) {
-    // 分离流在我们这边合上了 —— 说一句，否则用户会以为是站点问题、或者以为"没声音"是常态
+    // The separate streams were merged locally — say so, or users blame the site or assume
+    // "no audio" is normal.
     lines.push('audio: the picture and sound arrived as two separate streams and were merged locally ' +
       '(no re-encoding) — nothing was lost. The audio strip and the transcript read from the merged file.');
   }
   if (result.transcript?.source === 'no-audio') {
-    // 区分"源本来没声音"和"这次下载的副本没声音" —— 后者能修（换成带 cookies 或本地文件）。
-    // 如果音频轨被留在单独的 m4a 里，真正的原因是合流没跑（ffmpeg 不在 yt-dlp 的搜索路径），
-    // 这时让用户换 cookies 只会白费一轮。
+    // Distinguish "the source never had audio" from "this downloaded copy has no audio" — the
+    // latter is fixable (retry with cookies or a local file).
+    // When the audio track was left in a separate m4a, the real cause is that merging never ran
+    // (ffmpeg not on yt-dlp's search path); telling the user to retry with cookies then wastes
+    // a round.
     lines.push(result.source?.audioMissing
       ? result.source.audioMissingReason === 'unmerged-dash'
         ? 'no audio in this copy: yt-dlp downloaded the DASH audio as a separate file instead of ' +
@@ -1198,12 +1294,16 @@ export function formatManifest(result, {
           'Pass cookies, or download locally, to get loudness and transcript.'
       : 'no audio track: the source material itself has no audio stream — this copy is intact, it is just '
         + 'silent. Nothing was missed and nothing failed.');
-    // 两种"没声音"的归因完全不同，用户最容易把它们混成"插件坏了"：
-    // 源本来没有音轨 → 无解；这份副本没音轨 → 我们能修。所以对用户也分开说。
+    // Two kinds of "no sound" have completely different causes, and users conflate both into
+    // "the plugin is broken":
+    // the source never had an audio track → unfixable; this copy lost it → we can fix. So they
+    // are worded separately for the user too.
     lines.push(result.source?.audioMissing
-      ? '  → 告诉用户：这条片子源站有声音，是**这次下载的副本**没带上音轨，能修（按上面那行做）。'
-      : '  → 告诉用户：这条片子**本身没有音轨**（不是插件没抓到声音），所以没有台词可引。');
-    // yt-dlp 自己的警告（"ffmpeg not found" 之类）比我们的推断更接近现场，缺音时一并给出
+      ? '  → Tell the user: this video does have sound at the source — **this downloaded copy** just came '
+        + 'back without an audio track; fixable (follow the line above).'
+      : '  → Tell the user: this video **has no audio track at all** (not a plugin miss), so there is '
+        + 'no transcript to quote.');
+    // yt-dlp's own warnings ("ffmpeg not found" etc.) sit closer to the scene than our inference; surface them alongside missing audio
     const warns = result.source?.audioWarnings;
     if (Array.isArray(warns) && warns.length > 0) {
       lines.push(`  yt-dlp said: ${warns.join(' | ')}`);
@@ -1212,11 +1312,15 @@ export function formatManifest(result, {
   lines.push(`total ${picked.length} of ${total} cells shown` +
     (hasSheets ? '; unlabeled cells are padding, not content.' : '.'));
   lines.push('</storyboard>');
-  // 追问时不必重新出图 —— 这张图就在上下文里，按格号引用即可（每省一次就是一张图的钱）。
-  // 两行共约 100 字符，换掉一次重读（一张图的钱）—— 只要追问一次就赚回来。
+  // Follow-up questions need no new image — it is already in context; cite by cell number
+  // (every saved re-read is one image's worth).
+  // Two lines ≈100 chars total, replacing one image re-read — pays for itself after a single
+  // follow-up.
   lines.push('sheet already in context: cite cells by number; video_zoom only for a narrower window.');
-  // 证据文件**只在真落盘时**才提（CLI / `saveStoryboards`）。插件走附件服务、不写盘，
-  // 以前这句是写死的 —— 模型照着去 temp 目录找，翻遍也找不到（issue #89）。
+  // The evidence file is mentioned **only when actually written to disk** (CLI /
+  // `saveStoryboards`). The plugin ships via the attachment service and writes nothing; this
+  // line used to be unconditional — models went hunting through temp dirs for a file that never
+  // existed (issue #89).
   if (result.evidencePath) {
     const name = String(result.evidencePath).split(/[\\/]/).pop();
     lines.push(`per-cell times for verification: ${name}`);

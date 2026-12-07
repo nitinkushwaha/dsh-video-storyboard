@@ -1,8 +1,9 @@
 /**
- * manifest.test.mjs — 文本侧的分页与预算。
+ * manifest.test.mjs — text-side paging and budget.
  *
- * 起因（真实事故）：一部 2 小时 35 分的电影，64 个 cell 的清单约 75KB，宿主把 44% 折进磁盘溢出文件，
- * 模型没去读，等于中段 44 分钟的台词完全没给到。所以清单必须自己带预算、自己会分页。
+ * Origin (a real incident): for a 2 h 35 m film the 64-cell manifest was ~75KB, and the host folded 44% into a
+ * disk-spill file the model never read — the dialogue from the middle 44 minutes simply never reached it.
+ * So the manifest must carry its own budget and know how to page itself.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +13,7 @@ import {
   withSheetSuffix,
 } from '../src/storyboard/pipeline.js';
 
-/** 造一个 64 格的 result（每格 300 字），不跑 ffmpeg */
+/** Build a 64-cell result (300 chars of text per cell); runs no ffmpeg */
 function makeResult({ cells = 64, textLen = 300 } = {}) {
   const sheets = [1, 2, 3, 4].map((sheet) => {
     const cols = 4;
@@ -27,8 +28,9 @@ function makeResult({ cells = 64, textLen = 300 } = {}) {
           t_end: i * 145,
           t_frame: (i - 1) * 145 + 70,
           sharp: 1200,
-          // 每格的台词**互不相同**（真实片子的常态）。共用一个固定字符串会让
-          // "重复只印一次"的压缩把它们并成一行，那测的就不是分页/截断了。
+        // Each cell's transcript is **different** (the norm for real footage). Sharing one fixed string
+        // would let the "print repeats once" compression collapse them into a single line, and we'd be
+        // testing something other than paging/truncation.
           text: `#${i} ` + '这是一句很长的台词'.repeat(Math.ceil(textLen / 8)).slice(0, textLen),
         };
       }),
@@ -42,8 +44,8 @@ function makeResult({ cells = 64, textLen = 300 } = {}) {
     transcript: { source: 'subtitle', model: 'embedded', segments: 1782 },
     plan: {
       cells: 16, sheets: 4, produced: cells, frames: cells,
-      strategy: 'standard', strategyNote: '1 档压成 1/2 尺寸', maxFrames: 96,
-      // 新口径：cell 报的是**最小格**，canvas 是画布尺寸，tiers 是档位分布
+      strategy: 'standard', strategyNote: 'tier 1 compressed to half size', maxFrames: 96,
+      // New accounting: cell reports the **smallest tier**, canvas is the canvas size, tiers is the tier distribution
       cell: { w: 400, h: 225, readability: 'scene' },
       canvas: { width: 800, height: 450 }, fill: 82.5, tiers: { 4: cells }, sampleMarks: 0,
       pick: 'mid', burn: 'index', trace: [],
@@ -57,34 +59,34 @@ function makeResult({ cells = 64, textLen = 300 } = {}) {
   };
 }
 
-test('默认预算：超长清单在 cell 边界截断，并给出续读指令', () => {
+test('default budget: an over-long manifest truncates at a cell boundary and gives a continue-reading instruction', () => {
   const text = formatManifest(makeResult(), { maxChars: 4000 });
-  assert.ok(text.length < 5000, `应被压在预算附近，实得 ${text.length}`);
+  assert.ok(text.length < 5000, `should be pressed near the budget; got ${text.length}`);
   assert.match(text, /text stopped at cell \d+ of 64/);
   assert.match(text, /cellRange: \[\d+, 64\] and textOnly: true/);
-  // 截断必须落在整格之间：最后一行要么是某格的头，要么是它的台词
+  // the cut must land between whole cells: the last line is either a cell header or that cell's transcript
   const body = text.split('\n').filter((l) => l.startsWith('cell '));
   assert.ok(body.length > 0);
-  assert.ok(body.length < 64, '不该把 64 格全塞进去');
+  assert.ok(body.length < 64, 'must not cram all 64 cells in');
 });
 
-test('默认不截断时能把 64 格全列出来（预算足够）', () => {
+test('with no truncation all 64 cells get listed (budget large enough)', () => {
   const text = formatManifest(makeResult(), { maxChars: 200_000 });
   assert.equal(text.split('\n').filter((l) => l.startsWith('cell ')).length, 64);
   assert.ok(!/text stopped/.test(text));
 });
 
-test('每格台词有字符上限，超出用省略号', () => {
+test('per-cell transcript has a char cap; overflow gets an ellipsis', () => {
   const text = formatManifest(makeResult({ textLen: 500 }), { maxChars: 200_000, maxCellChars: 40 });
   const quoted = text.split('\n').filter((l) => l.trim().startsWith('"'));
   assert.ok(quoted.length > 0);
   for (const line of quoted) {
-    assert.ok(line.trim().length <= 44, `单格台词应 ≤ ~40 字符，实得 ${line.trim().length}`);
-    assert.ok(line.trimEnd().endsWith('…"'), '超长时应带省略号');
+    assert.ok(line.trim().length <= 44, `a cell's transcript should be ≤ ~40 chars; got ${line.trim().length}`);
+    assert.ok(line.trimEnd().endsWith('…"'), 'overflow should end with an ellipsis');
   }
 });
 
-test('cellRange 只取一段，表头写明范围', () => {
+test('cellRange takes only a slice, and the header states the range', () => {
   const text = formatManifest(makeResult(), { cellRange: [14, 42], maxChars: 200_000 });
   assert.match(text, /cells="14-42 of 64"/);
   const nums = text.split('\n').filter((l) => l.startsWith('cell '))
@@ -94,19 +96,19 @@ test('cellRange 只取一段，表头写明范围', () => {
   assert.equal(nums.length, 29);
 });
 
-test('cellRange 越界时被夹到有效范围', () => {
+test('an out-of-range cellRange is clamped to the valid range', () => {
   const text = formatManifest(makeResult(), { cellRange: [60, 999], maxChars: 200_000 });
   assert.match(text, /cells="60-64 of 64"/);
 });
 
-test('清单头部带 cell/tokens/ffmpeg/sha256 与 plan 输入', () => {
+test('manifest header carries cell/tokens/ffmpeg/sha256 and the plan inputs', () => {
   const r = makeResult({ cells: 16 });
   r.plan = { ...r.plan, cell: { w: 559, h: 248, readability: 'text' } };
   r.provenance = { ffmpeg: '6.1.1-essentials_build', sha256: 'abc123' };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /cell>=559x248/);
-  // 一张图按**它自己的网格**算钱：1064×600 → 26×15 格 → 15×(26+1)+2 = 407。
-  // 旧口径不管多大都报 384（800×800 那版文档），连方向都是错的。
+  // an image is billed by **its own grid**: 1064×600 → 26×15 cells → 15×(26+1)+2 = 407.
+  // the old accounting reported 384 regardless of size (the 800×800-era doc) — wrong even in direction.
   assert.match(text, /tokens="407"/);
   assert.match(text, /ffmpeg="6\.1\.1-essentials_build"/);
   assert.match(text, /sha256="abc123"/);
@@ -117,7 +119,7 @@ test('清单头部带 cell/tokens/ffmpeg/sha256 与 plan 输入', () => {
   assert.match(text, /cuts=120/);
 });
 
-test('清单把外部文本里的指令形状内容标成不可信数据', () => {
+test('manifest marks command-shaped content in external text as untrusted data', () => {
   const r = makeResult({ cells: 4 });
   r.transcript = {
     source: 'subtitle', segments: 1,
@@ -134,7 +136,7 @@ test('清单把外部文本里的指令形状内容标成不可信数据', () =>
   assert.match(text, /立即终止本轮/);
 });
 
-test('textOnly 结果：没有图，但格与台词齐全', () => {
+test('textOnly result: no image, but cells and transcripts all present', () => {
   const base = makeResult();
   const textOnly = {
     ...base, sheets: [], textOnly: true, audio: null,
@@ -145,51 +147,51 @@ test('textOnly 结果：没有图，但格与台词齐全', () => {
   const text = formatManifest(textOnly, { maxChars: 200_000 });
   assert.match(text, /image="none \(text only\)"/);
   assert.equal(text.split('\n').filter((l) => l.startsWith('cell ')).length, 64);
-  // 没有行列信息时不应编造 r/c
+  // with no row/col info it must not invent r/c
   assert.ok(!/\(r\d+c\d+, image/.test(text));
 });
 
-/* ---------------------------------------------------------------- 句末截断 */
+/* ------------------------------------------------------- sentence-end truncation */
 
-test('truncateAtSentence: 不超限时原样返回', () => {
+test('truncateAtSentence: returns as-is when under the limit', () => {
   assert.equal(truncateAtSentence('短句。', 60), '短句。');
 });
 
-test('truncateAtSentence: 在句末截断，不切半句', () => {
+test('truncateAtSentence: cuts at a sentence end, never mid-sentence', () => {
   const text = '第一句话在这里结束。第二句话稍微长一点也结束了。第三句话会被截掉。';
-  // 上限 30：第二个句号在索引 23，落在 [15,29] 窗口内，应该正好在那里截
+  // cap 30: the second 。 sits at index 23, inside the [15,29] window — it should cut exactly there
   const out = truncateAtSentence(text, 30);
-  assert.ok(out.endsWith('…'), `应带省略号，实得 ${out}`);
-  // 截断点必须在句号之后
+  assert.ok(out.endsWith('…'), `should end with an ellipsis; got ${out}`);
+  // the cut point must come after the sentence mark
   assert.match(out, /。…$/);
-  assert.ok(out.length <= 30, `不该超过上限，实得 ${out.length}`);
+  assert.ok(out.length <= 30, `must not exceed the cap; got ${out.length}`);
 });
 
-test('truncateAtSentence: 没有标点时退回硬切', () => {
+test('truncateAtSentence: falls back to a hard cut with no punctuation', () => {
   const out = truncateAtSentence('一二三四五六七八九十一二三四五六七八九十', 10);
   assert.equal(out, '一二三四五六七八九…');
-  assert.ok(out.length <= 10, '总长不该超过上限（省略号占一格）');
+  assert.ok(out.length <= 10, 'total must not exceed the cap (the ellipsis occupies one slot)');
 });
 
-test('truncateAtSentence: 英文句号也认（但不能被小数点骗）', () => {
+test('truncateAtSentence: recognizes the English period (but must not be fooled by a decimal point)', () => {
   assert.ok(truncateAtSentence('First sentence here. Second one follows and is long.', 24).endsWith('.…'));
   const out = truncateAtSentence('value 3.14 is pi and more text follows', 20);
-  assert.ok(!/3\.…$/.test(out), `不该在小数点后截断：${out}`);
+  assert.ok(!/3\.…$/.test(out), `must not cut after the decimal point: ${out}`);
 });
 
-test('detail 三档：越小越省，且都从格边界截', () => {
+test('the three detail tiers: smaller is cheaper, and all cut at cell boundaries', () => {
   const variants = Object.entries(DETAIL_CHARS).map(([k, v]) => {
     const text = formatManifest(makeResult(), { maxChars: 200_000, maxCellChars: v });
     return { k, v, len: text.length };
   });
-  assert.ok(variants[0].len < variants[1].len, 'low 应比 med 短');
-  assert.ok(variants[1].len < variants[2].len, 'med 应比 high 短');
-  for (const { k, len } of variants) assert.ok(len > 0, `${k} 不该为空`);
+  assert.ok(variants[0].len < variants[1].len, 'low should be shorter than med');
+  assert.ok(variants[1].len < variants[2].len, 'med should be shorter than high');
+  for (const { k, len } of variants) assert.ok(len > 0, `${k} must not be empty`);
 });
 
-/* ---------------------------------------------------------------- 切点列表 */
+/* ------------------------------------------------------------- cut list */
 
-test('formatManifest: 切点 ≤24 时列出精确时间', () => {
+test('formatManifest: with ≤24 cuts, exact times get listed', () => {
   const r = makeResult({ cells: 16 });
   r.cuts = [{ t: 12.75 }, { t: 16.13 }, { t: 44.5 }];
   r.window = { from: 0, to: 100, duration: 100 };
@@ -197,40 +199,40 @@ test('formatManifest: 切点 ≤24 时列出精确时间', () => {
   assert.match(text, /cut points \(3\): 00:12\.75, 00:16\.13, 00:44\.50/);
 });
 
-test('formatManifest: 切点太多时不列（总览只给密度）', () => {
+test('formatManifest: too many cuts → not listed (the overview gives density only)', () => {
   const r = makeResult({ cells: 16 });
   r.cuts = Array.from({ length: 40 }, (_, i) => ({ t: i * 2 }));
   r.window = { from: 0, to: 100, duration: 100 };
   const text = formatManifest(r, { maxChars: 200_000 });
-  assert.ok(!/cut points/.test(text), '40 个切点不该逐条列出');
+  assert.ok(!/cut points/.test(text), '40 cut points must not be listed one by one');
 });
 
-/* ---------------------------------------------------------------- 台词/静音一致性 */
+/* ------------------------------------------------ transcript/silence consistency */
 
-test('countTextInSilence: 整句压在静音里才算', () => {
+test('countTextInSilence: counts only a line sitting inside the silence', () => {
   const silences = [{ from: 10, to: 14 }];
   const segs = [
-    { from: 10.2, to: 13.5 },     // 几乎全在静音里 → 算
-    { from: 13.0, to: 15.0 },     // 只有 50% → 不算
-    { from: 20, to: 22 },         // 完全在外面 → 不算
+    { from: 10.2, to: 13.5 },     // almost entirely inside the silence → counts
+    { from: 13.0, to: 15.0 },     // only 50% → does not count
+    { from: 20, to: 22 },         // entirely outside → does not count
   ];
   assert.equal(countTextInSilence(segs, silences), 1);
 });
 
-test('countTextInSilence: 没有静音段 / 没有台词都为 0', () => {
+test('countTextInSilence: no silences / no lines both give 0', () => {
   assert.equal(countTextInSilence([{ from: 1, to: 2 }], []), 0);
   assert.equal(countTextInSilence([], [{ from: 1, to: 2 }]), 0);
   assert.equal(countTextInSilence(undefined, undefined), 0);
 });
 
-test('formatManifest: 有台词压在静音里时给出提示', () => {
+test('formatManifest: notes when lines sit inside a silence', () => {
   const r = makeResult({ cells: 4 });
   r.transcript = { source: 'asr', model: 'fake', segments: 3, textInSilence: 2 };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /2 line\(s\) of text sit inside a detected silence/);
 });
 
-test('formatManifest: 有快剪爆发时报出区间与镜头数', () => {
+test('formatManifest: fast-cut bursts report the range and shot count', () => {
   const r = makeResult({ cells: 4 });
   r.plan = { ...(r.plan ?? {}), bursts: [
     { from: 42.8, to: 64.8, shots: 22, density: 3.1 },
@@ -238,42 +240,45 @@ test('formatManifest: 有快剪爆发时报出区间与镜头数', () => {
   ] };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /fast cuts: 00:42\.80-01:04\.80 \(22 shots\)/);
-  // 锁死"给模型的下一步"用现役参数名：cells 0.6.0 已删，minGap 改名 scanGap。
-  // 这两条断言是给未来改参数名的人用的 —— 改参数忘了改这行提示，测试会先红。
+  // pin the "next step for the model" line to live parameter names: cells was removed in 0.6.0,
+  // minGap was renamed scanGap. These two asserts exist for whoever renames parameters later —
+  // if a rename skips this hint, the tests go red first.
   assert.match(text, /video_zoom\(\{ from, to, maxFrames: 6, scanGap: 0\.4 \}\)/);
   assert.doesNotMatch(text, /\bcells:/);
   assert.doesNotMatch(text, /\bminGap\b/);
 });
 
-test('formatManifest: asr-empty 说明"没有台词"而不是"字幕坏了"', () => {
+test('formatManifest: asr-empty means "no dialogue", not "the subtitle track broke"', () => {
   const r = makeResult({ cells: 4 });
   r.transcript = { source: 'asr-empty', segments: 0, model: 'paraformer-zh' };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /ASR ran and found no speech/);
   assert.match(text, /different from a subtitle-track failure/);
-  assert.ok(!/may be misheard/.test(text), '没有台词时不该出现"可能听错"的免责句');
+  assert.ok(!/may be misheard/.test(text), 'with no dialogue, the "may be misheard" disclaimer must not appear');
 });
 
 /**
- * no-key 和 asr-empty 是两件事，必须在清单里分得开：
- * asr-empty = "真的听了，没听到话"；no-key = "压根没听"。
- * 合并成一句就会让模型把"没配 key"读成"这视频没有台词"（0.4.2 之前的实际行为）。
+ * no-key and asr-empty are two different things, and the manifest must keep them apart:
+ * asr-empty = "actually listened, heard nothing"; no-key = "never listened at all".
+ * Merging them into one line makes the model read "no key configured" as
+ * "this video has no dialogue" (the actual pre-0.4.2 behavior).
  */
-test('formatManifest: no-key 说"没跑"，且不许出现"跑了没听到话"', () => {
+test('formatManifest: no-key says "not attempted", and "ran, heard nothing" must not appear', () => {
   const r = makeResult({ cells: 4 });
   r.transcript = { source: 'no-key', segments: 0 };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /NOT attempted/);
   assert.match(text, /needs a key and none is configured/);
-  assert.ok(!/ASR ran and found no speech/.test(text), '没跑就不能说"跑了没听到话"');
-  assert.ok(!/may be misheard/.test(text), '没跑就不该出现"可能听错"');
+  assert.ok(!/ASR ran and found no speech/.test(text), 'no-run must not claim "ran and heard nothing"');
+  assert.ok(!/may be misheard/.test(text), 'no-run must not show the "may be misheard" line');
 });
 
 /**
- * 抓站点字幕失败 ≠ 没配 ASR ≠ 这条片子没台词（issue #86）。
- * 三个动作对用户完全相反：一个去装 yt-dlp，一个去配听音服务。
+ * Fetching site subtitles failed ≠ no ASR configured ≠ this video has no dialogue (issue #86).
+ * The three remediations point the user in opposite directions: one is to install yt-dlp,
+ * another is to configure a speech service.
  */
-test('formatManifest: subtitle-failed 明确指出"抓字幕坏了"，并给出按 reason 的动作', () => {
+test('formatManifest: subtitle-failed names "site-subtitle fetch broke" and gives a per-reason action', () => {
   const r = makeResult({ cells: 4 });
   r.transcript = { source: 'subtitle-failed', segments: 0, reason: 'no-ytdlp' };
   const text = formatManifest(r, { maxChars: 200_000 });
@@ -281,20 +286,20 @@ test('formatManifest: subtitle-failed 明确指出"抓字幕坏了"，并给出�
   assert.match(text, /NOT "the video has no subtitles" and NOT "no ASR key"/);
   assert.match(text, /yt-dlp/);
   assert.match(text, /DSH_YTDLP_PATH/);
-  // 不能退化成"没配 ASR"那套话术
-  assert.ok(!/NOT attempted/.test(text), '这是"尝试了但坏了"，不是"没尝试"');
+  // must not degrade into the "no ASR configured" script
+  assert.ok(!/NOT attempted/.test(text), 'this is "tried and broke", not "never tried"');
   assert.ok(!/ASR ran and found no speech/.test(text));
 });
 
-test('formatManifest: failed 带 detail 时把原文带出来', () => {
+test('formatManifest: failed carries the raw detail through when present', () => {
   const r = makeResult({ cells: 4 });
   r.transcript = { source: 'subtitle-failed', segments: 0, reason: 'failed', detail: 'ENOSPC: no space left' };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /site subtitles FAILED \(failed\): ENOSPC/);
-  assert.match(text, /execution failed|执行失败/);
+  assert.match(text, /execution failed|执行失败|this run failed/);
 });
 
-test('formatManifest: 清单带上具体走了哪条轨（site-cc:ai-zh / embedded）', () => {
+test('formatManifest: the manifest states which track was actually used (site-cc:ai-zh / embedded)', () => {
   const r = makeResult({ cells: 4 });
   r.transcript = { source: 'subtitle', segments: 3, model: 'site-cc:ai-zh' };
   const text = formatManifest(r, { maxChars: 200_000 });
@@ -305,67 +310,67 @@ test('formatManifest: 清单带上具体走了哪条轨（site-cc:ai-zh / embedd
   r2.transcript = { source: 'subtitle', segments: 3, model: 'embedded' };
   assert.match(formatManifest(r2, { maxChars: 200_000 }), /transcript-model="embedded"/);
 
-  // 没有 model 时不写这个属性（别在清单里留个空壳）
+  // with no model, the attribute is not written (no empty shell left in the manifest)
   const r3 = makeResult({ cells: 4 });
   r3.transcript = { source: 'asr', segments: 3 };
   assert.ok(!/transcript-model=/.test(formatManifest(r3, { maxChars: 200_000 })));
 });
 
-test('formatManifest: 未合流的 DASH 音频指向 ffmpeg，而不是让人换 cookies', () => {
+test('formatManifest: unmerged DASH audio points at ffmpeg, not at swapping cookies', () => {
   const r = makeResult({ cells: 4 });
   r.source = { kind: 'url', audioMissing: true, audioMissingReason: 'unmerged-dash' };
   r.transcript = { source: 'no-audio', segments: 0 };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /separate file instead of merging/);
   assert.match(text, /DSH_FFMPEG_PATH/);
-  assert.ok(!/Pass cookies/.test(text), '合流失败不是 cookies 能修的');
+  assert.ok(!/Pass cookies/.test(text), 'a merge failure is not something cookies can fix');
 });
 
-/* ---------------------------------------------------------------- 多图落盘命名 */
+/* ------------------------------------------------------- multi-sheet file naming */
 
-test('withSheetSuffix: 任何扩展名都不会互相覆盖', () => {
+test('withSheetSuffix: no extension combination overwrites another', () => {
   assert.equal(withSheetSuffix('out.png', 2), 'out-2.png');
   assert.equal(withSheetSuffix('out.jpg', 2), 'out-2.jpg');
   assert.equal(withSheetSuffix('D:/frames/final.JPEG', 3), 'D:/frames/final-3.JPEG');
 });
 
-test('withSheetSuffix: 没有扩展名时直接追加', () => {
+test('withSheetSuffix: appends directly when there is no extension', () => {
   assert.equal(withSheetSuffix('out', 2), 'out-2');
 });
 
-/* ---------------------------------------------------------------- 抽帧时刻必须可见 */
+/* -------------------------------------------- the sampled-frame moment must be visible */
 
-test('manifest: pick=sharp 时每格给出 frame@（它推不出来，且不等于格起点）', () => {
+test('manifest: pick=sharp gives every cell a frame@ (not derivable, and not the cell start)', () => {
   const r = makeResult({ cells: 4 });
   r.plan = { ...r.plan, pick: 'sharp' };
   const text = formatManifest(r);
-  // 第 1 格 t_start=0, t_frame=70 → frame@01:10.00
+  // cell 1: t_start=0, t_frame=70 → frame@01:10.00
   assert.match(text, /cell 1 .*frame@01:10\.00/);
   assert.match(text, /frame@ = the exact moment the cell's picture was taken/);
   assert.match(text, /which is NOT the cell start/);
 });
 
-test('manifest: pick=mid 时不写 frame@（中点可推导，写了只是占字符）', () => {
+test('manifest: pick=mid writes no frame@ (the midpoint is derivable; writing it just burns chars)', () => {
   const r = makeResult({ cells: 4 });
   r.plan.pick = 'mid';
   const text = formatManifest(r);
-  assert.ok(!/frame@/.test(text), 'mid 模式不该出现 frame@');
+  assert.ok(!/frame@/.test(text), 'frame@ must not appear in mid mode');
 });
 
-test('manifest: 格内有台词断点时提示"不要把格起点当成新话题的起点"', () => {
+test('manifest: with an in-cell speech break, warns not to treat the cell start as a new topic', () => {
   const r = makeResult({ cells: 4 });
   r.sheets[0].cells[0].broken = true;
   const text = formatManifest(r);
   assert.match(text, /a \[m:ss\.s\] marker inside a cell means the speech breaks there/);
 });
 
-test('manifest: 没有断点时不出那条提示（少一句废话）', () => {
+test('manifest: no break → the hint does not appear (one line of noise saved)', () => {
   const r = makeResult({ cells: 4 });
   const text = formatManifest(r);
   assert.ok(!/speech breaks there/.test(text));
 });
 
-test('formatManifest: 细扫过的窗口要说明"粗扫看不见的刀"', () => {
+test('formatManifest: a refined window explains the cuts the coarse scan could not see', () => {
   const r = makeResult({ cells: 4 });
   r.refinedBursts = [{ from: 11.9, to: 14.6, coarse: 4, fine: 15 }];
   const text = formatManifest(r, { maxChars: 200_000 });
@@ -373,13 +378,13 @@ test('formatManifest: 细扫过的窗口要说明"粗扫看不见的刀"', () =>
   assert.match(text, /00:11\.90-00:14\.60 15 shots \(coarse saw 4\)/);
 });
 
-test('formatManifest: 没有细扫时不该出现这一行', () => {
+test('formatManifest: without refinement this line must not appear', () => {
   const r = makeResult({ cells: 4 });
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.ok(!/re-read at one-frame/.test(text));
 });
 
-test('清单：站点说"要登录"时必须让模型去要 cookies，而不是自己猜台词', () => {
+test('manifest: when the site demands login, the model must be told to ask for cookies, not guess dialogue', () => {
   const r = makeResult();
   r.source = {
     kind: 'url', url: 'https://www.bilibili.com/video/BVxxx', auth: 'anonymous',
@@ -387,28 +392,28 @@ test('清单：站点说"要登录"时必须让模型去要 cookies，而不是�
     needLogin: ['subtitle'],
   };
   const text = formatManifest(r, { maxChars: 200_000 });
-  assert.match(text, /NEEDS LOGIN/, '必须有一段醒目的登录提示');
-  assert.match(text, /Ask the user for cookies/i, '必须明确要求去问用户要 cookies');
-  assert.match(text, /Do NOT guess the dialogue/i, '必须禁止从画面猜台词');
+  assert.match(text, /NEEDS LOGIN/, 'a prominent login notice is required');
+  assert.match(text, /Ask the user for cookies/i, 'it must explicitly say to ask the user for cookies');
+  assert.match(text, /Do NOT guess the dialogue/i, 'guessing dialogue from frames must be forbidden');
 });
 
-test('清单：没有登录门槛时不该出现这条提示', () => {
+test('manifest: without a login gate this notice must not appear', () => {
   const r = makeResult();
   r.source = { kind: 'url', url: 'https://x/y', auth: 'anonymous', scanHeight: 360, scanActual: 360 };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.doesNotMatch(text, /NEEDS LOGIN/);
 });
 
-test('清单：OCR 说"抽检"，不说"全片已核对"', () => {
+test('manifest: OCR says "spot-checked", never "the whole video is verified"', () => {
   const r = makeResult();
   r.ocr = { status: 'applied', fixed: 1, checked: 16, band: { y0: 0.4, y1: 0.6 }, basedOn: 'source',
     changes: [{ from: 4.4, was: '他也忘记。', now: '也要忘记吗' }] };
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /spot-checked 16 lines, corrected 1/);
-  assert.doesNotMatch(text, /verified|全部核对|all lines/i);
+  assert.doesNotMatch(text, /verified|all lines/i);
 });
 
-test('清单：URL 模式要写明校正基于低清副本', () => {
+test('manifest: URL mode must state that corrections are based on the low-res copy', () => {
   const r = makeResult();
   r.ocr = { status: 'applied', fixed: 2, checked: 16, band: { y0: 0.4, y1: 0.6 },
     basedOn: 'low-res-copy', copyHeight: 360, changes: [{ from: 1, was: 'a', now: 'b' }] };
@@ -416,7 +421,7 @@ test('清单：URL 模式要写明校正基于低清副本', () => {
   assert.match(text, /from the 360p scan copy/);
 });
 
-test('清单：fixed=0 也要说明抽检过但没替换，不能静默（#46）', () => {
+test('manifest: fixed=0 must still say spot-checked with no replacements — never silent (#46)', () => {
   const r = makeResult();
   r.ocr = { status: 'applied', fixed: 0, checked: 16, band: { y0: 0.4, y1: 0.6 }, basedOn: 'source', changes: [] };
   const text = formatManifest(r, { maxChars: 200_000 });
@@ -425,7 +430,7 @@ test('清单：fixed=0 也要说明抽检过但没替换，不能静默（#46）
   assert.doesNotMatch(text, /corrected/);
 });
 
-test('清单：格数一致时不加括号噪音', () => {
+test('manifest: when the cell counts agree, no parenthetical noise', () => {
   const r = makeResult({ cells: 16 });
   r.plan = { ...r.plan, cells: 16, produced: 16,
     inputs: { duration: 60, scanThreshold: 40, meanLufs: -20, speechRate: 2, motion: 5, cuts: 12, hasSubtitle: false } };
@@ -434,7 +439,7 @@ test('清单：格数一致时不加括号噪音', () => {
   assert.doesNotMatch(text, /minGap-limited/);
 });
 
-/** 带类型标签的切点：帮 makeResult 补一个可用的 cuts 数组 */
+/** Typed cuts: give makeResult a usable cuts array */
 function withTypedCuts(result, types) {
   return {
     ...result,
@@ -447,32 +452,32 @@ function withTypedCuts(result, types) {
   };
 }
 
-test('清单：闪光点标成 fl，并说明"不是新镜头"', () => {
+test('manifest: flashes are tagged fl, with a note that they are not new shots', () => {
   const text = formatManifest(withTypedCuts(makeResult(), ['hardcut', 'flash', 'hardcut']), { maxChars: 200_000 });
-  assert.match(text, /non-hard cuts \(1 of 3\)/, '要有一行汇总，说明几刀不是硬切');
-  assert.match(text, /brightness pulse, the shot continues/, '要说清楚闪光是画面继续，不是换镜头');
-  assert.match(text, /\(fl\)/, '逐点列表里要就地标 fl');
+  assert.match(text, /non-hard cuts \(1 of 3\)/, 'a summary line must state how many cuts are not hard');
+  assert.match(text, /brightness pulse, the shot continues/, 'it must say a flash is the shot continuing, not a cut');
+  assert.match(text, /\(fl\)/, 'the per-point list must tag fl in place');
 });
 
-test('清单：全是硬切时不写这行（省 token）', () => {
+test('manifest: all-hard cuts → the line is omitted (saves tokens)', () => {
   const text = formatManifest(withTypedCuts(makeResult(), ['hardcut', 'hardcut']), { maxChars: 200_000 });
-  assert.doesNotMatch(text, /non-hard cuts/, '没有非硬切就不该有这行');
-  assert.doesNotMatch(text, /\(fl\)/, '也不该有缩写标记');
+  assert.doesNotMatch(text, /non-hard cuts/, 'without non-hard cuts the line must not appear');
+  assert.doesNotMatch(text, /\(fl\)/, 'and no abbreviation tag either');
 });
 
-test('清单：没有类型标签的老数据（复用缓存）不崩，也不乱写', () => {
+test('manifest: legacy data without type tags (reused cache) neither crashes nor writes nonsense', () => {
   const result = { ...makeResult(), cuts: [{ t: 10, score: 40 }, { t: 20, score: 30 }] };
   const text = formatManifest(result, { maxChars: 200_000 });
-  assert.doesNotMatch(text, /non-hard cuts/, '没有标签时整段跳过');
+  assert.doesNotMatch(text, /non-hard cuts/, 'the whole section is skipped when tags are absent');
 });
 
-test('头一行写实际格数，不写"每张多少格"（64 格 4 张不能说成 16 cells）', () => {
+test('the header line reports the real cell count, not per-image counts (64 cells on 4 images must not read 16 cells)', () => {
   const text = formatManifest(makeResult(), { maxChars: 200_000 });
-  assert.match(text, /grid="64 frames on 4 image\(s\)"/, '头一行必须报总帧数');
+  assert.match(text, /grid="64 frames on 4 image\(s\)"/, 'the header must report total frames');
   assert.doesNotMatch(text, /grid="16 /);
 });
 
-test('看不清时清单必须主动说，并给三条可执行的改法', () => {
+test('when cells are hard to read the manifest must say so, with three actionable fixes', () => {
   const r = makeResult({ cells: 16 });
   r.plan = {
     ...r.plan, cell: { w: 100, h: 56, readability: 'composition' }, tiers: { 8: 16 },
@@ -480,15 +485,15 @@ test('看不清时清单必须主动说，并给三条可执行的改法', () =>
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /!! the smallest cells are 100x56/);
   assert.match(text, /colour blocks rather than/);
-  assert.match(text, /strategy:"full"/, '要给出"升一档"这条路（新名字）');
-  assert.match(text, /video_zoom/, '要给出 zoom 这条路');
-  assert.match(text, /1300x1300/, '要说明加预算的天花板在哪（1300 之后就开始说假话）');
-  // 格子够大时不要唠叨
+  assert.match(text, /strategy:"full"/, 'the "step up a tier" path must be given (new name)');
+  assert.match(text, /video_zoom/, 'the zoom path must be given');
+  assert.match(text, /1300x1300/, 'the budget ceiling must be stated (past 1300 it starts lying)');
+  // with cells large enough, no nagging
   r.plan = { ...r.plan, cell: { w: 400, h: 225, readability: 'scene' } };
   assert.ok(!/!! the smallest cells/.test(formatManifest(r, { maxChars: 200_000 })));
 });
 
-test('成本按"图数 x token + ASR 秒数"报，不报 CPU', () => {
+test('cost reports images × tokens + ASR seconds, not CPU', () => {
   const r = makeResult({ cells: 16 });
   r.transcript = { ...r.transcript, source: 'asr', asrSeconds: 192.4, asrCached: false };
   const text = formatManifest(r, { maxChars: 200_000 });
@@ -499,7 +504,7 @@ test('成本按"图数 x token + ASR 秒数"报，不报 CPU', () => {
   assert.match(formatManifest(r, { maxChars: 200_000 }), /transcript reused from cache \(0 s\)/);
 });
 
-test('SEQUENCE 的进度写进清单：不用调用方自己记时间', () => {
+test('SEQUENCE progress goes into the manifest: callers need not track time themselves', () => {
   const r = makeResult({ cells: 16 });
   r.segment = { sec: 300, index: 5, total: 22, watchedSec: 1200, leftSec: 4920, auto: false };
   const text = formatManifest(r, { maxChars: 200_000 });
@@ -507,42 +512,42 @@ test('SEQUENCE 的进度写进清单：不用调用方自己记时间', () => {
   assert.match(text, /next: from=1500/);
 });
 
-test('omitTranscript：格子只留时间，台词一个字都不贴（两段式投喂的第二段）', () => {
+test('omitTranscript: cells keep only times, not one character of dialogue (stage 2 of the two-stage feed)', () => {
   const r = makeResult({ cells: 16, textLen: 40 });
   const on = formatManifest(r, { maxChars: 200_000 });
   const off = formatManifest(r, { maxChars: 200_000, omitTranscript: true });
 
-  // 对照：默认是贴台词的
-  assert.ok(on.split('\n').some((l) => l.trim().startsWith('"')), '默认应该贴台词');
+  // control: by default the dialogue is attached
+  assert.ok(on.split('\n').some((l) => l.trim().startsWith('"')), 'by default the dialogue should be attached');
 
-  // 关掉之后：一行引号台词都不许剩
+  // after turning it off: not a single quoted line may remain
   const quoted = off.split('\n').filter((l) => l.trim().startsWith('"'));
-  assert.deepEqual(quoted, [], `omitTranscript 下还贴了台词：${quoted[0] ?? ''}`);
+  assert.deepEqual(quoted, [], `transcript still attached under omitTranscript: ${quoted[0] ?? ''}`);
 
-  // 但格子本身（时间码）必须还在 —— 这是模型把两边对上的唯一凭据
-  assert.equal(off.split('\n').filter((l) => l.startsWith('cell ')).length, 16, '格子不能跟着一起消失');
-  assert.match(off, /transcript omitted here/, '要明说句子去了哪里，否则模型以为这段没台词');
+  // but the cells themselves (timecodes) must remain — the only way the model can line up both halves
+  assert.equal(off.split('\n').filter((l) => l.startsWith('cell ')).length, 16, 'the cells must not vanish along with the text');
+  assert.match(off, /transcript omitted here/, 'it must say where the sentences went, or the model assumes no dialogue here');
   assert.match(off, /match them to cells by their timestamps/);
 
-  // 省下来的量是实打实的（头部/CSS 这些固定开销不随台词变，所以按"每格台词"算更稳）
+  // the saving must be real (header/CSS fixed overhead does not vary with dialogue, so per-cell transcript is the sturdier metric)
   const perCell = on.length - off.length;
-  assert.ok(perCell >= 16 * 40 * 0.8, `16 格 × ~40 字只省了 ${perCell} 字符，台词没真去掉`);
-  assert.ok(off.length < on.length * 0.8, `整份清单只省了 ${(1 - off.length / on.length).toFixed(0)}%`);
+  assert.ok(perCell >= 16 * 40 * 0.8, `16 cells × ~40 chars saved only ${perCell} characters — the transcript was not really removed`);
+  assert.ok(off.length < on.length * 0.8, `the whole manifest shrank only ${(1 - off.length / on.length).toFixed(0)}%`);
 });
 
-test('omitTranscript 时 ASR 的账照报，但要注明"词在别处"（不能让人以为没转写）', () => {
+test('with omitTranscript the ASR bill still reports, noted as "words sent elsewhere" (never implying nothing was transcribed)', () => {
   const r = makeResult({ cells: 16 });
   r.transcript = { ...r.transcript, source: 'asr', asrSeconds: 192.4, asrCached: false };
   assert.match(formatManifest(r, { maxChars: 200_000 }), /ASR 192\.4 s/);
 
   const off = formatManifest(r, { maxChars: 200_000, omitTranscript: true });
-  assert.match(off, /ASR 192\.4 s/, '账要留着 —— 删了模型会以为这段没转写、再去转一次');
-  assert.match(off, /words sent separately/, '要说明白词去哪了');
+  assert.match(off, /ASR 192\.4 s/, 'keep the bill — dropping it makes the model think this stretch was never transcribed and re-run ASR');
+  assert.match(off, /words sent separately/, 'it must say where the words went');
 });
 
-/* ---------------------------------------------------------------- 重复台词压缩 */
+/* ------------------------------------------------ duplicate-transcript compression */
 
-/** 21 格、同一句歌词落在每一格里（PV / 歌词向视频的常态） */
+/** 21 cells, the same lyric line in every cell (the norm for PV / lyric videos) */
 function makeLyricResult({ linesPerCell = 3 } = {}) {
   const LINE = '穿过那片没有名字的海 我把你的名字写在浪上';
   const cells = Array.from({ length: 21 }, (_, k) => ({
@@ -563,7 +568,7 @@ function makeLyricResult({ linesPerCell = 3 } = {}) {
     transcript: { source: 'asr', segments: 12 }, audio: null,
     plan: {
       cells: 21, sheets: 1, produced: 21, frames: 21,
-      strategy: 'compact', strategyNote: '每帧尺寸降一档', maxFrames: 0,
+      strategy: 'compact', strategyNote: 'every frame one tier smaller', maxFrames: 0,
       cell: { w: 160, h: 90, readability: 'shot' },
       canvas: { width: 800, height: 450 }, fill: 88.4, tiers: { 5: 21 }, sampleMarks: 6,
       pick: 'mid', burn: 'index', trace: [],
@@ -573,69 +578,69 @@ function makeLyricResult({ linesPerCell = 3 } = {}) {
   };
 }
 
-test('同一句歌词横跨 21 格：只印一次，格子留 L# 引用', () => {
+test('one lyric across 21 cells: printed once, cells keep an L# reference', () => {
   const r = makeLyricResult();
   const text = formatManifest(r, { maxChars: 200_000 });
-  // 21 个格子必须还在（时间码是唯一凭据），但台词不再逐格重印
+  // all 21 cells must remain (timecodes are the only proof), but the lyric is no longer reprinted per cell
   assert.equal(text.split('\n').filter((l) => l.startsWith('cell ')).length, 21);
   assert.match(text, /shared speech — printed ONCE/);
   assert.match(text, /L1 ×21 cells 1-21:/);
-  // 全篇只出现一次那句词（legend 里）
+  // the lyric appears exactly once in the whole text (in the legend)
   const hits = text.split('穿过那片没有名字的海').length - 1;
-  assert.equal(hits, 1, `同一句词出现了 ${hits} 次，应该只印 1 次`);
-  assert.match(text, /→ L1/, '格子要指回 legend，否则模型不知道这句词属于它');
-  // 体积回归：不压缩的话光台词就是 21 格 × 3 句 × 21 字 ≈ 1300 字，再加 21 行格子头。
-  // 现在整份清单（头部 + 计划 + 成本 + legend + 21 行格子）压在 2400 字以内。
-  assert.ok(text.length < 2400, `整份清单 ${text.length} 字符，超出预期`);
+  assert.equal(hits, 1, `the same lyric appeared ${hits} times; it should print exactly once`);
+  assert.match(text, /→ L1/, 'cells must point back at the legend, or the model cannot tell which lyric belongs to them');
+  // size regression: uncompressed, the transcript alone is 21 cells × 3 lines × 21 chars ≈ 1300 chars, plus 21 cell headers.
+  // now the whole manifest (header + plan + cost + legend + 21 cell lines) stays under 2400 chars.
+  assert.ok(text.length < 2400, `manifest is ${text.length} chars — beyond the expected bound`);
 });
 
-test('一格里的重复句子折叠成 ×n（副歌循环不是三条信息）', () => {
+test('repeats inside one cell fold into ×n (a chorus loop is not three facts)', () => {
   const text = formatManifest(makeLyricResult({ linesPerCell: 3 }), { maxChars: 200_000 });
-  assert.match(text, /" ×3/, '同一格里的 3 句应折叠成 ×3');
+  assert.match(text, /" ×3/, 'the 3 lines inside one cell should fold into ×3');
 });
 
-test('只有 2~4 格的重复不值得单列 legend（省下的比表头少）', () => {
+test('repeats across only 2–4 cells do not warrant a legend (the header costs more than it saves)', () => {
   const r = makeLyricResult();
   r.sheets[0].cells = r.sheets[0].cells.slice(0, 3);
   r.plan.produced = 3;
   const text = formatManifest(r, { maxChars: 200_000 });
-  assert.ok(!/shared speech/.test(text), '3 格重复用 legend 反而更长');
+  assert.ok(!/shared speech/.test(text), 'a legend for 3 repeated cells is actually longer');
 });
 
-test('一句 30 字的台词只落在两格：第二格写指针，不再重印一遍（issue #89 第 3 条）', () => {
+test('a ~30-char line landing in just two cells: the second cell holds a pointer instead of reprinting (issue #89 item 3)', () => {
   const LINE = '语法真的很好玩，认真听我讲课就行了。这句大概三十来个字，落在相邻两格。';
   const r = makeLyricResult();
   r.sheets[0].cells = r.sheets[0].cells.slice(0, 2)
     .map((c) => ({ ...c, text: LINE, lines: undefined }));
   r.plan.produced = 2;
   const text = formatManifest(r, { maxChars: 200_000 });
-  assert.ok(!/shared speech/.test(text), '两格抽 legend 是净亏，不该抽');
-  assert.match(text, /→ same as cell 1/, '要用指针，否则同一句话占两遍 token');
+  assert.ok(!/shared speech/.test(text), 'a legend for two cells is a net loss; it must not be created');
+  assert.match(text, /→ same as cell 1/, 'a pointer must be used, or the same sentence costs tokens twice');
   const hits = text.split(LINE).length - 1;
-  assert.equal(hits, 1, `同一句出现了 ${hits} 次`);
+  assert.equal(hits, 1, `the same sentence appeared ${hits} times`);
 });
 
-/* ---------------------------------------------------------------- 清单里不许说假话 */
+/* ------------------------------------------------ the manifest must not lie */
 
-test('证据文件只在真落盘时才提（插件路径不写盘，issue #89 第 2 条）', () => {
+test('the evidence file is mentioned only when actually written (plugin paths write nothing, issue #89 item 2)', () => {
   const r = makeResult({ cells: 16 });
   assert.ok(!/evidence\.json/.test(formatManifest(r, { maxChars: 200_000 })),
-    '没落盘却让模型去找文件，它只会白翻一圈 temp 目录');
+    'with nothing written, the model is sent hunting through a temp dir for nothing');
 
   r.evidencePath = 'C:\\Users\\x\\AppData\\Local\\Temp\\out.evidence.json';
   const text = formatManifest(r, { maxChars: 200_000 });
   assert.match(text, /per-cell times for verification: out\.evidence\.json/);
-  assert.ok(!/AppData/.test(text), '清单里不许出现本机绝对路径');
+  assert.ok(!/AppData/.test(text), 'the manifest must not leak machine-local absolute paths');
 });
 
-test('兜底撞了帧数封顶：报实际最长那一格，不写死 ≤30s（issue #89 第 1 条）', () => {
+test('when the fallback hits the frame cap: report the actual longest cell instead of hardcoding ≤30s (issue #89 item 1)', () => {
   const r = makeResult({ cells: 16 });
   r.plan.staticLongshot = { frames: 8, maxSec: 30 };
   const capped = formatManifest(r, { maxChars: 200_000 });
-  assert.match(capped, /longest 145s/, 'makeResult 每格 145 秒，撞 cap 时最长就是 145');
-  assert.ok(!/≤30s each/.test(capped), '实际超了就不许写 "≤30s each"');
+  assert.match(capped, /longest 145s/, 'makeResult cells are 145 s each; hitting the cap makes 145 the longest');
+  assert.ok(!/≤30s each/.test(capped), 'once reality exceeds it, "≤30s each" must not be written');
 
-  // 没撞 cap 的那条路照旧报目标值
+  // the path that did NOT hit the cap still reports the target value
   const ok = makeResult({ cells: 16 });
   ok.sheets[0].cells = ok.sheets[0].cells.slice(0, 8).map((c, k) => ({
     ...c, t_start: k * 20, t_end: (k + 1) * 20,
@@ -644,34 +649,37 @@ test('兜底撞了帧数封顶：报实际最长那一格，不写死 ≤30s（i
   assert.match(formatManifest(ok, { maxChars: 200_000 }), /≤30s each/);
 });
 
-test('整窗同一档位时，只在开头说一次 k=，不逐格重复', () => {
+test('one tier for the whole window: say k= once at the top, never per cell', () => {
   const text = formatManifest(makeLyricResult(), { maxChars: 200_000 });
   assert.match(text, /every cell in this window has the same size: k=5/);
   const kPerCell = text.split('\n').filter((l) => l.startsWith('cell ') && /k=5/.test(l));
-  assert.deepEqual(kPerCell, [], '统一档位下每格不该再写 k=');
+  assert.deepEqual(kPerCell, [], 'with a uniform tier, per-cell k= must not repeat');
 });
 
-test('工具 schema 的体积有上限（它每轮 API 请求都要重发，不进清单也照样收费）', async () => {
-  // 五个工具的 schema 是**每轮固定重发**的：不进对话历史，但每次请求都在。
-  // 实测过 22855 字符 ≈ 14.9k token/轮 —— 一个 20 轮的会话光"说明书"就是 30 万 token。
-  // 这里只守上限，不锁具体文案：改描述随时可以，别把它养肥就行。
+test('tool schema size has a cap (resent on every API round and billed even though it never enters the manifest)', async () => {
+  // the five tool schemas are **resent on every round**: they never enter conversation history,
+  // but ride along with each request.
+  // measured: 22855 chars ≈ 14.9k tokens/round — a 20-round session pays ~300k tokens for the "manual" alone.
+  // this guards the cap, not specific wording: descriptions may change anytime; just don't let them fatten.
   const { storyboardToolSpec, zoomToolSpec, subtitlesToolSpec, locateToolSpec, probeToolSpec }
     = await import('../src/storyboard/tool-spec.js');
-  // **第六个工具**：设置页（只有宿主有 webServer 时才注册，桌面版一定有）。
-  // 它以前不在这个断言里 —— 守门称的是"五个"，实际每轮发六个。
+  // the **sixth tool**: the settings page (registered only when the host has a webServer —
+  // the desktop build always does).
+  // it used to be missing from this assert — the guard said "five", but six actually go out each round.
   const { settingsToolSpec } = await import('../src/settings/server.js');
   const five = [storyboardToolSpec, zoomToolSpec, subtitlesToolSpec, locateToolSpec, probeToolSpec]
     .reduce((n, f) => n + JSON.stringify(f()).length, 0);
   const six = five + JSON.stringify(settingsToolSpec()).length;
-  assert.ok(five < 12500, `五个视频工具 schema 共 ${five} 字符，超过 12500 —— 每轮重发的固定开销`);
-  assert.ok(six < 13000, `含设置页共 ${six} 字符，超过 13000 —— 这才是每轮真实发出的量`);
+  assert.ok(five < 12500, `five video tool schemas total ${five} chars, over the 12500 cap — fixed per-round overhead`);
+  assert.ok(six < 13000, `with the settings page it is ${six} chars, over 13000 — the true per-round payload`);
   const sb = JSON.stringify(storyboardToolSpec()).length;
-  assert.ok(sb < 6000, `video_storyboard 单独 ${sb} 字符，超过 6000`);
+  assert.ok(sb < 6000, `video_storyboard alone is ${sb} chars, over the 6000 cap`);
 });
 
-test('说明书只在干跑且扫描新鲜时出现一次（它按次收费，不能每轮都印）', () => {
-  // 完整说明从 schema 搬到了干跑结果里：schema 每轮重发，干跑结果只收一次。
-  // 必须守住"只印一次" —— 每轮都印就等于又把钱花回去了。
+test('the manual appears once, on a dry run with a fresh scan (it is billed per occurrence; it cannot reprint every round)', () => {
+  // the full manual moved from the schema into the dry-run result: schemas resend every round,
+  // while the dry-run result is paid for once.
+  // "printed once" must hold — printing it every round just spends the money again.
   const base = {
     info: { path: 'C:/x/a.mp4', duration: 40 },
     window: { duration: 40, from: 0, to: 40 },
@@ -680,9 +688,9 @@ test('说明书只在干跑且扫描新鲜时出现一次（它按次收费，�
   };
   const fresh = formatPlanPreview({ ...base, cached: false });
   const cached = formatPlanPreview({ ...base, cached: true });
-  assert.match(fresh, /full manual/, '首次干跑要给说明书');
-  assert.doesNotMatch(cached, /full manual/, '缓存命中时不能再印一遍');
-  // 关键数字必须在手册里：模型据此决定要不要选 full
+  assert.match(fresh, /full manual/, 'the first dry run must include the manual');
+  assert.doesNotMatch(cached, /full manual/, 'a cache hit must not print it again');
+  // the key numbers must be in the manual: the model uses them to decide whether full is worth it
   assert.match(fresh, /Never pass "full" as a safe default/);
   assert.match(fresh, /NOT "one frame every N seconds"/);
 });

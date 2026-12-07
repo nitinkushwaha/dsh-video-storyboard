@@ -6,7 +6,7 @@ import {
   uprightSize,
 } from '../src/storyboard/probe.js';
 
-test('parseRational: 常见帧率字符串', () => {
+test('parseRational: common frame-rate strings', () => {
   assert.equal(parseRational('25/1'), 25);
   assert.ok(Math.abs(parseRational('30000/1001') - 29.97) < 0.01);
   assert.equal(parseRational('60'), 60);
@@ -15,7 +15,7 @@ test('parseRational: 常见帧率字符串', () => {
   assert.equal(parseRational(undefined), null);
 });
 
-test('normalizeRotation: 归一化到 (-180, 180]', () => {
+test('normalizeRotation: normalized to (-180, 180]', () => {
   assert.equal(normalizeRotation(90), 90);
   assert.equal(normalizeRotation(-90), -90);
   assert.equal(normalizeRotation(270), -90);
@@ -24,44 +24,45 @@ test('normalizeRotation: 归一化到 (-180, 180]', () => {
   assert.equal(normalizeRotation(undefined), 0);
 });
 
-test('uprightSize: 旋转 90/270 时交换宽高', () => {
+test('uprightSize: width/height swap at 90/270 rotation', () => {
   assert.deepEqual(uprightSize(1920, 1080, 0), { width: 1920, height: 1080 });
   assert.deepEqual(uprightSize(1920, 1080, 90), { width: 1080, height: 1920 });
   assert.deepEqual(uprightSize(1920, 1080, -90), { width: 1080, height: 1920 });
   assert.deepEqual(uprightSize(1920, 1080, 180), { width: 1920, height: 1080 });
 });
 
-test('endEdge: 帧率越高避让越小，且永远大于 0', () => {
+test('endEdge: the higher the fps the smaller the allowance, and it is always > 0', () => {
   assert.ok(endEdge(25) > 0 && endEdge(25) < 0.05);
   assert.ok(endEdge(60) < endEdge(25));
-  assert.ok(endEdge(0) > 0, 'fps 缺失时也要有兜底');
+  assert.ok(endEdge(0) > 0, 'there must be a fallback when fps is missing');
 });
 
-/* ---------------------------------------------------------------- 像素宽高比 */
+/* ---------------------------------------------------------------- sample aspect ratio */
 
-test('displayAspect: 方像素时等于编码比例', () => {
+test('displayAspect: square pixels give the coded ratio', () => {
   assert.ok(Math.abs(displayAspect(1920, 1080, 1) - 16 / 9) < 1e-9);
 });
 
-test('displayAspect: 非方像素按 SAR 折算（1440×1080 + 4:3 = 16:9 显示）', () => {
+test('displayAspect: non-square pixels convert via SAR (1440×1080 + 4:3 = 16:9 display)', () => {
   assert.ok(Math.abs(displayAspect(1440, 1080, 4 / 3) - 16 / 9) < 1e-3);
 });
 
-test('displayAspect: 转 90° 后取倒数（竖拍不该被当成横的）', () => {
+test('displayAspect: inverted after 90° rotation (portrait must not read as landscape)', () => {
   assert.ok(Math.abs(displayAspect(1920, 1080, 1, 90) - 9 / 16) < 1e-9);
   assert.ok(Math.abs(displayAspect(1920, 1080, 1, 270) - 9 / 16) < 1e-9);
 });
 
-test('parseSar: 0:1 与缺失都按方像素处理', () => {
+test('parseSar: 0:1 and missing both mean square pixels', () => {
   assert.equal(parseSar('0:1'), 1);
   assert.equal(parseSar(undefined), 1);
   assert.equal(parseSar('4:3'), 4 / 3);
 });
 
-/* ---------------------------------------------------------------- 黑边检测（8.0） */
+/* ---------------------------------------------------------------- black-bar detection (8.0) */
 
-test('parseCropdetect: 取最后一条，不是第一条', () => {
-  // cropdetect 前几帧常常还没稳定（全画幅 / 0:0:0:0），取第一条会把黑边当内容
+test('parseCropdetect: take the last entry, not the first', () => {
+  // cropdetect's early frames are often still unstable (full frame / 0:0:0:0); taking the first
+  // would treat black bars as content
   const err = [
     'crop=0:0:0:0',
     'crop=1280:720:0:0',
@@ -70,19 +71,20 @@ test('parseCropdetect: 取最后一条，不是第一条', () => {
   assert.deepEqual(parseCropdetect(err), { x: 438, y: 0, w: 404, h: 720 });
 });
 
-test('parseCropdetect: 没有 crop 行 / 尺寸为 0 都返回 null', () => {
+test('parseCropdetect: no crop lines / zero sizes both return null', () => {
   assert.equal(parseCropdetect(''), null);
   assert.equal(parseCropdetect(undefined), null);
   assert.equal(parseCropdetect('crop=0:720:0:0'), null);
 });
 
-/* ---------------------------------------------------------------- 远程探测的 HTTP 头 */
+/* ---------------------------------------------------------------- HTTP headers for remote probing */
 
 /**
- * 高清 zoom 要在**远程流**上探尺寸和净画幅。B 站 CDN 对空 UA 直接 403，
- * 所以探测和取帧必须带同一组头 —— `httpInputArgs` 抽出来单放一个模块就是为了这个。
+ * HD zoom must probe dimensions and the content box on a **remote stream**. Bilibili's CDN 403s
+ * empty UAs outright, so probing and frame extraction must carry the same set of headers —
+ * `httpInputArgs` exists as its own module precisely for that.
  *
- * 这里的服务器只在 UA 对上时才给数据（且实现 Range，ffprobe 要 seek）。
+ * The server here only serves data when the UA matches (and implements Range, since ffprobe seeks).
  */
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
@@ -97,9 +99,9 @@ import { httpInputArgs } from '../src/storyboard/http-input.js';
 
 const runCmd = promisify(execFile);
 let ffmpegOk = false;
-try { await runCmd(DEFAULT_FFMPEG, ['-version']); ffmpegOk = true; } catch { /* 无 ffmpeg */ }
+try { await runCmd(DEFAULT_FFMPEG, ['-version']); ffmpegOk = true; } catch { /* no ffmpeg */ }
 
-test('httpInputArgs: 只有 http(s) 且给了头才产生参数，且顺序固定在 -i 之前', () => {
+test('httpInputArgs: parameters only for http(s) with headers given, always ordered before -i', () => {
   assert.deepEqual(httpInputArgs('/local/file.mp4', { userAgent: 'x' }), []);
   assert.deepEqual(httpInputArgs('https://a/b.mp4', null), []);
   assert.deepEqual(httpInputArgs('https://a/b.mp4', { userAgent: 'UA', referer: 'R' }),
@@ -107,7 +109,7 @@ test('httpInputArgs: 只有 http(s) 且给了头才产生参数，且顺序固�
   assert.deepEqual(httpInputArgs('https://a/b.mp4', { referer: 'R' }), ['-referer', 'R']);
 });
 
-test('远程探测：探测与净画幅检测都会带上 UA（服务器不认就 403）', async (t) => {
+test('remote probing: probe and content-box detection both carry the UA (403 when unrecognized)', async (t) => {
   if (!ffmpegOk) return t.skip('ffmpeg not available');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-probe-http-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -150,7 +152,7 @@ test('远程探测：探测与净画幅检测都会带上 UA（服务器不认�
 
   await assert.rejects(
     () => probeVideo(url, { timeoutMs: 5000 }),
-    '不带 UA 的探测应被服务器 403 拒掉',
+    'probing without a UA should be rejected by the server with 403',
   );
 
   const info = await probeVideo(url, { http: { userAgent: needUa }, timeoutMs: 8000 });
@@ -161,6 +163,6 @@ test('远程探测：探测与净画幅检测都会带上 UA（服务器不认�
     input: url, width: 640, height: 360, duration: 2,
     http: { userAgent: needUa }, timeoutMs: 8000,
   });
-  assert.ok(box, '带 UA 的净画幅检测应能跑通');
-  assert.ok(box.w >= 600 && box.h >= 330, `全白画面应接近全画幅，实得 ${box.w}x${box.h}`);
+  assert.ok(box, 'content-box detection with a UA should run through');
+  assert.ok(box.w >= 600 && box.h >= 330, `all-white frame should be near the full frame, got ${box.w}x${box.h}`);
 });

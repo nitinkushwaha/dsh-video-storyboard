@@ -13,7 +13,7 @@ import { addAudioStrip, composePacked, STRIP_BAR, STRIP_SEP } from '../src/story
 
 const run = promisify(execFile);
 let hasFfmpeg = false;
-try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* 无 */ }
+try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* none */ }
 
 /* ---------------------------------------------------------------- SRT */
 
@@ -28,20 +28,20 @@ const SRT = `1
 
 `;
 
-test('parseSrt: 时间码与多行正文', () => {
+test('parseSrt: timecodes and multi-line body', () => {
   const segs = parseSrt(SRT);
   assert.equal(segs.length, 2);
   assert.deepEqual(segs[0], { from: 1, to: 3.5, text: '第一句台词' });
   assert.equal(segs[1].text, '第二句 跨行的话');
 });
 
-test('parseSrt: 空文本不返回', () => {
+test('parseSrt: empty text yields no entry', () => {
   assert.deepEqual(parseSrt('1\n00:00:01,000 --> 00:00:02,000\n\n'), []);
 });
 
-/* ---------------------------------------------------------------- 对齐 */
+/* ---------------------------------------------------------------- alignment */
 
-test('alignCells: 一句跨两格时两边都保留，并给出字数速率', () => {
+test('alignCells: a line spanning two cells is kept in both, with a chars/sec rate', () => {
   const cells = [{ from: 0, to: 3 }, { from: 3, to: 6 }];
   const segs = [{ from: 2, to: 4, text: '跨格的一句' }];
   const out = alignCells(cells, segs);
@@ -51,32 +51,32 @@ test('alignCells: 一句跨两格时两边都保留，并给出字数速率', ()
   assert.ok(out[0].charsPerSec > 1);
 });
 
-test('alignCells: 没台词的格子 text 为空（不是 undefined）', () => {
+test('alignCells: a cell without lines has empty text (not undefined)', () => {
   const out = alignCells([{ from: 0, to: 2 }], []);
   assert.equal(out[0].text, '');
   assert.equal(out[0].chars, 0);
 });
 
-test('speechCurve: 有台词处曲线更高', () => {
+test('speechCurve: the curve is higher where there are lines', () => {
   const { curve, mean } = speechCurve(
     [{ from: 0, to: 2, text: '一二三四五六七八九十' }, { from: 8, to: 10, text: '一二三四五六七八九十' }],
     { duration: 10 },
   );
   assert.ok(mean > 0);
-  assert.equal(curve[50], 0, '第 5 秒没有台词');       // bin = 0.1s，索引 = 秒 × 10
-  assert.ok(curve[10] > 0, '第 1 秒有台词');
-  assert.ok(curve[10] > curve[50], '有台词处必须高于无台词处');
+  assert.equal(curve[50], 0, 'second 5 has no lines');       // bin = 0.1s, index = seconds × 10
+  assert.ok(curve[10] > 0, 'second 1 has lines');
+  assert.ok(curve[10] > curve[50], 'with-lines bins must exceed without-lines ones');
 });
 
-test('speechCurve: 没有台词时 mean=0（不会污染密度）', () => {
+test('speechCurve: mean=0 when there are no lines (does not pollute density)', () => {
   const { mean } = speechCurve([], { duration: 10 });
   assert.equal(mean, 0);
 });
 
-/* ---------------------------------------------------------------- 条带绘制 */
+/* ---------------------------------------------------------------- strip drawing */
 
-test('addAudioStrip: 画布变高，顶部内容不变，条带里有色块', () => {
-  // 可变网格：一个格子占满 200×112 的画布，其余空着
+test('addAudioStrip: the canvas grows taller, top content unchanged, the strip gets bars', () => {
+  // variable grid: one cell fills the whole 200×112 canvas, the rest empty
   const width = 200;
   const height = 112;
   const rects = [{ px: 0, py: 0, pw: width, ph: height, index: 1 }];
@@ -92,9 +92,9 @@ test('addAudioStrip: 画布变高，顶部内容不变，条带里有色块', ()
   });
   assert.equal(out.height, sheet.height + 20);
   assert.equal(out.buffer.length, out.width * out.height * 3);
-  // 顶部像素原样保留
+  // top pixels preserved as-is
   assert.deepEqual([...out.buffer.subarray(0, 3)], [...sheet.buffer.subarray(0, 3)]);
-  // 条带里应有青色条
+  // the strip should hold teal bars
   let teal = 0;
   let sep = 0;
   for (let y = sheet.height; y < out.height; y++) {
@@ -104,11 +104,11 @@ test('addAudioStrip: 画布变高，顶部内容不变，条带里有色块', ()
       if (y === sheet.height && out.buffer[i] === STRIP_SEP[0]) sep++;
     }
   }
-  assert.ok(teal > 100, `条带里应有青色响度条，实得 ${teal}`);
-  assert.ok(sep > out.width * 0.9, '顶部应有分隔线');
+  assert.ok(teal > 100, `the strip must contain teal loudness bars, got ${teal}`);
+  assert.ok(sep > out.width * 0.9, 'the top must have a separator line');
 });
 
-/* ---------------------------------------------------------------- e2e（真 ffmpeg） */
+/* ---------------------------------------------------------------- e2e (real ffmpeg) */
 
 async function makeAudioFixture(dir) {
   const out = join(dir, 'a.m4a');
@@ -121,74 +121,74 @@ async function makeAudioFixture(dir) {
   return out;
 }
 
-test('e2e: 从音频里量出响度与静音段', async (t) => {
+test('e2e: measures loudness and silence spans from audio', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-audio-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = await makeAudioFixture(dir);
 
   const loud = await measureLoudness({ input: file });
-  assert.ok(loud.samples > 40, `应有足够采样点，实得 ${loud.samples}`);
-  assert.ok(loud.mean > -40 && loud.mean < 0, `平均响度 ${loud.mean}`);
+  assert.ok(loud.samples > 40, `should have enough samples, got ${loud.samples}`);
+  assert.ok(loud.mean > -40 && loud.mean < 0, `mean loudness ${loud.mean}`);
 
   const sil = await detectSilence({ input: file, noise: -40, minDur: 0.6 });
-  assert.equal(sil.length, 1, `应找到 1 段静音，实得 ${JSON.stringify(sil)}`);
-  assert.ok(sil[0].from > 1.5 && sil[0].from < 2.5, `静音起点 ${sil[0].from}`);
-  assert.ok(sil[0].to > 3.0 && sil[0].to < 4.0, `静音终点 ${sil[0].to}`);
+  assert.equal(sil.length, 1, `should find exactly 1 silence span, got ${JSON.stringify(sil)}`);
+  assert.ok(sil[0].from > 1.5 && sil[0].from < 2.5, `silence start ${sil[0].from}`);
+  assert.ok(sil[0].to > 3.0 && sil[0].to < 4.0, `silence end ${sil[0].to}`);
 
   const audio = await analyzeAudio({ input: file });
   assert.equal(audio.source, 'ebur128');
   assert.equal(audio.silences.length, 1);
 });
 
-/* ---------------------------------------------------------------- 声音事件 */
+/* ---------------------------------------------------------------- sound events */
 
-/** 造一条 10 秒 100ms 的响度序列：2–4s 突然变响，7s 突然变安静 */
+/** Build a 10s loudness series at 100ms steps: sudden rise at 2–4s, sudden quiet at 7s */
 function fakeLoudness() {
   const series = [];
   for (let i = 0; i < 100; i++) {
     const t = i / 10;
     let v = -30;
-    if (t >= 2 && t < 4) v = -15;      // 突然 +15dB
+    if (t >= 2 && t < 4) v = -15;      // sudden +15dB
     if (t >= 4 && t < 7) v = -28;
-    if (t >= 7) v = -70;               // 跌到静音
+    if (t >= 7) v = -70;               // falls into silence
     series.push(v);
   }
   return { series, step: 0.1 };
 }
 
-test('detectOnsets: 抓到突然变响与突然安静', () => {
+test('detectOnsets: catches the sudden rise and the sudden quiet', () => {
   const ev = detectOnsets(fakeLoudness());
-  assert.ok(ev.length >= 2, `应至少两个事件，实得 ${JSON.stringify(ev)}`);
+  assert.ok(ev.length >= 2, `at least two events expected, got ${JSON.stringify(ev)}`);
   const rise = ev.find((e) => e.kind === 'rise');
-  assert.ok(rise && Math.abs(rise.t - 2) < 0.7, `rise 应落在 2s 附近，实得 ${rise?.t}`);
+  assert.ok(rise && Math.abs(rise.t - 2) < 0.7, `the rise should land near 2s, got ${rise?.t}`);
   assert.ok(rise.delta >= 6);
-  // 这条序列里有两个 drop（4s 从 -15 掉到 -28，7s 掉进静音），两个都算对
+  // this series has two drops (4s from -15 to -28, 7s into silence); counting either is correct
   const dropAt7 = ev.find((e) => e.kind === 'drop' && Math.abs(e.t - 7) < 0.7);
-  assert.ok(dropAt7, `7s 附近应有一个 drop，实得 ${JSON.stringify(ev)}`);
+  assert.ok(dropAt7, `a drop should exist near 7s, got ${JSON.stringify(ev)}`);
   assert.ok(dropAt7.delta <= -12);
 });
 
-test('detectOnsets: 平稳音频不出事件', () => {
+test('detectOnsets: steady audio yields no events', () => {
   const flat = { series: Array(100).fill(-25), step: 0.1 };
   assert.deepEqual(detectOnsets(flat), []);
 });
 
-test('detectOnsets: 相邻事件合并（不把渐强拆成一串）', () => {
+test('detectOnsets: neighboring events merge (a crescendo is not shattered into a chain)', () => {
   const series = Array.from({ length: 60 }, (_, i) => (i < 10 ? -40 : -20 + (i % 3)));
   const ev = detectOnsets({ series, step: 0.1 }, { minGap: 1.5 });
   const gaps = ev.slice(1).map((e, i) => e.t - ev[i].t);
-  for (const g of gaps) assert.ok(g >= 1.5, `事件间隔应 ≥ minGap，实得 ${g}`);
+  for (const g of gaps) assert.ok(g >= 1.5, `event gaps must be ≥ minGap, got ${g}`);
 });
 
-test('detectOnsets: 空输入不炸', () => {
+test('detectOnsets: empty input does not explode', () => {
   assert.deepEqual(detectOnsets({ series: [], step: 0.1 }), []);
   assert.deepEqual(detectOnsets(undefined), []);
 });
 
-/* ---------------------------------------------------------------- 条带要不要画 */
+/* ---------------------------------------------------------------- whether to draw the strip */
 
-test('hasAudibleSamples: 整段静音 / 没测出响度时返回 false（不画空白条带）', async () => {
+test('hasAudibleSamples: returns false for all-silence / unmeasured loudness (no blank strip)', async () => {
   const { hasAudibleSamples } = await import('../src/storyboard/audio.js');
   assert.equal(hasAudibleSamples(null), false);
   assert.equal(hasAudibleSamples({ series: [] }), false);

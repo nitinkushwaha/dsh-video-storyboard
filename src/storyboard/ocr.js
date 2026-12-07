@@ -1,14 +1,14 @@
 /**
- * ocr.js — 用画面上的硬字幕校正语音转写。
+ * ocr.js — correct the speech transcript against burned-in subtitles in the frames.
  *
- * 为什么需要：ASR 会听错专有名词（实测「像差」→「相差」、「也要忘记吗」→「他也忘记」），
- * 而画面里烧进去的字幕是**确定的文本**。两者对不上时，画面更可信。
+ * Why: ASR mishears proper nouns (measured: 「像差」→「相差」, 「也要忘记吗」→「他也忘记」),
+ * while the subtitles burned into the frames are **definite text**. When the two disagree, trust the frame.
  *
- * 为什么不是"让模型自己看图"：模型看到的格子是 331×184，实测同一句字幕在那一档会掉字
- * （"也要忘记吗" → "也要记"），而且它只看得到 9–20 帧，覆盖不了全片。OCR 是在原分辨率上做的。
+ * Why not "let the model look at the image itself": a model cell is 331×184, and measured, that tier drops characters
+ * from the same subtitle line ("也要忘记吗" → "也要记"); besides, it sees only 9–20 frames and cannot cover the whole film. OCR runs at full resolution.
  *
- * 为什么走 Python：中文 OCR 的现成实现（rapidocr）在 Python 侧。用一次 subprocess 换 JSON，
- * 比在 Node 里重造一套现实得多。**没装就跳过**，不报错、不影响出图。
+ * Why Python: the ready-made Chinese OCR implementation (rapidocr) lives on the Python side. One subprocess exchanging JSON
+ * beats rebuilding that stack in Node. **If it isn't installed, skip** — no error raised, image output unaffected.
  */
 
 import { execFile } from 'node:child_process';
@@ -22,14 +22,14 @@ import { findPython } from './python.js';
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 /**
- * 桥接脚本在 **`src/ocr_bridge.py`**，本文件在 `src/storyboard/` 下 —— 少上溯一层，
- * 每一次调用都会 ENOENT（issue #39：从装上到现在没有一次成功过）。
+ * The bridge script sits at **`src/ocr_bridge.py`** while this file is under `src/storyboard/` — one level less of upward traversal,
+ * or every call would ENOENT (issue #39: not a single success since installation).
  *
- * 这条路径是本包**唯一**引用 bridge 的地方，所以下面那条测试断言它是存在的。
+ * This path is the package's **only** reference to the bridge, which is why a test below asserts it exists.
  */
 export const OCR_BRIDGE = join(HERE, '..', 'ocr_bridge.py');
 
-/** 单次最多校正多少条 —— 每条要解一次 ffmpeg、跑一次 OCR，太多就不划算了 */
+/** How many lines may be corrected per run — each costs one ffmpeg decode plus one OCR pass; past a point it stops paying off */
 export const OCR_MAX_ITEMS = 16;
 
 /**
@@ -52,21 +52,21 @@ function videoConfig(env = process.env) {
     const cfg = JSON.parse(readFileSync(join(home, 'video.json'), 'utf8'));
     return { ocr: cfg?.ocr, python: cfg?.ocr?.python ?? cfg?.python };
   } catch {
-    return {}; // 没有配置文件是正常情况，继续走下面的候选链
+    return {}; // no config file is normal; continue down the candidate chain below
   }
 }
 
 /**
- * 找一台能 import OCR 引擎的 python。
+ * Find a python able to import the OCR engine.
  *
- * 两个模块名都试：`rapidocr`（3.x，Python 3.8+，现在 PyPI 上的主线）和
- * `rapidocr_onnxruntime`（1.x，**只到 Python 3.12**，3.13 上装不上）。
- * 顺序不能反 —— 新包在旧环境里也能装，旧包在新环境里装不了。
+ * Both module names are tried: `rapidocr` (3.x, Python 3.8+, the current PyPI mainline) and
+ * `rapidocr_onnxruntime` (1.x, **only up to Python 3.12**, it won't install on 3.13).
+ * The order must not flip — the new package installs fine in an old environment, but the old one won't install in a new one.
  *
- * 早期版本在这里硬编码了开发机的 `.venv` 路径 —— 跟着包发出去，别人的机器上永远找不到，
- * 于是"OCR 校正"对所有人都是静默跳过。现在统一走 python.js 的候选链 + 实际 import 验证。
+ * An early version hardcoded the dev machine's `.venv` path here — it shipped with the package and never resolved on anyone else's machine,
+ * so "OCR correction" was silently skipped for everyone. Now everything goes through python.js's candidate chain + an actual import check.
  */
-/** 已经确认能 import 的那个模块名。锁住它，免得每轮都先去试一遍不存在的那个。 */
+/** The module name already confirmed to import. Lock it in so each round doesn't re-probe the nonexistent one first. */
 let resolvedModule = null;
 
 export async function ocrPython({ config, env = process.env } = {}) {
@@ -83,11 +83,11 @@ export async function ocrPython({ config, env = process.env } = {}) {
 }
 
 /**
- * 跑一次桥接脚本。**失败必须说出原因**，不能一律返回 null。
+ * Run the bridge script once. **A failure must state its cause**; a blanket null return is not allowed.
  *
- * issue #39 的教训：原来 `if (err) return resolve(null)` 把"脚本不存在 / 超时 / Python 崩溃"
- * 三种完全不同的故障压成同一个 `null`，调用方再把它报成 `detect-failed` ——
- * 于是"Python 根本没打开那个文件"看起来像"字幕带检测失败"，藏了一整个版本都没人发现。
+ * Lesson from issue #39: the old `if (err) return resolve(null)` crushed three completely different failures — "script missing / timeout / Python crash" —
+ * into one `null`, which the caller then reported as `detect-failed` —
+ * so "Python never opened that file at all" looked like "subtitle-band detection failed", hidden for an entire release.
  *
  * @returns {Promise<{ok:true, data:object} | {ok:false, kind:string, message:string}>}
  */
@@ -132,7 +132,7 @@ function runBridge({ python, mode, images, timeoutMs = 120_000 }) {
           });
         }
         if (!parsed?.ok) {
-          // Python 侧自己报的错（没装 rapidocr、参数不对）：原样带出去，别再造一个错误码
+          // Errors reported by the Python side itself (rapidocr missing, bad args): pass through verbatim, don't mint a new error code
           return resolve({
             ok: false,
             kind: 'bridge-error',
@@ -145,7 +145,7 @@ function runBridge({ python, mode, images, timeoutMs = 120_000 }) {
 }
 
 /**
- * 用 2–3 帧全图检测，找出字幕带（y 的归一化区间）。检测是最贵的一步，只跑这一次。
+ * Detect the subtitle band (a normalized y range) from 2–3 full frames. Detection is the costliest step, run only once.
  * @returns {Promise<{ok:true, band:number[], detected:boolean, boxes:object[]} |
  *                   {ok:false, kind:string, message:string}>}
  */
@@ -166,7 +166,7 @@ export async function detectSubtitleBand({ python, frames }) {
 }
 
 /**
- * 已知字幕带后只做识别（比全图检测快约 12 倍）
+ * With the band already known, recognition only (about 12x faster than full-frame detection)
  * @returns {Promise<{ok:true, items:object[]} | {ok:false, kind:string, message:string}>}
  */
 export async function readBand({ python, images }) {
@@ -180,11 +180,11 @@ export async function readBand({ python, images }) {
 }
 
 /**
- * **一次调用做完 detect + read**：探针帧定字幕带，再按这条带子裁图识别。
+ * **One call does detect + read**: probe frames fix the band, then images are cropped to that band and recognized.
  *
- * 为什么值得单独一条路：起一次 Python 要重新加载三个 onnx 模型（≈1.5 s），
- * 而老链路是两次调用（detect 一次、read 一次）。合并后整条 OCR 从 ~5.0 s 到 ~3.4 s，
- * 而且裁图也交给 Python（Node 侧少起 N 次 ffmpeg）。
+ * Why this deserves its own route: starting Python once reloads all three onnx models (≈1.5 s),
+ * and the old chain was two calls (one detect, one read). Merged, the whole OCR path drops from ~5.0 s to ~3.4 s,
+ * and cropping moves into Python too (the Node side starts N fewer ffmpeg runs).
  *
  * @param {{python:string, probes:string[], targets:string[]}} o
  * @returns {Promise<{ok:true, detected:boolean, band:number[], items:object[]} | {ok:false, kind:string, message:string}>}
@@ -205,8 +205,8 @@ export async function detectAndRead({ python, probes, targets = [] }) {
 }
 
 /**
- * 文本相似度：用「公共子序列长度 / 较长者长度」做粗判。
- * 不用编辑距离的绝对值 —— 两句 20 字的台词差 2 个字和两句 8 字的台词差 2 个字，含义完全不同。
+ * Text similarity: a coarse judgment via "common subsequence length / longer side's length".
+ * Not the raw edit distance — two 20-character lines differing by 2 and two 8-character lines differing by 2 mean completely different things.
  */
 export function similarity(a, b) {
   const s1 = String(a ?? '').replace(/[\s，。、！？；：""''（）()]/g, '');
@@ -227,13 +227,13 @@ export function similarity(a, b) {
 }
 
 /**
- * 决定"要不要用 OCR 文本替换 ASR 文本"。
+ * Decide "whether to replace the ASR text with the OCR text".
  *
- * 规则刻意保守：只有**三条同时成立**才替换，否则保留 ASR 并记一笔"存疑"。
- *   1. OCR 置信度 ≥ 0.65（低置信的 OCR 比 ASR 还不可信；代码是 0.65，注释以前写成 0.75）
- *   2. 两边长度差不超过 30%（差太多说明截到别的字幕了）
- *   3. 相似度在 0.2–0.9 之间
- *      —— <0.2：完全是两句话，可能帧没对上；>0.9：本来就一致，没必要动
+ * The rules are deliberately conservative: replace only when **all three conditions hold**, otherwise keep ASR and record a "doubtful" note.
+ *   1. OCR confidence ≥ 0.65 (low-confidence OCR is less trustworthy than ASR; the code uses 0.65, an older comment said 0.75)
+ *   2. Length difference between the two sides ≤ 30% (a big gap means a different subtitle was caught)
+ *   3. Similarity between 0.2 and 0.9
+ *      — <0.2: entirely two different lines, the frame may be off; >0.9: they already agree, no need to touch
  */
 export function shouldReplace({ asr, ocr, conf }) {
   const clean = (x) => String(x ?? '').replace(/[\s，。、！？；：""''（）()…—]/g, '');
@@ -243,14 +243,14 @@ export function shouldReplace({ asr, ocr, conf }) {
   if (!(conf >= 0.65)) return { replace: false, reason: 'low-conf' };
   if (A.length === 0) return { replace: true, reason: 'asr-empty', text: String(ocr).trim() };
 
-  // 一条字幕带里常常同时留着上下两句（上一句还没消失），所以先把 OCR 切成分句，
-  // 再挑"和这句 ASR 最吻合的那一块"——拿整条去比长度，永远会被判成"长度差太多"。
+  // One band often still shows both the current and previous line (the old one hasn't faded yet), so first split OCR into clauses,
+  // then pick "the piece that best matches this ASR clause" — comparing lengths against the whole band would always read as "length gap too big".
   const pieces = String(ocr).split(/[，。、！？；,;!?\n]/).map((x) => clean(x)).filter((x) => x.length >= 2);
   const candidates = pieces.length > 0 ? pieces : [B];
 
-  // ASR 按停顿切段，常常包含好几个分句（60–100 字）；硬字幕一次只显示一句（10–20 字）。
-  // 拿整段 ASR 去和一行 OCR 比，cover 天生被 ASR 长度稀释，长度判据也会误伤。
-  // 所以在**分句级别**找最吻合的一对，再只替换命中的那一句。
+  // ASR chunks by pauses and often holds several clauses (60–100 chars); a hard subtitle shows one line at a time (10–20 chars).
+  // Matching the whole ASR segment against one OCR line dilutes cover by ASR length and trips the length test too.
+  // So find the best-matching pair at **clause level**, then replace only the clause that was hit.
   const clauses = splitClauses(asr);
   const units = clauses.length > 0
     ? clauses
@@ -271,36 +271,36 @@ export function shouldReplace({ asr, ocr, conf }) {
   if (!best) return { replace: false, reason: 'unrelated', cover: 0 };
   const { cover } = best;
 
-  // 顺序很重要：先问“是不是同一句”，再问“长度像不像”。
-  // 否则 cover=0.08 的完全无关文本会先被报成 length-gap，把“帧没对上”误读成“只差长度”。
-  // ASR 是 OCR 的子序列且 OCR 不更长（通常只差标点）才是真一致；
-  // 如果 OCR 更长，可能是 ASR 漏了字（例如“错字”→“错别字”），不能直接判 agree。
+  // Order matters: first ask "is it the same line", then ask "do the lengths look alike".
+  // Otherwise completely unrelated text with cover=0.08 gets reported as length-gap first, misreading "frame not matched" as "just a length gap".
+  // True agreement means ASR is a subsequence of OCR and OCR isn't longer (usually only punctuation differs);
+  // if OCR is longer, ASR may have dropped characters (e.g. “错字”→“错别字”) — cannot judge agree directly.
   if (cover > 0.98 && best.piece.length <= best.clauseClean.length) {
     return { replace: false, reason: 'agree' };
   }
-  // **长度完全相同、只差一个字** → 不换。
-  // 这一档分不清是"ASR 同音字错"还是"OCR 形近字错"，而两种代价不对称：
-  // 不换最多留着 ASR 的已知错字，换了则可能亲手把对的字改错。
-  // 真实事故：OCR 把"这是一句…"读成"这是一旬…"（13 字对 13 字，cover 0.92），旧逻辑照换，
-  // 于是一条本来完全正确的台词被"校正"成了错字。
-  // 只认长度完全相同：ASR 漏一个字的场景（10 字 vs 11 字，cover 1.0）照旧要换。
+  // **Identical length, off by exactly one character** → don't replace.
+  // This tier can't tell an "ASR homophone error" from an "OCR lookalike-character error", and the two costs are asymmetric:
+  // keeping it at most leaves ASR's known wrong character, while replacing might corrupt a correct one by hand.
+  // Real incident: OCR read "这是一句…" as "这是一旬…" (13 chars vs 13, cover 0.92) and the old logic swapped anyway,
+  // so a perfectly correct line was "corrected" into a wrong one.
+  // Only exact-length counts: the case where ASR dropped a character (10 chars vs 11, cover 1.0) still gets replaced.
   if (cover >= 0.88 && best.piece.length === best.clauseClean.length) {
     return { replace: false, reason: 'agree-near', cover: +cover.toFixed(2) };
   }
-  // 多分句时只替换其中一句，命中门槛要比单句更保守，降低“抽错帧还改了一句”的风险。
+  // With several clauses only one gets replaced, so the hit threshold is stricter than for a single clause — lowers the risk of "grabbed the wrong frame yet still changed one line".
   const minCover = units.length > 1 ? 0.7 : 0.6;
   if (cover < minCover) return { replace: false, reason: 'unrelated', cover: +cover.toFixed(2) };
   if (best.gap > 0.5) return { replace: false, reason: 'length-gap', cover: +cover.toFixed(2) };
 
-  // 多出来的字如果明显多于这一分句，说明带子把相邻那句也截进来了 —— 按匹配区间剪掉两头
+  // If the extra characters clearly exceed this clause, the band also caught the neighboring line — trim both ends to the matched interval
   const match = lcsMatch(best.clauseClean, best.piece);
-  // 剪到匹配区间，两侧各放宽 1 个字：ASR 常常漏掉句尾的语气词（吗/了/啊），
-  // 但再宽就会把相邻那句的头一个字带进来。
+  // Trim to the match interval, widening one character on each side: ASR often drops sentence-final particles (吗/了/啊),
+  // but any wider and the neighboring line's first character would sneak in.
   const replacement = best.piece.length - best.clauseClean.length > 2
     ? best.piece.slice(Math.max(0, match.lo - 1), Math.min(best.piece.length, match.hi + 2))
     : best.piece;
 
-  // 单句保持旧行为（text 只给 OCR 文本）；多句只替换命中的那一句，其余 ASR 原样保留。
+  // Single clause keeps the old behavior (text carries only the OCR text); multi-clause replaces just the hit, leaving the rest of ASR untouched.
   if (units.length <= 1) {
     return { replace: true, reason: 'ocr-covers-asr', cover: +cover.toFixed(2), text: replacement };
   }
@@ -310,7 +310,7 @@ export function shouldReplace({ asr, ocr, conf }) {
   return { replace: true, reason: 'ocr-covers-asr', cover: +cover.toFixed(2), text };
 }
 
-/** 按标点切分 ASR 分句，保留它在原文里的位置（替换时不能动其他句子）。 */
+/** Split ASR text into clauses by punctuation, keeping each one's position in the original (replacement must not disturb other sentences). */
 function splitClauses(text) {
   const source = String(text ?? '');
   const out = [];
@@ -323,14 +323,14 @@ function splitClauses(text) {
   return out;
 }
 
-/** 最长公共子序列长度（按字符） */
+/** Longest common subsequence length (by character) */
 function lcsLength(a, b) {
   return lcsMatch(a, b).length;
 }
 
 /**
- * 最长公共子序列 + 它在 b 里覆盖的区间。
- * 区间用来把"顺带截进来的上一句/下一句"剪掉：字幕带上常常同时有两条字幕。
+ * Longest common subsequence + the interval of b it covers.
+ * The interval trims away "the previous/next line caught along with it": a band often holds two subtitles at once.
  */
 function lcsMatch(a, b) {
   const m = a.length;

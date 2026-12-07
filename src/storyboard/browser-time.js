@@ -1,25 +1,28 @@
 /**
- * browser-time.js — 直接从浏览器里读 `video.currentTime`，毫秒级准。
+ * browser-time.js — reads `video.currentTime` straight from the browser, accurate to the millisecond.
  *
- * 为什么需要：Windows 的 SMTC 只在**事件时**刷新（起播/暂停/拖动/切集），
- * 连续播放期间能几分钟不动。实测两次刷新隔过 143 s、216 s —— 那段时间里
- * "用户看到第几秒"只能靠墙钟外推，暂停/缓冲一插进来就错。
+ * Why needed: Windows SMTC only refreshes **on events** (play/pause/seek/episode switch),
+ * and can sit still for minutes during continuous playback. Measured gaps of 143 s and
+ * 216 s between refreshes — during that time "which second the user is on" can only be
+ * extrapolated from a wall clock, and any pause/buffering throws it off.
  *
- * 浏览器里那个 `<video>` 元素的 `currentTime` 是**真的**，只要浏览器开了调试端口：
+ * The `<video>` element's `currentTime` in the browser is **real**, as long as the browser
+ * runs with a debug port:
  *
  *   msedge.exe --remote-debugging-port=9222
  *
- * 然后走 CDP（Chrome DevTools Protocol）：
- *   GET  http://127.0.0.1:9222/json        → 找到页面目标
- *   WS   Runtime.evaluate                  → 读 currentTime / paused / duration / location.href
+ * then talks CDP (Chrome DevTools Protocol):
+ *   GET  http://127.0.0.1:9222/json        → locate the page target
+ *   WS   Runtime.evaluate                  → read currentTime / paused / duration / location.href
  *
- * 顺带的好处：**拿得到当前网页地址**，源解析不用再靠标题猜。
+ * Side benefit: **the current page URL is available**, so source resolution no longer has to
+ * guess from the title.
  *
- * 没有调试端口就返回 null，调用方退回 SMTC。不报错、不打扰。
+ * Without a debug port it returns null and the caller falls back to SMTC. No errors, no noise.
  */
 
-// 默认 9333 而不是 9222：9222 是 Chrome DevTools 的惯例端口，容易被别的 Electron 应用占掉
-// （实测这台机器上 WorkBuddy 自己就占着 9222，盲连会读到它的界面）。
+// Default 9333 instead of 9222: 9222 is the conventional Chrome DevTools port, often taken
+// by other Electron apps (on this machine WorkBuddy itself holds 9222; a blind connect would read its UI).
 const DEFAULT_PORT = 9333;
 
 import { spawn } from 'node:child_process';
@@ -29,14 +32,15 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 /**
- * 从 `~/.dsh/video.json` 读端口配置。
+ * Read the port config from `~/.dsh/video.json`.
  *
- * 为什么要文件而不是只认环境变量：DSH 桌面版的宿主进程 env 由启动器决定，
- * 用户 `setx` 之后插件仍然读不到（这个坑今天已经踩过一次）。文件不依赖 env 传播。
+ * Why a file instead of only environment variables: the DSH desktop host process env is
+ * decided by its launcher, so even after the user runs `setx` the plugin still can't see it
+ * (this pitfall has already bitten once today). A file does not depend on env propagation.
  *
  *   { "browserPort": 9333 }
  */
-/** `~/.dsh/video.json` 里的 launchBrowser（默认关：不要替用户随便开程序） */
+/** `launchBrowser` in `~/.dsh/video.json` (off by default: don't launch programs on the user's behalf) */
 export function configuredLaunch(env = process.env) {
   const home = env.DSH_HOME || join(env.USERPROFILE || env.HOME || homedir(), '.dsh');
   try {
@@ -54,17 +58,18 @@ export function configuredPort(env = process.env) {
     const n = Number(cfg?.browserPort);
     if (Number.isFinite(n) && n > 0) return n;
     if (cfg?.browserPort === false || cfg?.browser === false) return null;
-  } catch { /* 没有配置文件就是没开 */ }
+  } catch { /* no config file means not enabled */ }
   const fromEnv = Number(env.DSH_BROWSER_DEBUG_PORT);
   return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : null;
 }
 
 /**
- * 这个地址像不像"某个视频的页面"？
+ * Does this URL look like "a specific video's page"?
  *
- * 为什么需要：C站**首页**上就挂着自动播放的推荐视频，`document.querySelector('video')` 也有值。
- * 但 `https://www.bilibili.com/` 不是任何一条视频，拿去喂 yt-dlp 只会得到
- * "this site is not supported"。判定要卡在地址上，而不是"页面上有没有 <video>"。
+ * Why needed: the Bilibili **home page** itself carries autoplaying recommended videos and
+ * `document.querySelector('video')` returns an element. But `https://www.bilibili.com/`
+ * is not any single video; feeding it to yt-dlp only yields "this site is not supported".
+ * The check must key on the URL, not "does the page have a <video>".
  */
 export function looksLikeVideoUrl(url) {
   if (typeof url !== 'string' || !url) return false;
@@ -80,7 +85,8 @@ export function looksLikeVideoUrl(url) {
 
 /**
  * `file:///D:/a%20b.mp4` → `D:/a b.mp4`
- * 本地视频用浏览器打开时，页面地址就是这个视频的路径 —— 正好当 input 用，不必再问用户。
+ * When a local video is opened in the browser, the page URL is exactly the video's path —
+ * usable as input directly, no need to ask the user again.
  */
 export function fileUrlToPath(url) {
   if (typeof url !== 'string' || !url.startsWith('file://')) return null;
@@ -94,7 +100,7 @@ export function fileUrlToPath(url) {
   }
 }
 
-/** 列出调试端口暴露的页面目标 */
+/** List the page targets exposed by the debug port */
 export async function listTargets({ port = DEFAULT_PORT, timeoutMs = 1200 } = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -110,7 +116,7 @@ export async function listTargets({ port = DEFAULT_PORT, timeoutMs = 1200 } = {}
   }
 }
 
-/** 挑一个"正在放视频"的页面：优先 C站，其次任何带 video 的页面 */
+/** Pick a "playing video" page: prefer Bilibili, then any page with a video */
 export function pickVideoTarget(targets) {
   const pages = (targets ?? []).filter((t) => t.type === 'page' && t.webSocketDebuggerUrl);
   if (pages.length === 0) return null;
@@ -124,7 +130,7 @@ export function pickVideoTarget(targets) {
   return scored[0].n > 0 ? scored[0].t : pages[0];
 }
 
-/** 在某个页面里求值一次（一条 CDP 往返，约 10–30 ms） */
+/** Evaluate once in a given page (one CDP round trip, ~10–30 ms) */
 export function evaluate(wsUrl, expression, { timeoutMs = 1500 } = {}) {
   return new Promise((resolve) => {
     let ws;
@@ -132,7 +138,7 @@ export function evaluate(wsUrl, expression, { timeoutMs = 1500 } = {}) {
     const finish = (v) => {
       if (done) return;
       done = true;
-      try { ws?.close(); } catch { /* 已关 */ }
+      try { ws?.close(); } catch { /* already closed */ }
       resolve(v);
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
@@ -180,25 +186,26 @@ const SNAPSHOT_EXPR = `(() => {
 })()`;
 
 /**
- * 读浏览器里的真实播放位置。
+ * Read the real playback position from the browser.
  * @returns {Promise<null | {pos:number, dur:number|null, paused:boolean, url:string, title:string, port:number}>}
  */
 export async function readBrowserPosition({ port = DEFAULT_PORT, timeoutMs = 1500, maxPages = 8 } = {}) {
   const targets = await listTargets({ port, timeoutMs });
   if (!targets) return null;
   const pages = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl)
-    // **跳过 Electron 宿主自己的页面**：WorkBuddy / VSCode 这类应用也会开调试端口，
-    // 页面里还有 <video>（实测 WorkBuddy 的 9222 上就有一个 5 秒的 video）。
-    // 不排除的话会读到宿主自己的界面元素，而不是用户在看的那支片子。
+    // **Skip the Electron host's own pages**: apps like WorkBuddy / VSCode also open debug ports,
+    // and their pages can contain a <video> (measured: WorkBuddy's 9222 has a 5-second video).
+    // Without this exclusion we would read the host's own UI elements instead of what the user is watching.
     .filter((t) => {
       const u = t.url ?? '';
       return !u.includes('app.asar') && !u.startsWith('devtools:') && !u.includes('vscode');
     });
   if (pages.length === 0) return null;
 
-  // **挨个问 "你这儿有 video 吗"**，而不是靠 URL 猜。
-  // 实测踩过：同一台浏览器开着 7 个页面，靠 URL 打分选中了没有视频的那个，
-  // 于是永远读到 -1 —— 而 C站页面好好的。URL 只能用来排序，不能用来判断。
+  // **Ask each page "do you have a video?"** instead of guessing from URLs.
+  // Measured pitfall: one browser had 7 pages open; URL scoring picked the one without a
+  // video, so we read -1 forever — while the Bilibili page was perfectly fine. URLs can
+  // order candidates; they cannot decide.
   const ordered = [
     ...pages.filter((t) => /bilibili\.com|\/video\//i.test(t.url ?? '')),
     ...pages.filter((t) => !/bilibili\.com|\/video\//i.test(t.url ?? '')),
@@ -209,21 +216,23 @@ export async function readBrowserPosition({ port = DEFAULT_PORT, timeoutMs = 150
     const snap = await evaluate(t.webSocketDebuggerUrl, SNAPSHOT_EXPR, { timeoutMs });
     if (!snap || typeof snap.pos !== 'number') continue;
     const cand = { ...snap, port };
-    // 正在播的优先；暂停的也能用，但排在后面
+    // Playing pages win; paused ones are usable too but rank lower
     if (!snap.paused && !snap.ended) { best = cand; break; }
     if (!best) best = cand;
   }
   if (!best) return null;
 
   /*
-   * **`paused` 会误报**，这是实测出来的：用户坚称在播，接口一路回 `paused`，
-   * 而且 66 秒挂钟时间里 currentTime 只走了 8.6 秒（慢 3 倍多），之后又突然跳到 01:24。
-   * 单看 `v.paused` 会把"其实在播"判成"暂停"，上层就反复让用户"按一下播放"——观感极差。
+   * **`paused` can lie** — measured in the field: the user was clearly watching, yet the API
+   * kept reporting `paused`, and over 66 wall-clock seconds currentTime advanced only 8.6 s
+   * (3×+ slower), then suddenly jumped to 01:24. Trusting `v.paused` alone misjudges
+   * "actually playing" as "paused", and the upper layer nags the user to "press play"
+   * over and over — terrible experience.
    *
-   * 所以这里三路互证：
-   *   ① `v.paused` 为 false            → 一定在播
-   *   ② currentTime 相对上次读数确实前进了 → 即使 paused 说是暂停，也判在播
-   *   ③ 两次读数完全没动               → 记成 stale，让上层能区分"真暂停"和"读不到"
+   * So three signals cross-check here:
+   *   ① `v.paused` is false                     → definitely playing
+   *   ② currentTime advanced vs the last read   → playing, even if paused says so
+   *   ③ two consecutive reads identical         → mark stale, letting the upper layer tell "real pause" from "unreadable"
    */
   const now = Date.now();
   const prev = lastSnapByPort.get(port);
@@ -239,7 +248,7 @@ export async function readBrowserPosition({ port = DEFAULT_PORT, timeoutMs = 150
 
   return {
     ...best,
-    // 覆盖掉 DOM 那个会误报的 paused；原始值留档，排查时能对照
+    // Overrides the DOM's lying `paused`; raw value kept on record for troubleshooting
     paused: !playing,
     rawPaused: best.paused,
     playing,
@@ -248,28 +257,29 @@ export async function readBrowserPosition({ port = DEFAULT_PORT, timeoutMs = 150
   };
 }
 
-/** 每个端口最近一次读数：用来判断 currentTime 有没有真的在走 */
+/** Last snapshot per port: used to tell whether currentTime is actually moving */
 const lastSnapByPort = new Map();
 
 /**
- * 「浏览器到底在不在」—— 一次调用同时回答三件事：端口开没开 / 有没有标签页挂着 <video> /
- * 视频在播还是暂停。
+ * "Is the browser actually there?" — one call answers three things at once: is the port open /
+ * is there a tab with a <video> / is the video playing or paused.
  *
- * ## 为什么必须有这个函数
+ * ## Why this function must exist
  *
- * `readBrowserPosition()` 读不到时返回 `null`，而调用方一律写成
- * `.catch(() => null)`（watch-run 里有 7 处）。于是**"浏览器没开"和"浏览器开着但没视频"
- * 在上层看起来一模一样**——都是"没有位置"。模型只能拿"有没有位置"去倒推"浏览器在不在"，
- * 而这两件事根本不是一回事：SMTC 那条路是系统级的，VLC、电影和电视、另一个没开调试端口的
- * Edge 窗口都能给它一个位置。结果就是"有位置" ≠ "你在看的那只浏览器开着"，
- * 模型对着空气写台词，还以为一切正常。
+ * `readBrowserPosition()` returns `null` when it can't read, and callers uniformly write
+ * `.catch(() => null)` (7 places in watch-run). So **"browser not running" and "browser
+ * running but no video" look identical upstream** — both are "no position". The model can
+ * only infer "is the browser there" from "is there a position", yet these are not the same
+ * thing at all: the SMTC path is system-level, and VLC, Movies & TV, or another Edge window
+ * without a debug port can all supply a position. The result is "has a position" ≠ "the
+ * browser you are watching is open", and the model narrates into thin air believing all is well.
  *
- * 这里把状态说死，不给上层猜的空间：
- *   unconfigured  没配调试端口（只可能走 SMTC）
- *   closed        端口不通 → 浏览器没开 / 没带调试参数启动
- *   no-video      端口通、标签页也有，但没有一个页面挂着 <video>
- *   watching      读到了具体进度（带 url / title / playing / pos）
- *   error         探测本身抛了，连"开没开"都不知道
+ * This spells the state out, leaving the upper layer nothing to guess:
+ *   unconfigured  no debug port configured (SMTC is the only path)
+ *   closed        port unreachable → browser not running / started without debug flags
+ *   no-video      port reachable and tabs exist, but no page carries a <video>
+ *   watching      concrete progress read (with url / title / playing / pos)
+ *   error         the probe itself threw; not even "port open?" is known
  *
  * @returns {Promise<{state:'unconfigured'|'closed'|'no-video'|'watching'|'error', port:number|null,
  *   url?:string, title?:string, pos?:number, dur?:number|null, paused?:boolean, playing?:boolean,
@@ -309,19 +319,20 @@ export async function probeBrowser({ port = DEFAULT_PORT, timeoutMs = 1200 } = {
 }
 
 /**
- * 由**插件自己**把浏览器拉起来。
+ * The **plugin itself** brings the browser up.
  *
- * 为什么不能靠外部脚本代劳：我这边的工具进程跑在一个 Job Object 里，
- * 它派生出去的子进程（哪怕 detached + unref）会随这个 job 一起被回收——
- * 实测两次：窗口开起来、7 秒后读得到、再 10 秒整个浏览器连同用户自己的 Edge 一起没了。
- * 而插件是跑在 DSH 里的长期进程，它 spawn 出去的浏览器才活得下来。
+ * Why an external script can't do it: my tool process runs inside a Job Object, and any child
+ * it spawns (even detached + unref) gets reaped together with that job — measured twice:
+ * window opens, readable after 7 s, then 10 s later the whole browser including the user's
+ * own Edge is gone. The plugin, however, is a long-lived process inside DSH; only a browser
+ * it spawns survives.
  *
- * 所以：想在"打开视频时自动就有端口"，只能是插件来起。
+ * So: "port already open when the video opens" can only come from the plugin launching it.
  */
 export function launchBrowser({
   port = DEFAULT_PORT, url = '', profileDir = null, exe = null, taskScheduler = true,
 } = {}) {
-  // 不能只认 x86 那条：只装了 Chrome 的机器上，自动起浏览器这条路会直接死
+  // Don't match only the x86 entry: on machines with Chrome-only installs, auto-launch would die outright
   const EDGE_CANDIDATES = [
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
     'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
@@ -334,11 +345,12 @@ export function launchBrowser({
   const profile = profileDir ?? join(homedir(), '.dsh', 'edge-watch');
   if (!existsSync(edge)) return { ok: false, reason: 'edge-not-found' };
   mkdirSync(profile, { recursive: true });
-  // **清掉上次的会话**：用独立 profile 冷启动时，Edge 会自动恢复上次开的标签页，
-  // 于是旧视频页 + 陪看页每启动一次就多一份，标签栏越积越乱。
-  // 这里清的是 session 文件，不影响登录态（Cookie / Local Storage 都在别处）。
+  // **Clear the previous session**: on cold start with a dedicated profile, Edge restores last
+  // time's tabs, so each launch adds another stale video page + watch-along page and the tab
+  // bar keeps growing. Only session files are removed here; login state is untouched
+  // (Cookies / Local Storage live elsewhere).
   for (const sub of ['Sessions', join('Default', 'Sessions')]) {
-    try { rmSync(join(profile, sub), { recursive: true, force: true }); } catch { /* 删不掉就算了 */ }
+    try { rmSync(join(profile, sub), { recursive: true, force: true }); } catch { /* can't delete, fine */ }
   }
   const args = [
     `--remote-debugging-port=${port}`,
@@ -349,39 +361,42 @@ export function launchBrowser({
     ...(url ? [url] : []),
   ];
 
-  // **Windows 上走计划任务**：普通 spawn 出去的进程会留在调用者的 Job Object 里，
-  // 调用方一退出就被回收（实测：窗口开起来、3 秒后整个浏览器消失）。
-  // 计划任务由 Task Scheduler 服务启动，不在那个 job 里，才能真正活下来。
+  // **On Windows go through a scheduled task**: normally spawned processes stay inside the
+  // caller's Job Object and are reaped as soon as it exits (measured: window opens, 3 s later
+  // the entire browser vanishes). A scheduled task is started by the Task Scheduler service,
+  // outside that job — only then does it truly survive.
   if (process.platform === 'win32' && taskScheduler !== false) {
-    // 任务名**不带端口**。以前是 `DSH-Edge-Watch-${port}`，端口一改就多一个任务 ——
-    // 机器上实测已经积了两个（DSH-Edge-Watch / DSH-Edge-Watch-9333），每个都是独立定义，
-    // 用户根本不知道该删哪个。名字固定，端口写进参数里。
+    // Task name carries **no port**. It used to be `DSH-Edge-Watch-${port}`; every port change
+    // minted another task — two had already accumulated on this machine (DSH-Edge-Watch /
+    // DSH-Edge-Watch-9333), each an independent definition the user had no idea how to clean
+    // up. Fixed name; the port goes into the arguments.
     const task = 'DSH-Edge-Watch';
 
-    // 顺手清掉历史上按端口命名的那些变体，别再长新的
+    // Clean up the historical port-suffixed variants while at it; don't grow new ones
     try {
       execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
         "$ErrorActionPreference='SilentlyContinue'; "
         + "Get-ScheduledTask -TaskName 'DSH-Edge-Watch-*' | Unregister-ScheduledTask -Confirm:$false"],
       { stdio: 'ignore', windowsHide: true, timeout: 15_000 });
-    } catch { /* 清不掉也不影响启动 */ }
+    } catch { /* cleanup failed, launch can proceed anyway */ }
     const quoted = args.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ');
     const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
 
-    // **顺序：PowerShell cmdlet 在前，schtasks.exe 在后。别调回去。**
-    // 为什么：schtasks.exe 在不少机器的"程序黑名单"里（安全策略直接拦，报 PROGRAM BLOCKED
-    // ... schtasks.exe），失败后只能退回 spawn —— 而 spawn 在 Job 对象里活不过几秒。
-    // 旧顺序（先 schtasks）的实测后果：**每次启动，用户的浏览器都会被关一次**。
+    // **Order: PowerShell cmdlet first, schtasks.exe second. Do not swap them back.**
+    // Why: on many machines schtasks.exe sits on an "application blocklist" (security policy
+    // blocks it outright, reporting PROGRAM BLOCKED ... schtasks.exe); on failure we can only
+    // fall back to spawn — which lives seconds inside a Job Object. Consequence of the old
+    // order (schtasks first), measured: **every launch killed the user's browser once**.
     //
-    // 还有一条：任务**已存在就只 Start，不要 Register**。
-    // Register-ScheduledTask -Force 会重写任务定义，正在跑的那个实例会被一起终止 ——
-    // 表现就是"用户看着看着，浏览器被关了"。只有任务不存在时才创建。
+    // One more rule: if the task **already exists, only Start it — never Register**.
+    // Register-ScheduledTask -Force rewrites the task definition, terminating the running
+    // instance too — i.e. "the browser closes mid-watch". Create only when the task is absent.
     try {
       execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
         `$ErrorActionPreference='Stop'; Start-ScheduledTask -TaskName ${q(task)}`],
       { stdio: 'ignore', windowsHide: true, timeout: 20_000 });
       return { ok: true, via: 'scheduled-task', task, port, profile };
-    } catch { /* 任务不存在 → 下面创建 */ }
+    } catch { /* task doesn't exist → created below */ }
 
     try {
       execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', [
@@ -391,19 +406,20 @@ export function launchBrowser({
         `Start-ScheduledTask -TaskName ${q(task)}`,
       ].join('; ')], { stdio: 'ignore', windowsHide: true, timeout: 20_000 });
       return { ok: true, via: 'scheduled-task-new', task, port, profile };
-    } catch { /* 没有 PowerShell / 没有注册任务的权限，往下走 */ }
+    } catch { /* no PowerShell / no task-registration permission, fall through */ }
 
-    // 没有 PowerShell 的机器才用 schtasks.exe（本机它在黑名单里，永远失败）
+    // Machines without PowerShell fall back to schtasks.exe (blocklisted here; it always fails)
     try {
       execFileSync('schtasks', ['/create', '/tn', task, '/tr', `"${edge}" ${quoted}`,
         '/sc', 'once', '/st', '23:59', '/f'], { stdio: 'ignore', windowsHide: true, timeout: 15_000 });
       execFileSync('schtasks', ['/run', '/tn', task], { stdio: 'ignore', windowsHide: true, timeout: 15_000 });
       return { ok: true, via: 'schtasks', task, port, profile };
-    } catch { /* 没权限就往下走 */ }
+    } catch { /* no permission, fall through */ }
   }
 
-  // 最后兜底：spawn。**它多半活不过调用方退出**（Job Object 会回收整棵子进程树），
-  // 只适合"起完立刻读一次"的场景。看到 via:'spawn' 就知道浏览器随时会消失。
+  // Last resort: spawn. **It rarely outlives the caller** (the Job Object reaps the whole
+  // child tree), fitting only "launch then read once immediately". Seeing via:'spawn' means
+  // the browser can vanish at any moment.
   try {
     const child = spawn(edge, args, { detached: true, stdio: 'ignore' });
     child.unref();
@@ -413,7 +429,7 @@ export function launchBrowser({
   }
 }
 
-/** 等端口起来（最多等 timeoutMs），返回是否起来了 */
+/** Wait for the port to come up (up to timeoutMs); returns whether it did */
 export async function waitForPort(port, { timeoutMs = 8000, stepMs = 400 } = {}) {
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
@@ -425,19 +441,20 @@ export async function waitForPort(port, { timeoutMs = 8000, stepMs = 400 } = {})
   return false;
 }
 
-/** 调试端口开没开（用于给用户一句明确的提示，而不是让功能悄悄退化） */
+/** Is the debug port open? (for a clear one-line message instead of a silent feature downgrade) */
 export async function hasDebugPort({ port = DEFAULT_PORT } = {}) {
   return (await listTargets({ port })) !== null;
 }
 
 /**
- * 从浏览器里直接读 cookie，转成 Netscape 格式给 yt-dlp 用。
+ * Read cookies straight from the browser and convert them to Netscape format for yt-dlp.
  *
- * 为什么比"手动导出"好：用户要做的只有一件事——**在带端口的那个窗口里登录一次**。
- * 之后插件自己去要 cookie，不需要他找扩展、找文件、找路径。
+ * Why this beats "manual export": the user's only job is to **log in once in the
+ * debug-port window**. Afterwards the plugin fetches cookies by itself — no extensions,
+ * files, or paths to hunt down.
  *
- * 走的是 CDP 的浏览器级端点（/json/version → Storage.getCookies），能拿到全部 cookie，
- * 不受当前页面域限制。
+ * Uses CDP's browser-level endpoint (/json/version → Storage.getCookies), which returns all
+ * cookies regardless of the current page's domain.
  */
 export async function readBrowserCookies({ port = DEFAULT_PORT, timeoutMs = 4000 } = {}) {
   let wsUrl;
@@ -457,7 +474,7 @@ export async function readBrowserCookies({ port = DEFAULT_PORT, timeoutMs = 4000
   const cookies = await new Promise((resolve) => {
     let ws;
     let done = false;
-    const finish = (v) => { if (done) return; done = true; try { ws?.close(); } catch { /* 已关 */ } resolve(v); };
+    const finish = (v) => { if (done) return; done = true; try { ws?.close(); } catch { /* already closed */ } resolve(v); };
     const timer = setTimeout(() => finish(null), timeoutMs);
     try { ws = new WebSocket(wsUrl); } catch { clearTimeout(timer); return resolve(null); }
     ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Storage.getCookies' }));
@@ -475,7 +492,7 @@ export async function readBrowserCookies({ port = DEFAULT_PORT, timeoutMs = 4000
   return Array.isArray(cookies) ? cookies : null;
 }
 
-/** cookie 数组 → Netscape cookies.txt 文本（yt-dlp 认这个格式） */
+/** cookie array → Netscape cookies.txt text (the format yt-dlp understands) */
 export function cookiesToNetscape(cookies) {
   const lines = ['# Netscape HTTP Cookie File', '# generated from the debug-port browser', ''];
   for (const c of cookies ?? []) {
@@ -489,7 +506,7 @@ export function cookiesToNetscape(cookies) {
   return `${lines.join('\n')}\n`;
 }
 
-/** 把浏览器 cookie 落盘，返回文件路径（失败返回 null） */
+/** Write browser cookies to disk; returns the file path (null on failure) */
 export async function writeBrowserCookiesFile({ port = DEFAULT_PORT, dir = null } = {}) {
   const cookies = await readBrowserCookies({ port });
   if (!cookies || cookies.length === 0) return null;

@@ -26,7 +26,7 @@
 > 它会把 ffmpeg / yt-dlp / ASR / 缓存目录挨个查一遍，每条后面直接跟"你要做什么"。
 > **用户反馈里一半以上不是 bug，是没配 ASR、或者装完 ffmpeg 没重启 DSH。**
 >
-> - 手把手第一次：[docs/入门-五分钟.zh.md](docs/入门-五分钟.zh.md)（每一步都写了"你应该看到什么"）
+> - 手把手第一次：[docs/getting-started-5min.zh.md](docs/getting-started-5min.zh.md)（每一步都写了"你应该看到什么"）
 > - 报错原话对照：[docs/FAQ.zh.md](docs/FAQ.zh.md)（17 条，全部来自真实反馈）
 
 ## 现在可以直接贴链接

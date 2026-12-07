@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * scan-stats — 分数分布与阈值扫描。调阈值前先看这个，别靠猜。
+ * scan-stats — score distribution and threshold sweep. Look at this before tuning the
+ * threshold; don't guess.
  *
  *   node bin/scan-stats.mjs <video> [--step 2]
  *
- * 输出：分位数、各阈值下的切点数、切点间隔统计（判断是否有误检成簇）。
+ * Output: quantiles, cut-point counts per threshold, and cut-gap statistics (to judge
+ * whether false detections cluster).
  */
 import { args as parse } from './_args.mjs';
 import { probeVideo } from '../src/storyboard/probe.js';
@@ -26,18 +28,18 @@ const q = (p) => scores[Math.min(scores.length - 1, Math.floor(scores.length * p
 
 console.log(`[probe] ${info.width}x${info.height} ${info.fps.toFixed(2)}fps ${info.duration.toFixed(1)}s ` +
   `${info.hasAudio ? 'audio' : 'no-audio'}${info.hasSubtitle ? ' subtitle' : ''}`);
-console.log(`[scan] ${frames} 帧 / ${ms}ms (${(info.duration / (ms / 1000)).toFixed(1)}x realtime)`);
-console.log(`[分数] p50=${q(0.5).toFixed(1)} p90=${q(0.9).toFixed(1)} p95=${q(0.95).toFixed(1)} ` +
+console.log(`[scan] ${frames} frames / ${ms}ms (${(info.duration / (ms / 1000)).toFixed(1)}x realtime)`);
+console.log(`[scores] p50=${q(0.5).toFixed(1)} p90=${q(0.9).toFixed(1)} p95=${q(0.95).toFixed(1)} ` +
   `p99=${q(0.99).toFixed(1)} max=${scores.at(-1).toFixed(1)}`);
-console.log('[阈值 → 切点数 → 平均间隔]');
+console.log('[threshold → cut count → avg gap]');
 const step = Math.max(1, Number(opt.step));
 for (let th = 10; th <= 60; th += step) {
   const hits = stats.filter((s) => s.score >= th).map((s) => s.t);
   const gaps = hits.slice(1).map((t, i) => t - hits[i]);
   const minGap = gaps.length ? Math.min(...gaps) : NaN;
   const near = gaps.filter((g) => g < 1.0).length;
-  console.log(`  ${String(th).padStart(3)}  → ${String(hits.length).padStart(4)} 个` +
-    `  → 平均 ${hits.length > 1 ? (info.duration / hits.length).toFixed(1) : '—'}s/个` +
-    `  → 最短间隔 ${Number.isFinite(minGap) ? minGap.toFixed(2) + 's' : '—'}` +
-    `  → <1s 的密集簇 ${near} 处`);
+  console.log(`  ${String(th).padStart(3)}  → ${String(hits.length).padStart(4)} cuts` +
+    `  → avg ${hits.length > 1 ? (info.duration / hits.length).toFixed(1) : '—'}s/cut` +
+    `  → min gap ${Number.isFinite(minGap) ? minGap.toFixed(2) + 's' : '—'}` +
+    `  → ${near} cluster(s) closer than 1s`);
 }

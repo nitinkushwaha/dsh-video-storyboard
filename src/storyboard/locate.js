@@ -1,19 +1,22 @@
 /**
- * locate.js — 把"那句话在第几分钟"变成一次文本查询。
+ * locate.js - turns "which minute says that line" into one text query.
  *
- * 为什么需要：模型想知道一句台词的位置时，现在只有两条路 —— 通读清单（贵、且清单有分页），
- * 或者整段 zoom 再看一遍（一张图的钱）。而这句话其实**已经在转写结果里了**，本来就该零成本。
+ * Why it exists: when the model wants a line's position there are only two paths today -
+ * read the whole manifest (expensive, and paginated) or zoom over the span again (one image
+ * worth of tokens). Yet the line is **already in the transcript**; it should cost nothing.
  *
- * 这里只做匹配，不碰 ffmpeg、不出图。返回的时间段可以直接喂给 video_zoom。
+ * Matching only: no ffmpeg, no images. The returned windows feed straight into video_zoom.
  */
 
-/** 归一化：去标点空白、转小写。中文按字比，英文按词比，两种都能用 */
+/** Normalization: strip punctuation/whitespace, lowercase. CJK compares per character,
+ * English per word; both work. The punctuation class keeps its CJK members as escapes -
+ * they match transcript text (logic, not copy). */
 const norm = (s) => String(s ?? '')
   .toLowerCase()
   .replace(/[\s\u3000]+/g, '')
-  .replace(/[，。！？、；：""''（）《》…—,.!?;:"'()<>[\]{}~`]/g, '');
+  .replace(/[\uff0c\u3002\uff01\uff1f\u3001\uff1b\uff1a\u201c\u201d\u2018\u2019\uff08\uff09\u300a\u300b\u2026\u2014,.!?;:"'()<>[\]{}~`]/g, '');
 
-/** 最长公共子串长度（归一化后按字符） */
+/** Longest common substring length (per character, after normalization) */
 function lcsLength(a, b) {
   if (!a || !b) return 0;
   const m = a.length;
@@ -33,9 +36,10 @@ function lcsLength(a, b) {
 }
 
 /**
- * 在一组带时间码的片段里找最像 query 的几段。
+ * Find the segments most similar to `query` among timecoded segments.
  *
- * 打分 = 最长公共子串 / query 长度；完全包含再加一档，避免"包含查询词的短句"输给"更长的相似句"。
+ * Score = LCS / query length; full containment adds a bonus so that "a short line containing
+ * the query" does not lose to "a longer similar sentence".
  *
  * @param {Array<{from:number,to:number,text:string}>} segments
  * @param {string} query
@@ -61,16 +65,17 @@ export function matchSegments(segments, query, { max = 5, minScore = 0.34 } = {}
       });
     }
   }
-  // 同分时**短句优先**：查询"记忆管理局"时，"记忆管理局"（整句就是它）比
-  // "记忆管理局的人来了"（只是包含）更可能是用户想找的那一句。
+  // On ties **shorter lines win**: querying "Memory Bureau" prefers the segment that IS
+  // "Memory Bureau" over one that merely contains it ("the Memory Bureau people arrived").
   return scored
     .sort((a, b) => b.score - a.score || a.text.length - b.text.length || a.from - b.from)
     .slice(0, max);
 }
 
-/* ---------------------------------------------------------------- 转写缓存 */
+/* ---------------------------------------------------------------- transcript cache */
 
-/** 同进程内按路径缓存最近一次的转写 —— storyboard 之后紧接着 locate 是最常见的顺序 */
+/** In-process per-path cache of the latest transcript - locate right after storyboard is
+ * the most common order */
 const recent = new Map();
 const MAX_ENTRIES = 4;
 
@@ -90,8 +95,9 @@ export function forgetSegments() {
 }
 
 /**
- * 把匹配结果格式化成一段给模型看的文字。
- * 刻意**不写**"应该是第 3 分钟"这种结论 —— 只给时间码和原文，判断留给模型。
+ * Format matches as model-facing text.
+ * Deliberately **no verdicts** like "this should be minute 3" - only timecodes and quoted
+ * text; the judgment stays with the model.
  */
 export function formatMatches(query, matches, { total = 0 } = {}) {
   if (matches.length === 0) {
@@ -102,7 +108,7 @@ export function formatMatches(query, matches, { total = 0 } = {}) {
   return [
     `matches for "${query}" (${matches.length} of ${total} segments):`,
     ...lines,
-    'Feed any of these windows to video_zoom({ from, to }) — no need to re-read the whole film.',
+    'Feed any of these windows to video_zoom({ from, to }) - no need to re-read the whole film.',
   ].join('\n');
 }
 

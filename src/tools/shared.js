@@ -1,9 +1,10 @@
 /**
- * tools/shared.js — 分镜类工具（storyboard / zoom）共用的宿主胶水。
+ * tools/shared.js - host glue shared by the storyboard-style tools (storyboard / zoom).
  *
- * 这里只做"把库层的结果变成宿主认得的返回值"：提交附件、渲染清单。
- * **不要在这里读 args** —— 每个工具的 schema 各自独立，共用的读法会让
- * `test/schema-audit.test.mjs` 分不清某个参数到底属于哪个工具。
+ * This layer only turns library results into return values the host understands: attaching
+ * images and rendering sheets. **Do not read args here** - each tool's schema stands alone;
+ * a shared read would leave `test/schema-audit.test.mjs` unable to tell which tool owns
+ * a parameter.
  */
 
 import { runStoryboard } from '../storyboard/pipeline.js';
@@ -12,21 +13,22 @@ import { hostSpeechToText } from '../storyboard/host-asr.js';
 import { notifyDelivery } from '../storyboard/offload.js';
 
 /**
- * 从 cordis 上下文里取一个**可选**服务（取不到返回 null，绝不抛）。
+ * Fetch an **optional** service from the cordis context (returns null when absent, never throws).
  *
- * ## 为什么不能用 `ctx?.attachments?.saveImage`
+ * ## Why `ctx?.attachments?.saveImage` is not enough
  *
- * cordis 的 `ctx` 是个 Proxy：服务**没在 `inject` 里声明**时，它的 `get` 陷阱会
- * **直接抛** `cannot get property "attachments" without inject`。`?.` 只挡
- * `null` / `undefined`，**挡不住异常** —— 所以 `ctx?.attachments?.saveImage` 看着像
- * 运行期探测，在真宿主里照样炸。
+ * cordis's `ctx` is a Proxy: when the service **was not declared in `inject`**, its `get`
+ * trap **throws outright** with `cannot get property "attachments" without inject`.
+ * `?.` only guards against `null` / `undefined`, **not exceptions** - so
+ * `ctx?.attachments?.saveImage` looks like a runtime probe yet still blows up in a real host.
  *
- * 这是 0.5.9 的回归：为了修"装插件卡死"把 `attachments` 从 `inject` 里去掉，
- * 而访问点只是加了个 `?.`，用户装上去就得到 `cannot get property "attachments"
- * without inject`（2026-11-01 用户实报）。
+ * This is a 0.5.9 regression: `attachments` was dropped from `inject` to fix "plugin install
+ * hangs", while the access point merely gained a `?.`, so using it after installing produced
+ * `cannot get property "attachments" without inject` (user report, 2026-11-01).
  *
- * `ctx.get(name)` 是 cordis 给可选依赖的正规取法：服务没注册就返回 `undefined`。
- * 老宿主没有 `get()` 才退回属性访问，并且**整段包在 try 里**。
+ * `ctx.get(name)` is cordis's sanctioned way to read an optional dependency: it returns
+ * `undefined` when the service is not registered. Old hosts without `get()` fall back to
+ * plain property access, with the **whole chain wrapped in try**.
  */
 export function serviceOf(ctx, name) {
   if (!ctx) return null;
@@ -35,24 +37,26 @@ export function serviceOf(ctx, name) {
       const viaGet = ctx.get(name);
       if (viaGet) return viaGet;
     }
-  } catch { /* 没有 get()，或者服务没注册：往下退 */ }
+  } catch { /* no get(), or the service is not registered: fall through */ }
   try {
     return ctx[name] ?? null;
   } catch {
-    return null;      // Proxy 抛的那个 "without inject"，在这里收住
+    return null;      // swallows the Proxy's "without inject" throw
   }
 }
 
 /**
- * 把若干张 PNG 提交成附件。**所有出图的工具都走这里**（storyboard / zoom / video_index）。
+ * Submit several PNGs as attachments. **Every image-producing tool routes through here**
+ * (storyboard / zoom / video_index).
  *
  * @param {object} ctx
  * @param {{data:Buffer, name:string, mediaType?:string}[]} items
- * @returns {Promise<object[]>} 宿主回的附件引用
+ * @returns {Promise<object[]>} the attachment references returned by the host
  */
 export async function attachPngImages(ctx, items) {
-  // **运行期探测，不是 inject 声明**（原因见 src/index.js 的 inject 注释）：
-  // 宿主没注册 attachments 时，插件必须照样能加载、工具照样能跑，只是拿不到图片。
+  // **Runtime probe, not an inject declaration** (see the inject note in src/index.js):
+  // when the host has not registered attachments, the plugin must still load and tools
+  // must still run - only image output is unavailable.
   const attachments = serviceOf(ctx, 'attachments');
   const saveImage = attachments?.saveImage;
   if (typeof saveImage !== 'function') {
@@ -61,25 +65,29 @@ export async function attachPngImages(ctx, items) {
   }
   const images = [];
   for (const item of items) {
-    // **必须 `.call(attachments, ...)`**：新版宿主的 saveImage 内部读 `this.compression`，
-    // 把方法从服务上取下来裸调，`this` 就是 undefined ——
-    // 报的是 `Cannot read properties of undefined (reading 'compression')`（0.2.1-rc.5 实报）。
+    // **Must call `.call(attachments, ...)`**: the newer host's saveImage reads
+    // `this.compression` internally; calling the method bare off the service leaves `this`
+    // undefined and fails with
+    // `Cannot read properties of undefined (reading 'compression')` (seen on 0.2.1-rc.5).
     images.push(await saveImage.call(attachments, {
       data: item.data,
       mediaType: item.mediaType ?? 'image/png',
       name: item.name,
     }));
   }
-  // 图已经进历史了，看一眼要不要把更早的省略掉（**绝不能影响这一轮的交付**）
+  // Images are now in history; check whether earlier ones can be elided
+  // (**never at the cost of this turn's delivery**).
   notifyDelivery();
   return images;
 }
 
 /**
- * 把每张分镜图提交成附件。两个入口各写过一遍这段循环，收成一处 —— mediaType / 命名改一次就够。
+ * Submit each storyboard sheet as an attachment. Both entry points used to duplicate this
+ * loop; it now lives in one place so mediaType / naming only need changing once.
  *
- * 交完顺手 `notifyDelivery()`：图上进了会话历史就跟着每一轮请求走，`src/storyboard/offload.js`
- * 会按 `imageKeep` / `imageKeepMB` 把更早的省略掉（异步、不阻塞、失败只记日志）。
+ * Delivery then calls `notifyDelivery()`: once the images enter session history they ride
+ * along with every turn's request, and `src/storyboard/offload.js` elides older ones per
+ * `imageKeep` / `imageKeepMB` (async, non-blocking, failures only logged).
  */
 export async function attachSheetImages(ctx, result) {
   return attachPngImages(ctx, result.sheets.map((sheet) => ({
@@ -90,11 +98,13 @@ export async function attachSheetImages(ctx, result) {
 }
 
 /**
- * 跑一次管线，**带上宿主的 speechToText**（有就优先，没有就原样走 asr.json/HTTP）。
+ * Run the pipeline once, **with the host's speechToText when available** (otherwise fall
+ * straight back to asr.json / HTTP).
  *
- * 两个工具都必须走这里，不要各自 `runStoryboard()`：
- * `video_zoom` 曾经自己直调，于是同一个文件「分镜能转写、放大变 no-key」（2026-11-02 实报）。
- * 以后再加入口也请先接这个函数。
+ * Both tools must go through here instead of calling `runStoryboard()` themselves:
+ * `video_zoom` once called it directly, so the same file could "transcribe fine for the
+ * sheet yet hit no-key when zooming" (reported 2026-11-02). Wire any new entry point
+ * through this function first.
  */
 export async function runWithHost(ctx, options) {
   const hostAsr = hostSpeechToText(ctx);
@@ -102,16 +112,20 @@ export async function runWithHost(ctx, options) {
 }
 
 /**
- * 跑一次管线，把每张图提交成附件，返回规范值 { images, text }。
+ * Run the pipeline once, attach every image, and return the canonical { images, text }.
  *
- * 预算：单次工具结果有上限，超出会被宿主折进磁盘（模型常常不会去读）。
- * 24k 字符 ≈ 一张 16 格图的完整清单还有余量；超了就在 cell 边界截断并给出续读方式。
+ * Budget: a single tool result has a size cap; beyond it the host folds the overflow to
+ * disk (and the model often never reads it back). 24k characters ~ a full listing for one
+ * 16-cell storyboard sheet with headroom; past that we truncate at cell boundaries and say
+ * how to read the rest.
  */
 export async function runAndAttach(ctx, options, problems, cellRange) {
   if (problems.length > 0) throw new Error(`invalid arguments: ${problems.join('; ')}`);
-  // 宿主有本地 speechToText 时优先用它；没有则 options 原样不变，继续走 asr.json/HTTP。
+  // Prefer the host's local speechToText when present; otherwise leave options untouched
+  // and continue with asr.json / HTTP.
   const result = await runWithHost(ctx, options);
-  // 预演：没有图可提交，也**不去碰 attachments 服务**（干跑不该要求宿主有出图能力）
+  // Dry run: nothing to attach, and **do not touch the attachments service**
+  // (a dry run must not require the host to have image support).
   if (result.planOnly) {
     return { images: [], text: formatPlanPreview(result) };
   }
@@ -120,4 +134,3 @@ export async function runAndAttach(ctx, options, problems, cellRange) {
     text: formatForDetail(result, { detail: options.detail, cellRange }),
   };
 }
-

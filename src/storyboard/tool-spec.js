@@ -1,31 +1,35 @@
 /**
- * storyboard/tool-spec.js — 视频识别那四个工具的 schema 与兜底校验。
+ * storyboard/tool-spec.js — schemas and fallback validation for the four video-recognition tools.
  *
- * `video_storyboard` / `video_zoom` / `video_probe` / `video_locate` 的契约都在这里。
- * 陪看那份不在这里 —— `watch_together` 属于另一个包 `dsh-watch-together`，
- * 契约在它的 `src/tool-spec.js`。两边各自持有自己的契约，谁也别去对方目录里改。
+ * The contracts of `video_storyboard` / `video_zoom` / `video_probe` / `video_locate` all
+ * live here. The watch-along contract is not here — `watch_together` belongs to the other
+ * package `dsh-watch-together`, whose contract is its own `src/tool-spec.js`. Each side owns
+ * its contract; never edit the other's directory.
  *
- * ## 为什么这份文件值得单独存在
+ * ## Why this file deserves to exist on its own
  *
- * 宿主是**按 schema 过滤参数**的：handler 读了、schema 没声明的参数会被静默丢掉，不报错。
- * 这个病今天一次性暴露成四个 PR（#24 #26 #33 + 审计自己扫出来的 loop/ocr/scanHeight/adaptive）。
- * 所以"handler 读了哪些 args"必须能被静态扫出来 —— 一个文件里塞五个 handler 就扫不出边界，
- * 一个文件里塞五份 schema 就会让人改错地方。
+ * The host **filters arguments by schema**: anything a handler reads but the schema doesn't
+ * declare is silently dropped, with no error. This bug surfaced as four PRs in one day
+ * (#24 #26 #33 plus loop/ocr/scanHeight/adaptive found by the audit itself). So "which args
+ * does the handler read" must be statically scannable — five handlers in one file have no
+ * scannable boundary, and five schemas in one file invite edits at the wrong place.
  *
- * 加参数时跑 `test/schema-audit.test.mjs`。
+ * When adding an argument, run `test/schema-audit.test.mjs`.
  */
 
 /**
- * tool-spec.js — 工具定义（**不含 execute**）。
+ * tool-spec.js — tool definitions (**no execute**).
  *
- * 单独抽出来是为了让 test/contract.test.mjs 能把同一份 spec 丢给宿主真实的
- * `defineTool` 编译一遍。这一步必须做：schema 用了宿主不认的关键字时，
- * `ctx.tools.register()` 会在 apply() 阶段抛错，整棵插件树（连带应用）都起不来。
+ * Extracted separately so that test/contract.test.mjs can feed the same spec through the
+ * host's real `defineTool` compiler. This step is mandatory: when a schema uses keywords the
+ * host doesn't recognize, `ctx.tools.register()` throws during apply() and the whole plugin
+ * tree (application included) fails to start.
  *
- * 宿主支持的子集（见 @deepseek-ai/dsh-tools 的 ValueSchemaSpec）：
+ * Host-supported subset (see @deepseek-ai/dsh-tools's ValueSchemaSpec):
  *   string / number / integer / boolean / null / array(items) / object(properties, additionalProperties) / json / oneOf
- * **不支持** minimum、maximum、pattern、maxItems、minLength、format 等注解式约束。
- * 所以取值范围（比如 cells 1..16）写在 description 里，由 execute 兜底校验。
+ * **Not supported**: annotation-style constraints like minimum, maximum, pattern, maxItems,
+ * minLength, format. Ranges (e.g. cells 1..16) therefore go into the description and are
+ * re-checked by execute as a fallback.
  */
 
 export const TOOL_NAME = 'video_storyboard';
@@ -37,18 +41,19 @@ export const INDEX_TOOL_NAME = 'video_index';
 export const DANMAKU_TOOL_NAME = 'video_danmaku';
 
 /**
- * `video_help` —— 手册按需取（正文在 `./help.js`）。
+ * `video_help` — the manual, fetched on demand (body lives in `./help.js`).
  *
- * 工具契约是**每一轮都要重发**的常驻文案，所以"为什么 / 多少 token / 6 个策略各是什么"
- * 这类一问不到两次的东西不写在 description 里，交给这个工具现取。
- * 它自己必须极短：这个工具存在的唯一理由就是省常驻 token。
+ * Tool contracts are always-resident text **resent every turn**, so answers like "why / how
+ * many tokens / what are the 6 strategies" — things rarely asked twice — don't go into the
+ * description; this tool serves them live instead.
+ * It must itself be extremely short: its sole reason to exist is saving resident tokens.
  */
 export function helpToolSpec() {
   return {
     name: HELP_TOOL_NAME,
     description: 'Manual for the video_* tools: token cost, strategies, tiers/tierMap, cutFloor, text '
       + 'index. Free — no image tokens, no video needed. Read it when an option or its price is '
-      + 'unclear ("6格 / 12格?").',
+      + 'unclear ("6 cells / 12 cells?").',
     parameters: {
       topic: {
         type: 'string',
@@ -75,28 +80,30 @@ export function helpToolSpec() {
   };
 }
 
-/* ---- 多个工具共用的参数文案 ----------------------------------------------
+/* ---- Parameter text shared by several tools -------------------------------
  *
- * `video_storyboard` 与 `video_zoom` 接受的是同一批内容参数（scanGap / integral /
- * integralSeconds / tierMap），以前每处各抄一遍。文案抄两遍的下场已经踩过：
- * 改了一处忘了另一处，schema 与实现说的不是一回事（0.6.1 修的就是这个）。
- * 语义确实相同的东西，文案就只该有一份。
+ * `video_storyboard` and `video_zoom` accept the same content parameters (scanGap / integral /
+ * integralSeconds / tierMap); each used to copy the text separately. The cost of duplicated
+ * text has already been paid: one place edited, the other forgotten, schema and implementation
+ * saying different things (fixed in 0.6.1). Text for semantically identical things should
+ * exist exactly once.
  */
 const DESC_SCAN_GAP = 'Min seconds between cuts (0 = merge none).';
 const DESC_INTEGRAL = 'Add frames inside long takes (default true).';
 const DESC_INTEGRAL_SECONDS = 'Change per sampled frame, 1-30 (default 6); NOT "N s per frame".';
 /**
- * 逐档覆盖（`tierMap`）的 schema。**故意不写 8 个子属性**：那样每个工具多 8 行
- * `"1":{"type":"integer"}`，两个工具就是 480 字符的常驻 JSON —— 而它约束的只是"值是不是
- * 整数"，键（`"1".."8"`）本来也只能靠 `validateToolArgs` 挡。现在由 execute 兜底，
- * 报错还更清楚（会指出哪个键错、合法范围是多少）。
+ * Per-tier overrides (`tierMap`) schema. **Deliberately no 8 sub-properties**: that would add
+ * 8 lines of `"1":{"type":"integer"}` per tool — 480 characters of resident JSON across two
+ * tools — while constraining nothing but "is the value an integer"; the keys (`"1".."8"`)
+ * could only be caught by `validateToolArgs` anyway. execute now enforces it, with clearer
+ * errors (which key is wrong and what the legal range is).
  */
 const TIER_MAP_SCHEMA = {
   type: 'object',
   description: 'Override tiers after the policy: {"1":3,"5":4} → tier 1..8 (keys and values both 1..8).',
   additionalProperties: true,
 };
-// probe / locate / 段图那三个工具都只做"读"，cookies 只用来取流，一句话就够。
+// The probe / locate / segment-strip tools are read-only; cookies only fetch the stream — one line suffices.
 const DESC_COOKIES_SHORT = 'cookies.txt for links (or DSH_VIDEO_COOKIES).';
 
 export function storyboardToolSpec() {
@@ -266,8 +273,8 @@ export function storyboardToolSpec() {
 }
 
 /**
- * 第二个工具：一段的近距离重看。与 storyboard 共用管线，只是把窗口收窄、格数调少，
- * 于是每格能分到接近原生分辨率的像素。
+ * Second tool: a close re-read of one segment. Shares the storyboard pipeline, with a narrower
+ * window and fewer cells, so each cell gets close-to-native-resolution pixels.
  */
 export function zoomToolSpec() {
   return {
@@ -314,8 +321,8 @@ export function zoomToolSpec() {
         enum: ['full', 'standard', 'compact', 'native', 'skim', 'brief'],
         description: 'Size policy, default full.',
       },
-      // zoom 的窗口通常只有几十秒、格数很少，切点门槛对结果影响极小；
-      // 声明它纯粹是因为 boardOptions 共用了同一批参数（schema 审计要求两边一致）。
+      // zoom's window is usually a few dozen seconds with very few cells, so the cut threshold
+      // declared only because boardOptions shares the same parameter set (the schema audit requires both sides to match).
       cutFloor: {
         type: 'integer',
         description: 'Shot-change sensitivity, 0-255 (omit → 80). Rarely matters for zoom.',
@@ -402,11 +409,13 @@ export function zoomToolSpec() {
 }
 
 /**
- * `video_index` —— 用 B 站**已经拼好的**雪碧图做一份全片索引（issue #95）。
+ * `video_index` — builds a whole-video index from Bilibili's **pre-assembled** sprite sheets
+ * (issue #95).
  *
- * 它和另外五个工具的根本区别：**一次解码都不需要**。所以它的 description 必须先把
- * "这只是定位、不是读数"说死 —— 一条 18 分钟的视频只花两张图就能覆盖全片，
- * 代价是每格 480×270（老稿 160×90），传进模型还会再降一次。
+ * The fundamental difference from the other five tools: **no decoding at all**. Its
+ * description must therefore state up front "this is for locating, not reading" — an 18-minute
+ * video is covered by just two images, at the cost of 480×270 per cell (160×90 in the old
+ * draft), downscaled once more on the way into the model.
  */
 export function indexToolSpec() {
   return {
@@ -478,13 +487,14 @@ export function indexToolSpec() {
 }
 
 /**
- * `video_danmaku` —— 把上千条弹幕整理成一张表（issue #98）。
+ * `video_danmaku` — turns thousands of danmaku into one table (issue #98).
  *
- * 和 `video_index` 同类：**不解码的旁路数据**。两条一起进 0.8.0，因为它们共用
- * "先 pagelist 拿 cid，再打一个公开接口"这一个形状。
+ * Same family as `video_index`: **side-channel data, no decoding**. Both landed together in
+ * 0.8.0 because they share one shape: fetch the cid via pagelist, then hit one public API.
  *
- * description 的重点不是"怎么调"，而是**告诉模型别怎么用**：
- * 它不是片子的内容（"观众在敲什么" ≠ "片子讲了什么"）、高频不等于重点。
+ * The description's point is not "how to call it" but **telling the model how NOT to use it**:
+ * it is not the video's content ("what the audience typed" ≠ "what the video says"), and
+ * high frequency does not mean importance.
  */
 export function danmakuToolSpec() {
   return {
@@ -498,8 +508,8 @@ export function danmakuToolSpec() {
       'It first measures how concentrated the comments are, because that decides what the content IS:',
       '',
       '- concentrated (top-10 groups cover >50% of all comments): a fandom/cheer video — the repeated',
-      '  line IS the content ("阳之力鸣人" ×395); the long tail is leftovers;',
-      '- scattered: a review/talk video — the repeats are noise ("?" ×24, "吓哭了" ×27) and the real',
+      '  line IS the content ("Yang-power Naruto" ×395); the long tail is leftovers;',
+      '- scattered: a review/talk video — the repeats are noise ("?" ×24, "scared to tears" ×27) and the real',
       '  information is in long one-off sentences.',
       '',
       '**This is what the audience typed, not what the video says.** Never treat it as a transcript or',
@@ -563,8 +573,9 @@ export function danmakuToolSpec() {
 }
 
 /**
- * 第三个工具：只读容器头，几毫秒。让模型在花掉第一张图（≈233 token）之前，
- * 先知道"多长、多大、有没有音轨/字幕、按什么粒度读"。
+ * Third tool: reads only container headers, milliseconds. Lets the model learn "how long,
+ * how big, audio/subtitle tracks present?, what granularity to read at" before spending the
+ * first image (≈233 tokens).
  */
 export function probeToolSpec() {
   return {
@@ -611,12 +622,15 @@ export function probeToolSpec() {
 }
 
 /**
- * 把整片里的**硬字幕**一条条裁下来、纵向拼成一张长图。
+ * Crops every **burned-in subtitle** line across the whole video and stacks them vertically
+ * into one tall image.
  *
- * 补的是原来四个工具都不覆盖的一块：它们全是"按**时间**取帧"，
- * 没有"跨时间裁同一区域再拼接"。真实场景是那种**没有字幕轨、ASR 也转不出来**的片子
- * （PV / 唱歌 / 多语言艺术字）：92 秒只转出 35 个字，剩下全靠眼睛看画面。
- * 裁成字幕带之后，一张图就能读完所有台词，比在 9 宫格里找那 144 像素高的字幕强得多。
+ * Fills a gap none of the previous four tools covered: they all grab frames **by time**, with
+ * no "crop the same region across time and stitch". The real use case is videos **without a
+ * subtitle track, where ASR produces nothing either** (PVs / songs / stylized multilingual
+ * text): 92 seconds yielded only 35 characters; the rest had to be read off the frames.
+ * Once cropped into subtitle strips, one image covers every line — far better than hunting
+ * for 144-pixel-tall subtitles inside a 9-cell grid.
  */
 export function subtitlesToolSpec() {
   return {
@@ -656,10 +670,10 @@ export function subtitlesToolSpec() {
         description: 'Seconds between strips (default 3).',
       },
       /**
-       * 精确时间点。handler 一直在读它（`tools/subtitles.js:41` → `subtitle-strip.js` 的
-       * `times`），校验器也一直在验，但 schema 里没声明 —— 宿主按 schema 过滤参数，
-       * 模型传了也到不了 handler。这是 `test/schema-audit` 覆盖不到 subtitles 留下的口子，
-       * 现在把三个旁路工具一起纳进审计。
+       * Exact timestamps. The handler has always read it (`tools/subtitles.js:41` → `times` in
+       * `times`), the validator has always checked it too, but the schema never declared it —
+       * the host filters by schema, so whatever the model sent never reached the handler. This is
+       * the hole `test/schema-audit` couldn't cover for subtitles; the three side-channel tools are now audited together.
        */
       times: {
         type: 'array',
@@ -707,7 +721,7 @@ export function subtitlesToolSpec() {
   };
 }
 
-/** execute 内部兜底校验（schema 子集不支持 minimum/maximum，只能在这里挡） */
+/** Fallback validation inside execute (the schema subset has no minimum/maximum, so it is checked here) */
 export function validateToolArgs(args) {
   const problems = [];
   if (!args?.input || typeof args.input !== 'string') problems.push('input is required');
@@ -822,7 +836,7 @@ export function validateToolArgs(args) {
   return problems;
 }
 
-/** video_index 的兜底校验（宿主不支持注解式约束，范围只能在这里判） */
+/** Fallback validation for video_index (the host lacks annotation constraints; ranges are judged here) */
 export function validateIndexArgs(args) {
   const problems = [];
   if (!args?.input || typeof args.input !== 'string') problems.push('input is required');
@@ -839,7 +853,7 @@ export function validateIndexArgs(args) {
   return problems;
 }
 
-/** video_danmaku 的兜底校验 */
+/** Fallback validation for video_danmaku */
 export function validateDanmakuArgs(args) {
   const problems = [];
   if (!args?.input || typeof args.input !== 'string') problems.push('input is required');
@@ -864,7 +878,7 @@ export function validateDanmakuArgs(args) {
   return problems;
 }
 
-/** video_zoom 的兜底校验 */
+/** Fallback validation for video_zoom */
 export function validateZoomArgs(args) {
   const problems = [];
   if (!args?.input || typeof args.input !== 'string') problems.push('input is required');
@@ -921,10 +935,11 @@ export function validateZoomArgs(args) {
 }
 
 /**
- * video_locate — 纯文本的"那句话在第几分钟"。
+ * video_locate — plain-text "which minute does that line appear in".
  *
- * 刻意不读帧、不出图：定位靠的是转写文本，本来就在手里。
- * 模型拿到时间窗之后自己去 video_zoom，省掉一次整段的重新取帧。
+ * Deliberately reads no frames and returns no image: locating runs on the transcript text,
+ * which is already in hand. After getting the time window, the model calls video_zoom itself,
+ * saving a full re-scan of the segment.
  */
 export function locateToolSpec() {
   return {

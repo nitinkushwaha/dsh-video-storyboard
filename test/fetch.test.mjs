@@ -12,9 +12,9 @@ import { freeBytes, mediaDir, mediaKey, mediaMaxBytes, pruneMedia } from '../src
 import { DEFAULT_FFMPEG, probeVideo } from '../src/storyboard/probe.js';
 import { pickVideoFormat, resolveDirectUrl, __clearDirectCache } from '../src/storyboard/direct-url.js';
 
-/* ---------------------------------------------------------------- 链接判别 */
+/* ---------------------------------------------------------------- link validation */
 
-test('isHttpUrl: 只认 http(s)，裸路径与 file:// 都不算', () => {
+test('isHttpUrl: only http(s) counts; bare paths and file:// do not', () => {
   assert.equal(isHttpUrl('https://www.bilibili.com/video/BV1xx'), true);
   assert.equal(isHttpUrl('http://example.com/a.mp4'), true);
   assert.equal(isHttpUrl('D:/videos/a.mp4'), false);
@@ -23,7 +23,7 @@ test('isHttpUrl: 只认 http(s)，裸路径与 file:// 都不算', () => {
   assert.equal(isHttpUrl(undefined), false);
 });
 
-test('assertFetchableUrl: 拒绝内网与回环（防 SSRF）', () => {
+test('assertFetchableUrl: refuses intranet and loopback (SSRF guard)', () => {
   for (const bad of [
     'http://127.0.0.1/a', 'http://localhost/a', 'http://10.0.0.5/a',
     'http://192.168.1.1/a', 'http://172.16.0.1/a', 'http://169.254.169.254/latest/meta-data',
@@ -34,11 +34,11 @@ test('assertFetchableUrl: 拒绝内网与回环（防 SSRF）', () => {
 });
 
 /**
- * AploSec 2026-12-03 报告的三种绕过（v6 映射、链路本地、尾随点）。
- * 这条测试的意义不是"再验一遍正则"，而是**把已知绕过钉死在用例里** ——
- * 以后谁改守卫，先得让这几行继续绿。
+ * The three bypasses from AploSec's 2026-12-03 report (v6 mapping, link-local, trailing dot).
+ * The point of this test is not "verify the regex one more time" but **pinning known bypasses
+ * into cases** — whoever changes the guard later must first keep these lines green.
  */
-test('assertFetchableUrl: 已知绕过（IPv4 映射 / fe80 / 尾随点 / 单标签名）必须继续拒', () => {
+test('assertFetchableUrl: known bypasses (IPv4-mapped / fe80 / trailing dot / single-label) must keep being refused', () => {
   for (const bad of [
     'http://[::ffff:127.0.0.1]:8080/mapped',
     'http://[::ffff:169.254.169.254]/',
@@ -50,13 +50,13 @@ test('assertFetchableUrl: 已知绕过（IPv4 映射 / fe80 / 尾随点 / 单标
   ]) {
     assert.throws(() => assertFetchableUrl(bad), /private\/loopback/, bad);
   }
-  // 公网 v4/v6 不能被误伤
+  // Public v4/v6 must not be caught in the crossfire
   for (const good of ['http://8.8.8.8/a', 'https://[2606:4700:4700::1111]/a']) {
     assert.equal(assertFetchableUrl(good), good);
   }
 });
 
-test('assertFetchableUrlResolved: 域名解析到内网也要拒（字面量看不出）', async () => {
+test('assertFetchableUrlResolved: a hostname resolving to an intranet address is refused too (invisible in the literal)', async () => {
   const lookup = async () => [{ address: '10.1.2.3', family: 4 }];
   await assert.rejects(
     () => assertFetchableUrlResolved('http://innocent.example.com/a', { lookup }),
@@ -65,18 +65,19 @@ test('assertFetchableUrlResolved: 域名解析到内网也要拒（字面量看�
   const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
   assert.equal(await assertFetchableUrlResolved('http://ok.example.com/a', { lookup: publicLookup }),
     'http://ok.example.com/a');
-  // 解析不了 ⇒ 不编假错，交给下游报原始错误
+  // Unresolvable ⇒ no fabricated error; let downstream report the original one
   const brokenLookup = async () => { throw Object.assign(new Error('nope'), { code: 'ENOTFOUND' }); };
   assert.equal(await assertFetchableUrlResolved('http://gone.example.com/a', { lookup: brokenLookup }),
     'http://gone.example.com/a');
 });
 
 /**
- * `dns.lookup` 回来的 AAAA 原文是**带点**的（`::ffff:127.0.0.1`），不是 WHATWG 归一后的
- * `::ffff:7f00:1`。展开 `::` 时点分尾必须落在**最后两组** —— 放前面就解析成
- * `0:0:0:0:0:7f00:1:ffff`，映射判据（`g[5]===0xffff`）认不出，回环从**解析层**漏过去。
+ * The raw AAAA from `dns.lookup` is **dotted** (`::ffff:127.0.0.1`), not the WHATWG-normalized
+ * `::ffff:7f00:1`. When expanding `::` the dotted tail must land in the **last two groups** —
+ * placed earlier it parses as `0:0:0:0:0:7f00:1:ffff`, the mapping criterion
+ * (`g[5]===0xffff`) fails to recognize it, and loopback slips through the **resolution layer**.
  */
-test('assertFetchableUrlResolved: 解析层点到点分的 IPv4 映射要拒（AAAA 原文来自 dns.lookup）', async () => {
+test('assertFetchableUrlResolved: dotted-tail IPv4-mapped addresses must be refused at the resolution layer (raw AAAA from dns.lookup)', async () => {
   for (const address of ['::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:10.0.0.1']) {
     const lookup = async () => [{ address, family: 6 }];
     await assert.rejects(
@@ -85,61 +86,62 @@ test('assertFetchableUrlResolved: 解析层点到点分的 IPv4 映射要拒（A
       address,
     );
   }
-  // 同一段映射地址的公网版本不能误伤
+  // The public version of the same mapped address must not be caught in the crossfire
   const lookup = async () => [{ address: '::ffff:93.184.216.34', family: 6 }];
   assert.equal(await assertFetchableUrlResolved('http://ok.example.com/a', { lookup }),
     'http://ok.example.com/a');
 });
 
-test('isPrivateAddress: NAT64 / 6to4 里嵌的内网 v4 也算内网', () => {
-  // 64:ff9b::/96、2002::/16 只在内嵌 v4 是内网时拒，避免误伤正常公网 v6
+test('isPrivateAddress: private v4 embedded in NAT64 / 6to4 counts as private too', () => {
+  // 64:ff9b::/96 and 2002::/16 are refused only when the embedded v4 is private, sparing
+  // ordinary public v6
   for (const bad of ['64:ff9b::7f00:1', '64:ff9b::a9fe:a9fe', '2002:7f00:1::1', '2002:a00:1::1']) {
     assert.equal(isPrivateAddress(bad), true, bad);
   }
   for (const good of ['64:ff9b::5db8:d822', '2002:5db8:d822::1', '2606:4700:4700::1111']) {
     assert.equal(isPrivateAddress(good), false, good);
   }
-  // 非法写法不猜：返回 false，交给上游按"不是 IP"处理
+  // Invalid syntax is not guessed: return false and let upstream treat it as "not an IP"
   for (const junk of ['::ffff:999.0.0.1', '1:2:3::4::5', 'gggg::1']) {
     assert.equal(isPrivateAddress(junk), false, junk);
   }
 });
 
-test('normalizeUrl: 去掉站外跟踪参数，但保留分P', () => {
+test('normalizeUrl: strips off-site tracking params but keeps the part number', () => {
   const a = normalizeUrl('https://www.bilibili.com/video/BV1xx?spm_id_from=333.999&vd_source=abc&p=2');
   assert.ok(!a.includes('spm_id_from'));
   assert.ok(!a.includes('vd_source'));
-  assert.ok(a.includes('p=2'), '分P 必须保留，否则不同 P 会撞同一个缓存键');
+  assert.ok(a.includes('p=2'), 'the part number p must survive, otherwise different parts collide on one cache key');
 });
 
-test('normalizeUrl: 同一链接的两种写法得到同一个键', () => {
+test('normalizeUrl: two spellings of the same link get the same key', () => {
   const a = normalizeUrl('https://www.bilibili.com/video/BV1xx?spm_id_from=1');
   const b = normalizeUrl('https://WWW.bilibili.com/video/BV1xx');
   assert.equal(mediaKey(a, 360), mediaKey(b, 360));
 });
 
-test('mediaKey: 清晰度不同 → 键不同', () => {
+test('mediaKey: different resolution → different key', () => {
   const u = 'https://example.com/v';
   assert.notEqual(mediaKey(u, 360), mediaKey(u, 1080));
 });
 
-/* ---------------------------------------------------------------- 格式选择 */
+/* ---------------------------------------------------------------- format selection */
 
-test('formatSelector: C站是 DASH，必须 bv*+ba 而不是 b', () => {
-  // 渐进式单文件优先（快、不用合流），拿不到再退 DASH
+test('formatSelector: Bilibili is DASH, so bv*+ba is required, not b', () => {
+  // Progressive single-file first (fast, no merging); fall back to DASH when unavailable
   assert.equal(formatSelector(360), 'b[height<=360][acodec!=none]/bv*[height<=360]+ba/b[height<=360][acodec!=none]/bv*+ba/b');
   assert.equal(formatSelector(1080, { withAudio: false }), 'b[height<=1080]/bv*[height<=1080]/bv*/b');
   assert.equal(formatSelector(0), 'bv*+ba/b[acodec!=none]/b');
 });
 
-test('formatSelector: 末尾必须留无筛选兜底（竖屏 height 是长边，会一个都匹配不到）', () => {
-  // 9:16 视频在 yt-dlp 里是 360x640 / 480x852：height<=480 匹配不到任何格式
+test('formatSelector: the tail must keep an unfiltered fallback (portrait height is the long edge and would match nothing)', () => {
+  // a 9:16 video appears in yt-dlp as 360x640 / 480x852: height<=480 matches no format
   assert.ok(formatSelector(480).endsWith('/bv*+ba/b'));
-  assert.ok(formatSelector(480).startsWith('b[height<=480][acodec!=none]'), '先试渐进式，但必须带音轨');
+  assert.ok(formatSelector(480).startsWith('b[height<=480][acodec!=none]'), 'try progressive first, but it must carry audio');
   assert.ok(formatSelector(480, { withAudio: false }).endsWith('/bv*/b'));
 });
 
-test('summariseInfo: 只统计有画面的轨道，高度去重升序', () => {
+test('summariseInfo: counts only tracks with picture; heights deduped ascending', () => {
   const s = summariseInfo({
     title: 't', duration: 90.5,
     formats: [
@@ -156,23 +158,24 @@ test('summariseInfo: 只统计有画面的轨道，高度去重升序', () => {
   assert.equal(s.duration, 90.5);
 });
 
-test('summariseInfo: 没有任何画面轨道时 maxHeight 为 null，不臆造', () => {
+test('summariseInfo: with no video tracks at all maxHeight is null, not invented', () => {
   const s = summariseInfo({ formats: [{ vcodec: 'none', acodec: 'mp4a' }] });
   assert.deepEqual(s.heights, []);
   assert.equal(s.maxHeight, null);
 });
 
-test('unwrapSingle: 播放列表取第一个条目，空列表明确报错', () => {
+test('unwrapSingle: playlists take the first entry; an empty list errors clearly', () => {
   assert.deepEqual(unwrapSingle({ _type: 'playlist', entries: [{ id: 'a' }] }, 'u'), { id: 'a' });
   assert.deepEqual(unwrapSingle({ id: 'b' }, 'u'), { id: 'b' });
   assert.throws(() => unwrapSingle({ _type: 'playlist', entries: [] }, 'u'), /no playable entry/);
 });
 
-/* ---------------------------------------------------------------- 认证 */
+/* ---------------------------------------------------------------- auth */
 
-test('resolveAuth: 没 cookie 不阻断，返回 anonymous + 一条告警', async () => {
-  // 早期版本在这里直接抛错。实测反例：BV1BK411Q7ys 匿名就有 1080p，硬拦只会
-  // 让模型白跑好几轮排查。现在改成"先探再判断"。
+test('resolveAuth: no cookie does not block; returns anonymous + one warning', async () => {
+  // Early versions threw here. Measured counter-example: BV1BK411Q7ys already gives 1080p
+  // anonymously; a hard block only sends the model off on rounds of pointless debugging.
+  // Now: "probe first, then judge".
   const auth = await resolveAuth({ env: { DSH_HOME: tmpdir() }, config: {} });
   assert.equal(auth.kind, 'anonymous');
   assert.equal(auth.cookiesPath, null);
@@ -180,23 +183,23 @@ test('resolveAuth: 没 cookie 不阻断，返回 anonymous + 一条告警', asyn
   assert.match(auth.warning, /video\.json/);
 });
 
-test('resolveAuth: allowAnonymous 表示"我知道是匿名，别提醒我"', async () => {
+test('resolveAuth: allowAnonymous means "I know it is anonymous, stop reminding me"', async () => {
   const auth = await resolveAuth({ env: {}, config: {}, allowAnonymous: true });
   assert.equal(auth.kind, 'anonymous');
-  assert.equal(auth.warning, null, '显式认了匿名就不该再唠叨');
+  assert.equal(auth.warning, null, 'once anonymity is explicit, no more nagging');
 });
 
-test('resolveAuth: 指向不存在的 cookie 文件时直接报错，不悄悄转匿名', async () => {
+test('resolveAuth: a nonexistent cookie file errors out instead of quietly going anonymous', async () => {
   await assert.rejects(() => resolveAuth({ cookies: join(tmpdir(), 'no-such-cookies.txt'), env: {}, config: {} }),
     /cookies file not found/);
 });
 
-test('loadVideoConfig: 读不到时返回空对象，不抛错', async () => {
+test('loadVideoConfig: returns an empty object when unreadable, no throw', async () => {
   const config = await loadVideoConfig({ env: { DSH_HOME: join(tmpdir(), 'definitely-no-dsh-home') } });
   assert.deepEqual(config, {});
 });
 
-test('resolveAuth: ~/.dsh/video.json 里的 cookies 会被用上（桌面版读不到 setx 变量）', async () => {
+test('resolveAuth: cookies in ~/.dsh/video.json are honored (the desktop build cannot read setx variables)', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-cfg-'));
   try {
     const cookies = join(root, 'ck.txt');
@@ -210,7 +213,7 @@ test('resolveAuth: ~/.dsh/video.json 里的 cookies 会被用上（桌面版读�
   }
 });
 
-test('resolveAuth: 环境变量优先于配置文件', async () => {
+test('resolveAuth: environment variable wins over the config file', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-cfg2-'));
   try {
     const fromFile = join(root, 'a.txt');
@@ -225,22 +228,22 @@ test('resolveAuth: 环境变量优先于配置文件', async () => {
   }
 });
 
-/* ---------------------------------------------------------------- 错误翻译 */
+/* ---------------------------------------------------------------- error translation */
 
-test('explainYtdlpError: 四种常见失败各自给出可执行的结论', () => {
+test('explainYtdlpError: four common failures each yield an actionable conclusion', () => {
   assert.match(explainYtdlpError('ERROR: Failed to decrypt with DPAPI'), /App-Bound/);
   assert.match(explainYtdlpError('ERROR: Sign in to confirm you are not a bot'), /SESSDATA may also have expired/);
   assert.match(explainYtdlpError('ERROR: HTTP Error 412: Precondition Failed'), /rate-limited/);
   assert.match(explainYtdlpError('ERROR: Requested format is not available'), /DASH tracks/);
 });
 
-test('explainYtdlpError: 认不出的错误保留最后三行，不吞', () => {
+test('explainYtdlpError: unrecognized errors keep the last three lines, nothing swallowed', () => {
   const msg = explainYtdlpError('line1\nline2\nline3\nline4', 3);
   assert.match(msg, /exited 3/);
   assert.match(msg, /line4/);
 });
 
-/* ---------------------------------------------------------------- 端到端（假 yt-dlp） */
+/* ---------------------------------------------------------------- end-to-end (fake yt-dlp) */
 
 const FAKE_SOURCE = `
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -275,7 +278,8 @@ console.log('[download] 100%');
 `;
 
 async function makeHarness() {
-  // 直链缓存是模块级的，测试之间必须隔离 —— 否则上一条用例记住的 URL 会被下一条命中
+  // The direct-link cache is module-level and must be isolated between tests — otherwise a
+  // URL remembered by one case gets hit by the next
   __clearDirectCache();
   const root = await mkdtemp(join(tmpdir(), 'dsh-fetch-'));
   const fake = join(root, 'fake-ytdlp.mjs');
@@ -284,13 +288,13 @@ async function makeHarness() {
   const cookies = join(root, 'cookies.txt');
   await writeFile(cookies, '# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tFALSE\t1\tSESSDATA\tx\n', 'utf8');
   const ytdlp = { bin: process.execPath, prefix: [fake] };
-  // DSH_HOME 指向临时目录：否则 resolveAuth 会去读真实的 ~/.dsh/video.json，
-  // 让测试结果依赖这台机器上配了什么
+  // DSH_HOME points at a temp dir: otherwise resolveAuth reads the real ~/.dsh/video.json,
+  // making test results depend on whatever this machine happens to have configured
   const env = { DSH_VIDEO_MEDIA_DIR: media, DSH_VIDEO_MEDIA_MAX_MB: '300', DSH_HOME: root };
   return { root, media, cookies, ytdlp, env, fake, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
-test('fetchMedia: 解析 → 下载 → 第二次命中缓存', async () => {
+test('fetchMedia: resolve → download → second call hits the cache', async () => {
   const h = await makeHarness();
   try {
     const first = await fetchMedia('https://www.bilibili.com/video/BV1xx', {
@@ -302,25 +306,25 @@ test('fetchMedia: 解析 → 下载 → 第二次命中缓存', async () => {
     assert.equal(first.source.auth, 'cookies');
     assert.equal(first.source.scanActual, 360);
     assert.equal(first.source.zoomTarget, 1080);
-    assert.equal(first.source.degraded, undefined, '能拿到 1080 就不该标降级');
+    assert.equal(first.source.degraded, undefined, 'with 1080 reachable there must be no degraded flag');
     assert.equal((await stat(first.path)).size, 2048);
 
     const second = await fetchMedia('https://www.bilibili.com/video/BV1xx', {
       ytdlp: h.ytdlp, env: h.env, cookies: h.cookies,
     });
-    assert.equal(second.source.cached, true, '同一条链接第二次必须命中，否则下游缓存全部失效');
-    assert.equal(second.path, first.path, '路径必须稳定');
-    // meta.json 是“这条链接能拿到什么”的唯一副本：命中时读不到它，
-    // maxAvailable/zoomTarget 会凭空消失，下游会把 1080p 源当成未知档。
-    assert.equal(second.source.maxAvailable, 1080, '缓存命中必须保留 meta 里的最高档');
-    assert.deepEqual(second.source.availableHeights, [360, 720, 1080], '缓存命中必须保留可选清晰度');
-    assert.equal(second.source.zoomTarget, 1080, '缓存命中必须保留 zoom 目标档');
+    assert.equal(second.source.cached, true, 'a second call with the same link must hit, or every downstream cache breaks');
+    assert.equal(second.path, first.path, 'the path must be stable');
+    // meta.json is the only copy of "what this link can provide": when a hit cannot read it,
+    // maxAvailable/zoomTarget vanish and downstream treats a 1080p source as an unknown tier.
+    assert.equal(second.source.maxAvailable, 1080, 'a cache hit must keep the meta’s highest tier');
+    assert.deepEqual(second.source.availableHeights, [360, 720, 1080], 'a cache hit must keep the selectable resolutions');
+    assert.equal(second.source.zoomTarget, 1080, 'a cache hit must keep the zoom target tier');
   } finally {
     await h.cleanup();
   }
 });
 
-test('fetchMedia: 把 ffmpeg 路径传给 yt-dlp 用于 DASH 合流', async () => {
+test('fetchMedia: passes the ffmpeg path to yt-dlp for DASH merging', async () => {
   const h = await makeHarness();
   const argsFile = join(h.root, 'args.json');
   const prev = process.env.FAKE_ARGS_FILE;
@@ -332,7 +336,7 @@ test('fetchMedia: 把 ffmpeg 路径传给 yt-dlp 用于 DASH 合流', async () =
     });
     const args = JSON.parse(await readFile(argsFile, 'utf8'));
     const at = args.indexOf('--ffmpeg-location');
-    assert.ok(at >= 0, '必须把 ffmpeg 位置传给 yt-dlp，否则 DASH 合流会静默失败');
+    assert.ok(at >= 0, 'the ffmpeg location must be passed to yt-dlp, otherwise DASH merging fails silently');
     assert.equal(args[at + 1], ffmpegPath);
   } finally {
     if (prev === undefined) delete process.env.FAKE_ARGS_FILE; else process.env.FAKE_ARGS_FILE = prev;
@@ -340,7 +344,7 @@ test('fetchMedia: 把 ffmpeg 路径传给 yt-dlp 用于 DASH 合流', async () =
   }
 });
 
-test('fetchMedia: DASH 产出 video.f100022.mp4 时收敛到 video.mp4', async () => {
+test('fetchMedia: converges DASH-produced video.f100022.mp4 to video.mp4', async () => {
   const h = await makeHarness();
   const prev = process.env.FAKE_EXT;
   process.env.FAKE_EXT = 'f100022.mp4';
@@ -348,7 +352,7 @@ test('fetchMedia: DASH 产出 video.f100022.mp4 时收敛到 video.mp4', async (
     const r = await fetchMedia('https://www.bilibili.com/video/BV1dash', {
       ytdlp: h.ytdlp, env: h.env, cookies: h.cookies, scanHeight: 360,
     });
-    assert.equal(r.path.endsWith('video.mp4'), true, '最终路径必须是稳定的 video.mp4');
+    assert.equal(r.path.endsWith('video.mp4'), true, 'the final path must be the stable video.mp4');
     assert.equal((await stat(r.path)).size, 2048);
     assert.equal(r.source.bytes, 2048);
     assert.ok(!(await readdir(h.media, { recursive: true })).some((n) => String(n).includes('f100022')));
@@ -358,7 +362,7 @@ test('fetchMedia: DASH 产出 video.f100022.mp4 时收敛到 video.mp4', async (
   }
 });
 
-test('fetchMedia: 只有音频轨时报清楚的错，不把 m4a 改名成 video.mp4', async () => {
+test('fetchMedia: audio-only output errors clearly instead of renaming the m4a into video.mp4', async () => {
   const h = await makeHarness();
   const prev = process.env.FAKE_EXT;
   process.env.FAKE_EXT = 'm4a';
@@ -369,7 +373,7 @@ test('fetchMedia: 只有音频轨时报清楚的错，不把 m4a 改名成 video
       }),
       /audio only.*video\.m4a/s,
     );
-    // 缓存目录里不能留下一个假的 video.mp4
+    // no fake video.mp4 may be left in the cache directory
     const left = await readdir(h.media, { recursive: true }).catch(() => []);
     assert.equal(left.some((n) => String(n).endsWith('video.mp4')), false);
   } finally {
@@ -378,7 +382,7 @@ test('fetchMedia: 只有音频轨时报清楚的错，不把 m4a 改名成 video
   }
 });
 
-test('fetchMedia: 源最高只有 720 时，标 source-max-720p 而不是假装成功', async () => {
+test('fetchMedia: when the source tops out at 720, flags source-max-720p instead of pretending success', async () => {
   const h = await makeHarness();
   try {
     const fake720 = join(h.root, 'fake720.mjs');
@@ -397,7 +401,7 @@ test('fetchMedia: 源最高只有 720 时，标 source-max-720p 而不是假装�
   }
 });
 
-test('fetchMedia: yt-dlp 失败时清理半成品目录，不留空壳', async () => {
+test('fetchMedia: cleans up half-finished directories when yt-dlp fails, no empty shells', async () => {
   const h = await makeHarness();
   try {
     const failing = join(h.root, 'fail.mjs');
@@ -415,19 +419,19 @@ test('fetchMedia: yt-dlp 失败时清理半成品目录，不留空壳', async (
       if (prev === undefined) delete process.env.FAKE_FAIL; else process.env.FAKE_FAIL = prev;
     }
     const left = await readdir(h.media).catch(() => []);
-    assert.deepEqual(left, [], '失败后不该留下半个视频目录');
+    assert.deepEqual(left, [], 'no half video directory may remain after failure');
   } finally {
     await h.cleanup();
   }
 });
 
-test('fetchMedia: 非 http 链接直接拒绝', async () => {
+test('fetchMedia: non-http links are refused outright', async () => {
   await assert.rejects(() => fetchMedia('D:/a.mp4', {}), /only http\(s\) links/);
 });
 
-/* ---------------------------------------------------------------- 直链 */
+/* ---------------------------------------------------------------- direct link */
 
-test('resolveDirectUrl: 只要画面、按上限取最高档、解析 deadline', async () => {
+test('resolveDirectUrl: video only, highest tier under the cap, parses deadline', async () => {
   const h = await makeHarness();
   try {
     const direct = await resolveDirectUrl('https://example.com/v', {
@@ -436,13 +440,13 @@ test('resolveDirectUrl: 只要画面、按上限取最高档、解析 deadline',
     assert.equal(direct.url, 'https://cdn/v1080.mp4?deadline=1793121239');
     assert.equal(direct.height, 1080);
     assert.equal(direct.expiresAt, 1793121239 * 1000);
-    assert.ok(direct.userAgent.includes('Mozilla'), '不带 UA 会被 CDN 403');
+    assert.ok(direct.userAgent.includes('Mozilla'), 'a missing UA gets 403 from the CDN');
   } finally {
     await h.cleanup();
   }
 });
 
-test('resolveDirectUrl: 上限 720 时不会越级拿 1080', async () => {
+test('resolveDirectUrl: with cap 720 it will not jump tiers to grab 1080', async () => {
   const h = await makeHarness();
   try {
     const direct = await resolveDirectUrl('https://example.com/v', {
@@ -455,9 +459,9 @@ test('resolveDirectUrl: 上限 720 时不会越级拿 1080', async () => {
   }
 });
 
-/* ---------------------------------------------------------------- 缓存淘汰 */
+/* ---------------------------------------------------------------- cache eviction */
 
-test('pruneMedia: 超限时按 mtime 从旧删，且整个目录一起删', async () => {
+test('pruneMedia: over the cap deletes oldest-first by mtime, whole directories at a time', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-prune-'));
   try {
     const dir = join(root, 'media');
@@ -473,17 +477,17 @@ test('pruneMedia: 超限时按 mtime 从旧删，且整个目录一起删', asyn
     await utimes(join(old, 'video.mp4'), past, past);
     await utimes(join(old, 'extra.bin'), past, past);
 
-    // 上限 1.5KB：两个目录共 3KB，必须删掉最旧的那个
+    // Cap 1.5KB: the two directories total 3KB, so the oldest must go
     const result = await pruneMedia({ dir, maxBytes: 1536 });
     assert.equal(result.removed, 1);
     const left = await readdir(dir);
-    assert.deepEqual(left, ['fresh'], '旧目录应被整个删掉，不能只删里面的文件');
+    assert.deepEqual(left, ['fresh'], 'the old directory should be deleted whole, not file-by-file');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('pruneMedia: 上限够用时一个都不删', async () => {
+test('pruneMedia: with headroom nothing is deleted', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-prune2-'));
   try {
     const dir = join(root, 'media');
@@ -497,23 +501,23 @@ test('pruneMedia: 上限够用时一个都不删', async () => {
   }
 });
 
-test('pruneMedia: 单个目录本身就超上限时，不能把它自己删掉（#81）', async () => {
+test('pruneMedia: a single directory already over the cap must not delete itself (#81)', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-prune3-'));
   try {
     const dir = join(root, 'media');
     const only = join(dir, 'key');
     await mkdir(only, { recursive: true });
-    // 长片的 720p 副本：2KB，上限只有 1KB
+    // A long video's 720p copy: 2KB, cap only 1KB
     await writeFile(join(only, 'video.mp4'), Buffer.alloc(2048, 3));
     const result = await pruneMedia({ dir, maxBytes: 1024 });
-    assert.equal(result.removed, 0, '这一轮正在用的目录必须留着');
-    assert.deepEqual(await readdir(dir), ['key'], '刚下好的片子不能被自己的清理逻辑删掉');
+    assert.equal(result.removed, 0, 'the directory in use this round must survive');
+    assert.deepEqual(await readdir(dir), ['key'], 'a freshly downloaded video must not be deleted by its own cleanup logic');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('pruneMedia: exclude 指定的目录连统计都不算', async () => {
+test('pruneMedia: an excluded directory is not even counted', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-prune4-'));
   try {
     const dir = join(root, 'media');
@@ -523,19 +527,19 @@ test('pruneMedia: exclude 指定的目录连统计都不算', async () => {
     await mkdir(older, { recursive: true });
     await writeFile(join(current, 'video.mp4'), Buffer.alloc(1024, 4));
     await writeFile(join(older, 'video.mp4'), Buffer.alloc(1024, 5));
-    // current 反而是更旧的那个：没有 exclude 时它会被删
+    // current is actually the older one: without exclude it would be deleted
     const past = new Date(Date.now() - 86_400_000);
     await utimes(join(current, 'video.mp4'), past, past);
 
     const result = await pruneMedia({ dir, maxBytes: 512, exclude: current });
     assert.equal(result.removed, 1);
-    assert.deepEqual((await readdir(dir)).sort(), ['current'], '正在用的那个必须活着');
+    assert.deepEqual((await readdir(dir)).sort(), ['current'], 'the in-use directory must live');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('freeBytes: 按媒体目录所在的盘算，目录还没建也找最近的祖先', async () => {
+test('freeBytes: measured on the media dir’s disk, walking up to the nearest existing ancestor', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-free-'));
   try {
     const seen = [];
@@ -543,7 +547,7 @@ test('freeBytes: 按媒体目录所在的盘算，目录还没建也找最近的
       seen.push(path);
       return { bavail: 2, bsize: 1024 };
     };
-    // 目标目录还不存在：应该退到已经存在的 root，而不是系统 tmpdir
+    // The target dir does not exist yet: fall back to the existing root, not the system tmpdir
     const bytes = await freeBytes(join(root, 'not-created', 'media'), { statfs });
     assert.equal(bytes, 2048);
     assert.deepEqual(seen, [root]);
@@ -552,18 +556,19 @@ test('freeBytes: 按媒体目录所在的盘算，目录还没建也找最近的
   }
 });
 
-test('mediaDir: 环境变量 > video.json > 默认 tmpdir', async () => {
+test('mediaDir: env var > video.json > default tmpdir', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-home-'));
   try {
     const env = { DSH_HOME: home };
-    // 没有配置文件：落到系统临时目录（老行为不变）
+    // No config file: land in the system temp dir (old behavior unchanged)
     assert.equal(mediaDir(env), join(tmpdir(), 'dsh-video-storyboard', 'media'));
-    // 桌面版读不到 setx 环境变量，配置只能走 ~/.dsh/video.json —— 这条必须生效，
-    // 否则 #74/#75 修的"媒体目录换盘"在桌面版里根本走不到。
+    // The desktop build cannot read setx variables, so config can only come via
+    // ~/.dsh/video.json — this must work, otherwise the "media dir on another drive" fix
+    // from #74/#75 is unreachable in the desktop build.
     await writeFile(join(home, 'video.json'),
       JSON.stringify({ mediaDir: 'D:/dsh-media', mediaMaxMb: 800 }));
     assert.equal(mediaDir(env), 'D:/dsh-media');
-    // 环境变量仍然优先级最高
+    // The env var still has top priority
     assert.equal(mediaDir({ ...env, DSH_VIDEO_MEDIA_DIR: 'E:/from-env' }), 'E:/from-env');
     assert.equal(mediaMaxBytes(env), 800 * 1024 * 1024);
   } finally {
@@ -571,19 +576,19 @@ test('mediaDir: 环境变量 > video.json > 默认 tmpdir', async () => {
   }
 });
 
-test('mediaDir: 配置文件坏了按默认走，不因为一个装饰性文件拒绝干活', async () => {
+test('mediaDir: a broken config file falls back to defaults; a decorative file must not stop the work', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-home-'));
   try {
-    await writeFile(join(home, 'video.json'), '{ 这不是 json');
+    await writeFile(join(home, 'video.json'), '{ this is not json');
     assert.equal(mediaDir({ DSH_HOME: home }), join(tmpdir(), 'dsh-video-storyboard', 'media'));
   } finally {
     await rm(home, { recursive: true, force: true });
   }
 });
 
-/* ---------------------------------------------------------------- 发现 */
+/* ---------------------------------------------------------------- discovery */
 
-test('discoverYtdlp: 全都没有时抛带安装指引的错', async () => {
+test('discoverYtdlp: when nothing is found the error carries install guidance', async () => {
   await assert.rejects(
     () => discoverYtdlp({ env: { PATH: join(tmpdir(), 'definitely-empty-dir') }, run: async () => { throw new Error('nope'); } }),
     (error) => {
@@ -594,7 +599,7 @@ test('discoverYtdlp: 全都没有时抛带安装指引的错', async () => {
   );
 });
 
-test('discoverYtdlp: 文件存在但跑不起来不算找到（警惕残缺安装）', async () => {
+test('discoverYtdlp: an existing file that will not run does not count as found (beware broken installs)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-disc-'));
   try {
     const bin = join(dir, 'yt-dlp');
@@ -608,22 +613,22 @@ test('discoverYtdlp: 文件存在但跑不起来不算找到（警惕残缺安�
   }
 });
 
-test('fetchMedia: 匿名但源本来就有 1080p 时，不产生任何告警（DSH 踩过的假警报）', async () => {
+test('fetchMedia: anonymous with a source that already has 1080p produces no warning at all (the false alarm DSH once hit)', async () => {
   const h = await makeHarness();
   try {
     const { source } = await fetchMedia('https://www.bilibili.com/video/BV1xx', {
-      ytdlp: h.ytdlp, env: h.env,           // 故意不给 cookies
+      ytdlp: h.ytdlp, env: h.env,           // deliberately no cookies
     });
     assert.equal(source.auth, 'anonymous');
     assert.equal(source.maxAvailable, 1080);
-    assert.equal(source.authWarning, undefined, '匿名够高清就一个字都不该多说');
+    assert.equal(source.authWarning, undefined, 'anonymous and high-res enough should say not one extra word');
     assert.equal(source.degraded, undefined);
   } finally {
     await h.cleanup();
   }
 });
 
-test('fetchMedia: 匿名且源只到 360p 时，既标 degraded 也说明是匿名所致', async () => {
+test('fetchMedia: anonymous with a source capped at 360p flags degraded and attributes it to anonymity', async () => {
   const h = await makeHarness();
   try {
     const fakeLow = join(h.root, 'fake-low.mjs');
@@ -642,34 +647,35 @@ test('fetchMedia: 匿名且源只到 360p 时，既标 degraded 也说明是匿�
   }
 });
 
-test('pickVideoFormat: 竖屏按短边选，不会被 height 卡掉 1080x1920', () => {
-  // issue #9：竖屏的 height 是长边，用 height<=1080 会把 1080x1920 排除、退到 480x852
+test('pickVideoFormat: portrait picked by short side; 1080x1920 is not dropped by height', () => {
+  // issue #9: a portrait video's height is the long edge; height<=1080 excludes 1080x1920
+  // and falls back to 480x852
   const formats = [
     { vcodec: 'h264', width: 360, height: 640, tbr: 500 },
     { vcodec: 'h264', width: 480, height: 852, tbr: 800 },
     { vcodec: 'h264', width: 720, height: 1280, tbr: 1800 },
     { vcodec: 'h264', width: 1080, height: 1920, tbr: 4000 },
   ];
-  assert.equal(pickVideoFormat(formats, 1080).width, 1080, '应选到 1080x1920');
+  assert.equal(pickVideoFormat(formats, 1080).width, 1080, 'should pick 1080x1920');
   assert.equal(pickVideoFormat(formats, 480).width, 480);
 });
 
-test('explainYtdlpError: 567 要说清是 C站风控，并给出两条出路', () => {
+test('explainYtdlpError: 567 must say it is Bilibili risk control and offer two ways out', () => {
   const msg = explainYtdlpError('ERROR: unable to download video data: HTTP Error 567: ');
-  assert.match(msg, /risk control/, '必须说清这不是插件的锅');
-  assert.match(msg, /cookies/i, '给 cookies 这条路');
-  assert.match(msg, /local path/i, '给本地文件这条路');
+  assert.match(msg, /risk control/, 'it must be clear this is not the plugin’s fault');
+  assert.match(msg, /cookies/i, 'the cookies route');
+  assert.match(msg, /local path/i, 'the local-file route');
 });
 
-test('explainYtdlpError: 412 是限流，不是登录问题', () => {
+test('explainYtdlpError: 412 is rate limiting, not a login problem', () => {
   const msg = explainYtdlpError('ERROR: HTTP Error 412: Precondition Failed');
   assert.match(msg, /rate-limited/);
   assert.doesNotMatch(msg, /567/);
 });
 
-/* ---------------------------------------------------------------- 音轨缺失的判据（#43） */
+/* ---------------------------------------------------------------- audio-missing evidence (#43) */
 
-test('audioEvidence: 旁边留着 video.<id>.m4a 就是合流没跑（不依赖 formats 里的 acodec）', async () => {
+test('audioEvidence: a leftover video.<id>.m4a means the merge never ran (independent of acodec in formats)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-audio-'));
   try {
     await writeFile(join(dir, 'video.mp4'), Buffer.alloc(16));
@@ -681,7 +687,7 @@ test('audioEvidence: 旁边留着 video.<id>.m4a 就是合流没跑（不依赖 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('audioEvidence: 成品有声就闭嘴（残留音轨文件不算证据）', async () => {
+test('audioEvidence: a finished file with audio stays silent (leftover companion files are not evidence)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-audio-'));
   try {
     await writeFile(join(dir, 'video.mp4'), Buffer.alloc(16));
@@ -692,7 +698,7 @@ test('audioEvidence: 成品有声就闭嘴（残留音轨文件不算证据）',
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('audioEvidence: 源站说有音轨但没留下文件 → silent-copy（该换 cookies/换源）', async () => {
+test('audioEvidence: the source declares audio but no file remains → silent-copy (time to change cookies/source)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-audio-'));
   try {
     await writeFile(join(dir, 'video.mp4'), Buffer.alloc(16));
@@ -702,7 +708,7 @@ test('audioEvidence: 源站说有音轨但没留下文件 → silent-copy（该�
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('audioEvidence: 源本来没声音时不要报"丢音"', async () => {
+test('audioEvidence: a source that never had sound is not reported as "missing audio"', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-audio-'));
   try {
     await writeFile(join(dir, 'video.mp4'), Buffer.alloc(16));
@@ -711,10 +717,11 @@ test('audioEvidence: 源本来没声音时不要报"丢音"', async () => {
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('fetchMedia: 命中老缓存也要认出"音轨没合进去"（#43 的现象）', async () => {
+test('fetchMedia: an old cache hit still recognizes "the audio track was not merged" (#43’s symptom)', async () => {
   const h = await makeHarness();
   try {
-    // 造一份"上个版本留下的坏缓存"：video.mp4 没声音 + 旁边一条 m4a + meta 里没有 audioMissing
+    // Fabricate "bad cache left by a previous version": soundless video.mp4 + companion m4a
+    // + no audioMissing in meta
     const url = 'https://www.bilibili.com/video/BV1stale';
     const dir = join(h.media, mediaKey(normalizeUrl(url), 360));
     await mkdir(dir, { recursive: true });
@@ -727,27 +734,27 @@ test('fetchMedia: 命中老缓存也要认出"音轨没合进去"（#43 的现�
     }), 'utf8');
 
     const r = await fetchMedia(url, { ytdlp: h.ytdlp, env: h.env, cookies: h.cookies });
-    assert.equal(r.source.cached, true, '文件在，应该走命中');
-    assert.equal(r.source.audioMissing, true, '不能因为 meta 里没写就报成"这片子没声音"');
+    assert.equal(r.source.cached, true, 'the file exists, so it should hit');
+    assert.equal(r.source.audioMissing, true, 'meta omitting the field must not turn into "this video has no sound"');
     assert.equal(r.source.audioMissingReason, 'unmerged-dash');
   } finally {
     await h.cleanup();
   }
 });
 
-/* ---------------------------------------------------------------- 自己合流补音轨（#43 根因） */
+/* ---------------------------------------------------------------- merging the audio track ourselves (#43 root cause) */
 
 const hasFfmpeg = (() => {
   try { execFileSync(DEFAULT_FFMPEG, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; }
 })();
 
-test('fetchMedia: yt-dlp 只留了视频轨时，用旁边的 m4a 自己合流补回来', { skip: !hasFfmpeg }, async () => {
+test('fetchMedia: when yt-dlp leaves only a video track, merge the neighboring m4a back ourselves', { skip: !hasFfmpeg }, async () => {
   const h = await makeHarness();
   try {
     const url = 'https://www.bilibili.com/video/BV1split';
     const dir = join(h.media, mediaKey(normalizeUrl(url), 360));
     await mkdir(dir, { recursive: true });
-    // 真的造一对"分离的 DASH 流"：一条纯画面的 mp4 + 一条纯音频的 m4a
+    // Really fabricate a "split DASH pair": one video-only mp4 + one audio-only m4a
     execFileSync(DEFAULT_FFMPEG, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=64x36:r=10:d=1',
       '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', join(dir, 'video.mp4')]);
     execFileSync(DEFAULT_FFMPEG, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
@@ -759,28 +766,30 @@ test('fetchMedia: yt-dlp 只留了视频轨时，用旁边的 m4a 自己合流�
 
     const r = await fetchMedia(url, { ytdlp: h.ytdlp, env: h.env, cookies: h.cookies });
     assert.equal(r.source.cached, true);
-    assert.equal(r.source.audioMerged, true, '应该自己合流补回来，而不是报"这片子没声音"');
+    assert.equal(r.source.audioMerged, true, 'it should merge the track back itself, not report "this video has no sound"');
     assert.equal(r.source.audioMissing, undefined);
     const after = await probeVideo(r.path);
-    assert.equal(after.hasAudio, true, '补完之后成品必须有音轨');
-    // 合完把变成孤儿的音轨文件清掉，避免下次又"看到 m4a 就以为没合上"
+    assert.equal(after.hasAudio, true, 'after the repair the finished file must have an audio track');
+    // After merging, clean up the orphaned audio file so the next run does not read "an m4a
+    // is there" as "the merge failed"
     assert.equal((await readdir(dir)).includes('video.f30280.m4a'), false);
   } finally {
     await h.cleanup();
   }
 });
 
-test('fetchMedia: reuseCached 复用同一链接的别的清晰度副本，为兜底文件重下是 503 的根因', async () => {
+test('fetchMedia: reuseCached reuses another resolution’s copy of the same link; re-downloading for a fallback file is the 503 root cause', async () => {
   const h = await makeHarness();
   try {
     const url = 'https://www.bilibili.com/video/BV1reuse';
-    // 分镜口径存一份 720 —— 这正是"扫描副本已经在缓存里"的那种现场
+    // The storyboard tier stores a 720 copy — exactly the "scan copy already cached" scene
     const board = await fetchMedia(url, {
       scanHeight: 720, ytdlp: h.ytdlp, env: h.env, cookies: h.cookies,
     });
     assert.equal(board.source.scanHeight, 720);
 
-    // 一个**一定会失败**的 yt-dlp：只要网络被碰一下就 HTTP 503，和实报的现场一致
+    // A **bound-to-fail** yt-dlp: any touch of the network gives HTTP 503, matching the
+    // reported scene
     const fail = join(h.root, 'fail-ytdlp.mjs');
     await writeFile(fail, [
       "console.error('ERROR: [download] Got error: HTTP Error 503: Service Unavailable');",
@@ -788,22 +797,24 @@ test('fetchMedia: reuseCached 复用同一链接的别的清晰度副本，为�
     ].join('\n'), 'utf8');
     const failYtdlp = { bin: process.execPath, prefix: [fail] };
 
-    // zoom 口径是 360，键必然对不上 720 的目录 —— 不开 reuseCached 就得重下（这里会 503）
+    // zoom's tier is 360; its key cannot match the 720 directory — without reuseCached it
+    // re-downloads (503 here)
     await assert.rejects(
       () => fetchMedia(url, { scanHeight: 360, ytdlp: failYtdlp, env: h.env, cookies: h.cookies }),
       /HTTP 503/,
-      '不开 reuseCached 时必须照旧走网络（分镜的清晰度不能被悄悄换掉）',
+      'without reuseCached it must go to the network as before (the storyboard’s resolution must not be quietly swapped)',
     );
 
     const zoom = await fetchMedia(url, {
       scanHeight: 360, reuseCached: true, ytdlp: failYtdlp, env: h.env, cookies: h.cookies,
     });
-    assert.equal(zoom.path, board.path, '要复用隔壁那份副本，路径必须和分镜那次完全一致');
+    assert.equal(zoom.path, board.path, 'to reuse the neighboring copy, the path must match the storyboard run exactly');
     assert.equal(zoom.source.cached, true);
-    assert.equal(zoom.source.scanHeight, 720, '清单要照实说本地副本是 720p，不能谎报 360');
-    assert.equal(zoom.source.maxAvailable, 1080, 'meta 里的源信息要跟着一起带回来');
+    assert.equal(zoom.source.scanHeight, 720, 'the manifest must honestly say the local copy is 720p, not lie about 360');
+    assert.equal(zoom.source.maxAvailable, 1080, 'the meta’s source info must come back along with it');
 
-    // 一条从没缓存过的链接不享受这个待遇：没有副本就只能老实报错，不许静默降级
+    // A link never cached gets no such treatment: without a copy it reports the error
+    // honestly — no silent downgrade
     await assert.rejects(
       () => fetchMedia('https://www.bilibili.com/video/BV1nobody', {
         scanHeight: 360, reuseCached: true, ytdlp: failYtdlp, env: h.env, cookies: h.cookies,

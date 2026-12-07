@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
- * shadow-report — 把 `shadow-cuts.jsonl` 读成一张表 + 一句结论。
+ * shadow-report — renders `shadow-cuts.jsonl` into a table plus a one-line verdict.
  *
  *   node bin/shadow-report.mjs [--log <path>] [--json] [--montage <dir>] [--max 6]
  *
- * 默认读 `cacheDir()/shadow-cuts.jsonl`（shadow 模式的日志）。
+ * By default reads `cacheDir()/shadow-cuts.jsonl` (the shadow-mode log).
  *
- * `--montage <dir>`：给每条**有分歧**的记录抽几个 `onlyHsv` 点，导出"切点前后各一帧"的
- * 对照图（`<dir>/<素材名>-onlyHsv.png`）。这是判 ">15% 是不是假切点" 的最快办法 ——
- * 闪白/字幕卡/元素进场一眼就能认出来。需要日志里带 `path`（新日志有），旧日志会跳过。
+ * `--montage <dir>`: for each **diverging** record, samples a few `onlyHsv` points and
+ * exports before/after-the-cut side-by-side frames (`<dir>/<asset>-onlyHsv.png`). This is
+ * the fastest way to judge whether ">15%" cuts are false — flash frames, subtitle cards
+ * and element entrances are recognizable at a glance. Requires `path` in the log (new logs
+ * have it); older logs are skipped.
  */
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -23,12 +25,12 @@ import { parseShadowLog, summarizeShadow } from '../src/storyboard/shadow-report
 
 const run = promisify(execFile);
 
-/* ------------------------------------------------------------------ 工具 */
+/* ------------------------------------------------------------------ helpers */
 
-/** 终端里中文占两格，按显示宽度补空格才能对齐。 */
+/** CJK chars occupy two terminal columns; pad by display width for alignment. */
 const width = (s) => [...String(s)].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2E80 ? 2 : 1), 0);
 const pad = (s, n) => String(s) + ' '.repeat(Math.max(0, n - width(s)));
-/** 按**显示宽度**截断：`slice` 数的是字符数，中文名会溢出把整列挤歪。 */
+/** Truncate by **display width**: `slice` counts characters, so CJK names overflow and skew the whole column. */
 function clip(s, n) {
   let out = '';
   let w = 0;
@@ -47,7 +49,7 @@ const opt = parse(process.argv.slice(2), {
 });
 const logPath = opt.log || shadowLogPath();
 if (!existsSync(logPath)) {
-  console.error(`没有日志：${logPath}\n（先把 ~/.dsh/video.json 的 sceneDetector 设成 shadow，或加 --log）`);
+  console.error(`no log at: ${logPath}\n(set sceneDetector to shadow in ~/.dsh/video.json first, or pass --log)`);
   process.exit(2);
 }
 
@@ -62,13 +64,13 @@ if (opt.json) {
 
 if (opt.montage) await writeMontages(summary, records, { dir: String(opt.montage), max: Math.max(1, Number(opt.max) || 6) });
 
-/* ------------------------------------------------------------------ 表格 */
+/* ------------------------------------------------------------------ table */
 
 function renderTable(s, { logPath }) {
   const lines = [];
-  lines.push(`日志：${logPath}`);
+  lines.push(`log: ${logPath}`);
   lines.push('');
-  const head = [pad('时间', 17), pad('素材', 24), pad('窗口', 15), pad('hsv', 5), pad('liquid', 7), pad('一致', 5), pad('分歧率', 7), '标记'];
+  const head = [pad('time', 17), pad('asset', 24), pad('window', 15), pad('hsv', 5), pad('liquid', 7), pad('agree', 5), pad('diverg.', 7), 'flags'];
   lines.push(head.join(' '));
   lines.push('-'.repeat(96));
   for (const r of s.rows) {
@@ -89,21 +91,22 @@ function renderTable(s, { logPath }) {
   }
   lines.push('-'.repeat(96));
   const t = s.totals;
-  lines.push(`记录 ${t.records} 条 · 有效 ${t.usable} 条${t.failed ? ` · 失败 ${t.failed} 条` : ''}`);
-  lines.push(`加权分歧率 ${pct(t.rate)}（Σhsv ${t.sumHsv} / Σliquid ${t.sumLiquid} / Σ一致 ${t.sumAgreed}）`);
-  lines.push(`分布：${Object.entries(s.buckets).map(([k, v]) => `${k} ${v}`).join(' · ')}`);
+  lines.push(`records ${t.records} · usable ${t.usable}${t.failed ? ` · failed ${t.failed}` : ''}`);
+  lines.push(`weighted divergence ${pct(t.rate)} (Σhsv ${t.sumHsv} / Σliquid ${t.sumLiquid} / Σagree ${t.sumAgreed})`);
+  lines.push(`distribution: ${Object.entries(s.buckets).map(([k, v]) => `${k} ${v}`).join(' · ')}`);
   lines.push('');
-  lines.push(`结论〔${s.verdict.level}〕${s.verdict.text}`);
+  lines.push(`verdict [${s.verdict.level}] ${s.verdict.text}`);
   return lines.join('\n');
 }
 
-/* ------------------------------------------------------------------ 抽样图 */
+/* ------------------------------------------------------- sample montages */
 
 /**
- * 给"有分歧"的记录抽 `onlyHsv` 点，导出前后帧对照图。
+ * Sample `onlyHsv` points from diverging records and export before/after frame pairs.
  *
- * 为什么只抽 onlyHsv：`>15%` 时最需要回答的问题是"**hsv 多出来的这些刀是不是假切点**"，
- * 而不是"模型漏了什么"（模型漏的通常是它没见过的素材类型，看一张也就知道了）。
+ * Why onlyHsv: when `>15%`, the question to answer is "**are these extra hsv cuts false
+ * cut points**", not "what did the model miss" (model misses are usually asset types it
+ * has never seen — one look tells you that).
  */
 async function writeMontages(s, records, { dir, max }) {
   await mkdir(dir, { recursive: true });
@@ -114,7 +117,7 @@ async function writeMontages(s, records, { dir, max }) {
     const input = rec?.path;
     if (!only.length) continue;
     if (!input || !existsSync(input)) {
-      console.log(`[montage] 跳过 ${row.video}：日志里没有可用的 path（旧日志）；用 --log 换新日志或手动抽帧`);
+      console.log(`[montage] skipping ${row.video}: no usable path in the log (old log); pass --log with a newer one or extract frames manually`);
       continue;
     }
     const from = Number(rec.window?.from) || 0;
@@ -137,9 +140,9 @@ async function writeMontages(s, records, { dir, max }) {
     const n = times.length;
     const inputs = tiles.flatMap((p) => ['-i', p]);
     /**
-     * 拼图：上排=切点前、下排=切点后。
-     * `hstack` 的 `inputs` 最小是 2 —— 只有一个点时直接竖着拼，否则 ffmpeg 会报
-     * `Value 1 for parameter 'inputs' out of range`。
+     * Montage: top row = before the cut, bottom row = after.
+     * `hstack` needs at least 2 inputs — with a single point, stack vertically instead,
+     * or ffmpeg errors with `Value 1 for parameter 'inputs' out of range`.
      */
     const filter = n === 1
       ? '[0][1]vstack=inputs=2[v]'
@@ -152,7 +155,7 @@ async function writeMontages(s, records, { dir, max }) {
     ]);
     for (const p of tiles) await rm(p, { force: true });
     made += 1;
-    console.log(`[montage] ${out}  （${n} 个 onlyHsv 点，上排=切点前 / 下排=切点后）`);
+    console.log(`[montage] ${out}  (${n} onlyHsv points, top=before cut / bottom=after)`);
   }
-  if (!made) console.log('[montage] 没有可抽的样本（没有 onlyHsv，或日志里没有 path）');
+  if (!made) console.log('[montage] no samples to extract (no onlyHsv, or no path in the log)');
 }

@@ -16,14 +16,14 @@ async function withTempEnv(fn) {
   }
 }
 
-test('memory: 没看过时不产生任何提示', async () => {
+test('memory: no hints when the file was never seen', async () => {
   await withTempEnv(async (env) => {
     const info = { path: 'D:/v/a.mp4', duration: 100 };
     assert.equal(await describeMemory(info, { env }), null);
   });
 });
 
-test('memory: 记一次之后能回放，且区分窗口', async () => {
+test('memory: replays after one record and distinguishes windows', async () => {
   await withTempEnv(async (env, dir) => {
     const info = { path: 'D:/v/a.mp4', duration: 100 };
     await remember(info, { from: 0, to: 30, cells: 9, cuts: 12 }, { env });
@@ -40,22 +40,22 @@ test('memory: 记一次之后能回放，且区分窗口', async () => {
   });
 });
 
-test('memory: 路径大小写与分隔符归一化（同一个文件不该算两份）', async () => {
+test('memory: path case and separators normalized (the same file must not count twice)', async () => {
   await withTempEnv(async (env) => {
     await remember({ path: 'D:\\V\\A.MP4', duration: 10 }, { from: 0, to: 5, cells: 4, cuts: 1 }, { env });
     const m = await recall({ path: 'd:/v/a.mp4', duration: 10 }, { env });
-    assert.equal(m.entries.length, 1, '反斜杠 + 大小写不同的同一路径应命中');
+    assert.equal(m.entries.length, 1, 'the same path with backslashes and different case must hit');
   });
 });
 
-test('memory: 不同文件互不影响', async () => {
+test('memory: different files stay independent', async () => {
   await withTempEnv(async (env) => {
     await remember({ path: 'D:/v/a.mp4', duration: 10 }, { from: 0, to: 5, cells: 4, cuts: 1 }, { env });
     assert.equal(await describeMemory({ path: 'D:/v/b.mp4', duration: 10 }, { env }), null);
   });
 });
 
-test('memory: 写不进去也不抛（缓存目录不可写）', async () => {
+test('memory: unwritable cache dir never throws (cache directory not writable)', async () => {
   const env = { DSH_VIDEO_CACHE_DIR: 'Z:/definitely/not/here' };
   await remember({ path: 'D:/v/a.mp4', duration: 10 }, { from: 0, to: 5, cells: 4, cuts: 1 }, { env });
   assert.equal(await describeMemory({ path: 'D:/v/a.mp4', duration: 10 }, { env }), null);

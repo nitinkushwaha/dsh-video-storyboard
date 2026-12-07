@@ -1,8 +1,9 @@
 /**
- * user-config.js — 核心读取 ~/.dsh/video.json 的轻量入口。
+ * user-config.js - the core's lightweight entry for reading ~/.dsh/video.json.
  *
- * 设置页有自己的一份读写层（settings/config.js）；核心模块不能反过来依赖设置页，
- * 否则 settings -> asr -> core 的圈会绕回来。这里只读、只关心路径类字段。
+ * The settings page has its own read/write layer (settings/config.js); core modules must
+ * not depend back on the settings page or the settings -> asr -> core cycle closes. This
+ * module is read-only and cares only about path-ish fields.
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -17,7 +18,8 @@ export function videoConfigPath(env = process.env) {
   return join(dshHome(env), 'video.json');
 }
 
-/** 坏文件/非对象都按空配置处理；核心不应该因为设置文件损坏而拒绝工作。 */
+/** A broken file / non-object is treated as empty config; the core must never refuse to
+ * work because a settings file is damaged. */
 export function readVideoFile(env = process.env) {
   const path = videoConfigPath(env);
   if (!existsSync(path)) return {};
@@ -35,8 +37,9 @@ export function configuredText(data, key) {
 }
 
 /**
- * 按 `"a.b.c"` 路径读一个数字；不存在/非数字/越界都返回 null。
- * 嵌套路径是为了 `storyboard.cutFloor` 这种分组字段（和 `storyboard.auto` 同一层）。
+ * Read a number via an `"a.b.c"` path; missing / non-numeric / out-of-range all yield null.
+ * Nested paths exist for grouped fields like `storyboard.cutFloor` (a sibling of
+ * `storyboard.auto`).
  */
 export function configuredNumber(data, path, { min = -Infinity, max = Infinity } = {}) {
   const raw = String(path).split('.')

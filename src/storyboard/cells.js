@@ -1,10 +1,13 @@
 /**
- * cells.js — 记住上一次分镜里每一格对应的**绝对时间**，供 `video_zoom({ cellId })` 直接寻址。
+ * cells.js — remembers the absolute time each cell of the last storyboard run maps to, so
+ * `video_zoom({ cellId })` can address a frame directly.
  *
- * 为什么需要：清单里每格都有 `t_start/t_end`，但模型想细看某一格时得自己抄数字，
- * 换窗口、改参数之后就抄错。cellId 让它"引用一次就闭环"。
+ * Why it exists: the manifest lists `t_start/t_end` for every cell, but when the model wants a
+ * closer look at one it has to copy numbers by hand — and after changing the window or parameters
+ * those copies go wrong. cellId closes that loop with a single reference.
  *
- * 存在哪：<cacheDir>/cells.json，只保留最近若干个文件，坏了就当没有（寻址失败可以退回 from/to）。
+ * Storage: <cacheDir>/cells.json, keeping only the most recent files; a corrupt file is treated as
+ * absent (addressing failures can fall back to from/to).
  */
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,9 +17,9 @@ import { cacheDir } from './cache.js';
 const FILE = 'cells.json';
 const MAX_FILES = 12;
 /**
- * 记录版本。**2 = 修掉 issue #37 之后的绝对时间**。
- * 旧表（没有 v）里的 from 被重复加过一次窗口起点，拿它去 zoom 会跳到 2×from 的位置；
- * 所以查表时直接不认，让用户下次跑分镜时自然重建。
+ * Record version. **2 = absolute times after the issue #37 fix**.
+ * In legacy records (no `v`), `from` had the window start added twice, so zooming with it jumps to
+ * 2×from; lookup therefore rejects such records outright and lets the next storyboard run rebuild.
  */
 export const CELLS_VERSION = 2;
 
@@ -27,13 +30,15 @@ export function cellsPath(env = process.env) {
 }
 
 /**
- * 记下这次分镜的格子表。
- * @param {string|string[]} path 源文件路径；可以同时给 URL 和下载到本地的路径，让两边都能寻址
- * @param {Array<{i:number, from:number, to:number}>} cells 绝对时间（秒）
+ * Persist the cell table for this storyboard run.
+ * @param {string|string[]} path source file path; both the URL and the downloaded local path may be
+ *   given so either side can address the cells
+ * @param {Array<{i:number, from:number, to:number}>} cells absolute times (seconds)
  *
- * **为什么要支持数组**：远程视频的 `input` 是 URL，但下载后 `input` 会变成临时文件路径。
- * `video_zoom({cellId})` 那边可能拿 URL 来查，也可能拿本地路径 —— 只存一个 key 就必然有一边查不到。
- * 这个坑踩过：cell 表写进去了，用 URL 查三次全是 NOT FOUND。
+ * **Why an array is supported**: for remote videos `input` starts as a URL but becomes a local
+ * temp-file path after download. `video_zoom({cellId})` may look the cells up by either, so storing
+ * a single key guarantees one of the two lookups misses. This bit us once: the cell table was
+ * written, yet three URL lookups in a row all returned NOT FOUND.
  */
 export async function saveCells(path, cells, { env = process.env, at = Date.now() } = {}) {
   const aliases = [...new Set((Array.isArray(path) ? path : [path]).map(norm).filter(Boolean))];
@@ -42,7 +47,7 @@ export async function saveCells(path, cells, { env = process.env, at = Date.now(
   let all = {};
   try {
     all = JSON.parse(await readFile(file, 'utf8')) ?? {};
-  } catch { /* 没有或坏了：重建 */ }
+  } catch { /* missing or corrupt: rebuild */ }
 
   const record = {
     v: CELLS_VERSION,
@@ -50,18 +55,18 @@ export async function saveCells(path, cells, { env = process.env, at = Date.now(
     cells: cells.map((c) => ({ i: c.i, from: +c.from.toFixed(3), to: +c.to.toFixed(3) })),
   };
   for (const key of aliases) all[key] = record;
-  // 按时间保留最近 MAX_FILES 个文件
+  // keep only the MAX_FILES most recent files by timestamp
   const keys = Object.keys(all).sort((a, b) => (all[b]?.at ?? 0) - (all[a]?.at ?? 0));
   for (const k of keys.slice(MAX_FILES)) delete all[k];
 
   try {
     await mkdir(cacheDir(env), { recursive: true });
     await writeFile(file, JSON.stringify(all), 'utf8');
-  } catch { /* 写不进去就算了，寻址会退回 from/to */ }
+  } catch { /* if the write fails, addressing falls back to from/to */ }
 }
 
 /**
- * 查某个文件某一格的绝对时间区间。
+ * Look up the absolute time range of one cell for a given file.
  * @returns {{from:number, to:number, i:number}|null}
  */
 export async function lookupCell(path, cellId, { env = process.env } = {}) {
@@ -69,7 +74,8 @@ export async function lookupCell(path, cellId, { env = process.env } = {}) {
   try {
     const all = JSON.parse(await readFile(cellsPath(env), 'utf8')) ?? {};
     const rec = all[norm(path)];
-    // 旧表不认：没有 v 的是被 #37 污染过的时间（窗口起点加了两次），宁可不寻址也不跳到错位置。
+    // Legacy records are rejected: those without `v` carry #37-polluted times (window start added
+    // twice) — better to skip addressing than jump to the wrong place.
     if (!rec || rec.v !== CELLS_VERSION) return null;
     const hit = rec?.cells?.find((c) => c.i === Number(cellId));
     return hit ? { ...hit } : null;

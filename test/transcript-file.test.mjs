@@ -5,9 +5,9 @@ import {
   loadTranscriptFile, parseJsonTranscript, parseSrt, parseTimecode, parseTranscript, stripMarkup,
 } from '../src/storyboard/transcript-file.js';
 
-/* ---------------------------------------------------------------- 时间码 */
+/* ------------------------------------------------------------ timecodes */
 
-test('parseTimecode: HH:MM:SS,mmm / 点号 / MM:SS / 纯秒', () => {
+test('parseTimecode: HH:MM:SS,mmm / dot / MM:SS / bare seconds', () => {
   assert.equal(parseTimecode('00:01:02,500'), 62.5);
   assert.equal(parseTimecode('00:01:02.500'), 62.5);
   assert.equal(parseTimecode('01:02.5'), 62.5);
@@ -15,7 +15,7 @@ test('parseTimecode: HH:MM:SS,mmm / 点号 / MM:SS / 纯秒', () => {
   assert.equal(parseTimecode('1:00:00,000'), 3600);
 });
 
-test('stripMarkup: 去掉富文本标记但保留文字', () => {
+test('stripMarkup: strips rich-text tags but keeps the text', () => {
   assert.equal(stripMarkup('<i>斜体</i>'), '斜体');
   assert.equal(stripMarkup('<font color="#FFFFFF">白字</font>'), '白字');
   assert.equal(stripMarkup('{\\an8}顶部'), '顶部');
@@ -38,7 +38,7 @@ const SRT = `1
 <i>第三句</i>
 `;
 
-test('parseSrt: 序号/时间码/多行正文都能吃', () => {
+test('parseSrt: sequence numbers, timecodes and multi-line bodies all parse', () => {
   const segs = parseSrt(SRT);
   assert.equal(segs.length, 3);
   assert.deepEqual(segs[0], { from: 1, to: 3.5, text: '第一句台词' });
@@ -46,14 +46,14 @@ test('parseSrt: 序号/时间码/多行正文都能吃', () => {
   assert.equal(segs[2].text, '第三句');
 });
 
-test('parseSrt: 没有序号、CRLF、尾随坐标后缀都不影响', () => {
+test('parseSrt: missing sequence numbers, CRLF and trailing coordinate suffixes are all tolerated', () => {
   const messy = '00:00:01,000 --> 00:00:02,000 X1:100 X2:200\r\n正文\r\n';
   const segs = parseSrt(messy);
   assert.equal(segs.length, 1);
   assert.deepEqual(segs[0], { from: 1, to: 2, text: '正文' });
 });
 
-test('parseSrt: 空正文的块被丢掉，不产生空台词', () => {
+test('parseSrt: blocks with empty bodies are dropped and produce no empty lines', () => {
   const segs = parseSrt('1\n00:00:01,000 --> 00:00:02,000\n\n\n2\n00:00:03,000 --> 00:00:04,000\n有内容\n');
   assert.equal(segs.length, 1);
   assert.equal(segs[0].text, '有内容');
@@ -61,7 +61,7 @@ test('parseSrt: 空正文的块被丢掉，不产生空台词', () => {
 
 /* ---------------------------------------------------------------- JSON */
 
-test('parseJsonTranscript: B 站 body/from/to/content', () => {
+test('parseJsonTranscript: Bilibili body/from/to/content', () => {
   const payload = {
     font_size: 0.4,
     body: [
@@ -74,7 +74,7 @@ test('parseJsonTranscript: B 站 body/from/to/content', () => {
   assert.deepEqual(segs[0], { from: 0, to: 2.5, text: '开场白' });
 });
 
-test('parseJsonTranscript: 通用数组 start/end/text 与 from/to/text 都认', () => {
+test('parseJsonTranscript: generic arrays accept both start/end/text and from/to/text', () => {
   assert.deepEqual(
     parseJsonTranscript([{ start: 1, end: 2, text: 'a' }]),
     [{ from: 1, to: 2, text: 'a' }],
@@ -85,12 +85,12 @@ test('parseJsonTranscript: 通用数组 start/end/text 与 from/to/text 都认',
   );
 });
 
-test('parseJsonTranscript: whisper verbose_json 的 segments 布局', () => {
+test('parseJsonTranscript: whisper verbose_json segments layout', () => {
   const segs = parseJsonTranscript({ segments: [{ start: 0.5, end: 1.5, text: 'hi' }] });
   assert.deepEqual(segs, [{ from: 0.5, to: 1.5, text: 'hi' }]);
 });
 
-test('parseJsonTranscript: 缺字段或时间非数字的条目被跳过', () => {
+test('parseJsonTranscript: entries with missing fields or non-numeric times are skipped', () => {
   const segs = parseJsonTranscript([
     { start: 1, end: 2, text: 'ok' },
     { start: 'x', end: 2, text: 'bad' },
@@ -99,26 +99,26 @@ test('parseJsonTranscript: 缺字段或时间非数字的条目被跳过', () =>
   assert.equal(segs.length, 1);
 });
 
-test('parseJsonTranscript: 认不出布局时明确报错', () => {
+test('parseJsonTranscript: unknown layouts raise an explicit error', () => {
   assert.throws(() => parseJsonTranscript({ foo: 1 }), /unrecognised transcript JSON/);
 });
 
-/* ---------------------------------------------------------------- 入口 */
+/* --------------------------------------------------------------- entry */
 
-test('parseTranscript: 按内容判 JSON，按箭头行判 SRT', () => {
+test('parseTranscript: detects JSON by content, SRT by arrow lines', () => {
   assert.equal(parseTranscript('[{ "start":0,"end":1,"text":"a" }]').format, 'json');
   assert.equal(parseTranscript(SRT, 'x.srt').format, 'srt');
 });
 
-test('parseTranscript: 坏 JSON 报的是 JSON 错，不是"没有时间码"', () => {
+test('parseTranscript: bad JSON reports a JSON error, not "no timed text"', () => {
   assert.throws(() => parseTranscript('{oops}', 'x.json'), /not valid JSON/);
 });
 
-test('parseTranscript: 既不是 JSON 也没有 --> 时报错', () => {
+test('parseTranscript: errors when input is neither JSON nor carries -->', () => {
   assert.throws(() => parseTranscript('这是一段没有时间码的纯文本'), /could not find any timed text/);
 });
 
-test('loadTranscriptFile: 读盘 + 按起点排序', async () => {
+test('loadTranscriptFile: reads from disk + sorts by start time', async () => {
   const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { tmpdir } = await import('node:os');

@@ -1,9 +1,11 @@
 /**
- * storage.test.mjs — 磁盘缓存只有一个总预算（默认 300 MB）。
+ * storage.test.mjs — the disk cache has a single total budget (default 300 MB).
  *
- * 守两件事：
- *   1. 媒体和 JSON 加起来不超过预算（以前是 50 MB + 300 MB 两个独立盖子）；
- *   2. 状态文件（台词/看过/cell 映射/延迟标定）永远不被裁掉。
+ * Guards two things:
+ *   1. Media and JSON combined never exceed the budget (previously two independent caps,
+ *      50 MB + 300 MB);
+ *   2. State files (transcripts / seen marks / cell mapping / latency calibration) are never
+ *      trimmed away.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,70 +27,70 @@ const mk = async () => {
   return { root, dir, media };
 };
 
-/** 把 mtime 拉开，让"从旧到新"的顺序确定 */
+/** Spread mtimes apart so the "oldest to newest" order is deterministic */
 const age = async (path, minutesAgo) => {
   const t = new Date(Date.now() - minutesAgo * 60_000);
   await utimes(path, t, t);
 };
 
-test('默认预算是 300 MB', () => {
+test('the default budget is 300 MB', () => {
   assert.equal(STORAGE_BUDGET_BYTES, 300 * 1024 * 1024);
 });
 
-test('媒体和 JSON 一起算，超了就删，按最旧的先删', async () => {
+test('media and JSON count together; once over, deletion starts with the oldest', async () => {
   const { root, dir, media } = await mk();
   try {
-    // JSON：三个 100 KB
+    // JSON: three files of 100 KB
     for (const [i, name] of ['a', 'b', 'c'].entries()) {
       const p = join(dir, `${name}.json`);
       await fill(p, 100 * 1024);
-      await age(p, 30 - i * 10);           // a 最旧
+      await age(p, 30 - i * 10);           // a is oldest
     }
-    // 媒体：两条视频，各 400 KB
+    // Media: two videos of 400 KB each
     for (const [i, name] of ['old', 'new'].entries()) {
       await mkdir(join(media, name), { recursive: true });
       const p = join(media, name, 'video.mp4');
       await fill(p, 400 * 1024);
-      await age(p, 20 - i * 10);           // old 更旧
+      await age(p, 20 - i * 10);           // old is older
     }
 
     const before = await storageUsage({ dir, media });
-    assert.ok(before.total > 500 * 1024, `准备数据应有 ~1.1MB，实得 ${before.total}`);
+    assert.ok(before.total > 500 * 1024, `fixtures should total ~1.1MB, got ${before.total}`);
 
     const r = await pruneStorage({ dir, media, budgetBytes: 700 * 1024 });
-    assert.ok(r.total <= 700 * 1024, `裁剪后应 ≤ 700KB，实得 ${r.total}`);
-    assert.ok(r.removedMedia >= 1, '应该先删媒体');
+    assert.ok(r.total <= 700 * 1024, `after pruning should be ≤ 700KB, got ${r.total}`);
+    assert.ok(r.removedMedia >= 1, 'media should be deleted first');
 
     const left = await readdir(media);
-    assert.deepEqual(left, ['new'], '先删最旧的那条视频');
+    assert.deepEqual(left, ['new'], 'the oldest video goes first');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('状态文件不会被当成缓存删掉', async () => {
+test('state files are never deleted as cache', async () => {
   const { root, dir } = await mk();
   try {
     for (const name of PROTECTED_FILES) {
       await fill(join(dir, name), 10 * 1024);
-      await age(join(dir, name), 500);     // 故意做得很旧：按 mtime 早该被删
+      await age(join(dir, name), 500);     // deliberately ancient: by mtime these should be deleted
     }
     await fill(join(dir, 'scan1.json'), 200 * 1024);
     await age(join(dir, 'scan1.json'), 10);
 
     const r = await pruneStorage({ dir, media: join(root, 'nope'), budgetBytes: 1 });
-    assert.ok(r.json <= 1, '预算为 1 字节时，可裁的 JSON 应该被清空');
+    assert.ok(r.json <= 1, 'with a 1-byte budget the trimmable JSON should be emptied');
     const left = await readdir(dir);
     for (const name of PROTECTED_FILES) {
-      assert.ok(left.includes(name), `${name} 不该被删`);
+      assert.ok(left.includes(name), `${name} should not have been deleted`);
     }
-    assert.ok(!left.includes('scan1.json'), '普通缓存应该被删');
+    assert.ok(!left.includes('scan1.json'), 'ordinary cache should be deleted');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('pruneCache 自己也不会碰 watch.json', async () => {
+test('pruneCache on its own never touches watch.json either', async () => {
   const { root, dir } = await mk();
   try {
     await fill(join(dir, 'watch.json'), 4 * 1024);
@@ -96,7 +98,7 @@ test('pruneCache 自己也不会碰 watch.json', async () => {
     await fill(join(dir, 'x.json'), 50 * 1024);
     await age(join(dir, 'x.json'), 999);
     const r = await pruneCache({ dir, maxBytes: 0 });
-    assert.equal(r.removed, 1, '只该删掉 x.json');
+    assert.equal(r.removed, 1, 'only x.json should be deleted');
     const left = await readdir(dir);
     assert.deepEqual(left, ['watch.json']);
   } finally {

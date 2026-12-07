@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
- * doctor — 装完之后先跑这个。**一条命令看清"缺什么、去哪儿补"**。
+ * doctor — run this right after install. **One command that shows what's missing and
+ * where to fix it**.
  *
  *   node bin/doctor.mjs
  *
- * 为什么要有它：用户反馈里一半以上不是 bug，是"不知道要配 ASR / 装了 ffmpeg 但宿主没重启 /
- * yt-dlp 找不到 ffmpeg 于是静默下成无声片"。这些都不是错误信息能说清的，
- * 得把它们摆在一屏里，每条后面直接跟"你要做什么"。
+ * Why it exists: more than half of user reports are not bugs but "didn't know ASR needed
+ * configuring / installed ffmpeg but never restarted the host / yt-dlp can't find ffmpeg
+ * so it silently downloads a silent video". Error messages alone cannot explain these;
+ * they must be laid out on one screen, each item followed directly by "what you should do".
  *
- * 退出码：0 全绿 / 1 有硬伤（不给下一步就没法用）。
+ * Exit codes: 0 all green / 1 hard failure (unusable until the next step is done).
  */
 import { access, mkdir, stat, writeFile, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -24,7 +26,7 @@ import { execFile } from 'node:child_process';
 const ok = (m) => console.log(`  ✅ ${m}`);
 const warn = (m) => console.log(`  ⚠️  ${m}`);
 const bad = (m) => console.log(`  ❌ ${m}`);
-console.log(''); // 视觉留白，宿主里一行标题太挤
+console.log(''); // visual whitespace; a heading line is too cramped inside the host
 
 function run(bin, args, timeoutMs = 8000) {
   return new Promise((resolve) => {
@@ -42,113 +44,116 @@ let hardFail = 0;
 
 /* ------------------------------------------------------------------ 1. ffmpeg */
 
-console.log('1) 视频引擎 ffmpeg / ffprobe');
+console.log('1) Video engine ffmpeg / ffprobe');
 for (const [name, bin] of [['ffmpeg', DEFAULT_FFMPEG], ['ffprobe', DEFAULT_FFPROBE]]) {
-  // 用"真跑一次"判断，而不是 access(X_OK)：解析结果可能只是一个裸名字（靠 PATH 找），
-  // 那时 access('ffmpeg') 必然失败，但实际是能跑的。
+  // Decide by "actually running it" rather than access(X_OK): the resolved value may be
+  // a bare name (looked up via PATH), where access('ffmpeg') always fails even though
+  // the binary does run.
   const r = await run(bin, ['-version']);
   if (r.code === 0 && r.stdout) {
     const v = r.stdout.split('\n')[0].replace(/\s+/g, ' ').trim();
     ok(`${name}: ${bin}`);
     console.log(`     ${v.slice(0, 78)}`);
   } else {
-    bad(`${name} 跑不起来（试过：${bin}）`);
+    bad(`${name} won't run (tried: ${bin})`);
     console.log(mediaCandidates(name).map((c) => `       - ${c.path}`).join('\n'));
-    console.log('     → 装一个：winget install Gyan.FFmpeg  /  brew install ffmpeg');
-    console.log('       已有的话设 DSH_FFMPEG_PATH 指到可执行文件。装完**重启 DSH**。');
+    console.log('     → Install one: winget install Gyan.FFmpeg  /  brew install ffmpeg');
+    console.log('       If already installed, set DSH_FFMPEG_PATH to the executable. **Restart DSH** after installing.');
     hardFail += 1;
   }
 }
 
 /* ------------------------------------------------------------------ 2. yt-dlp */
 
-console.log('\n2) 链接下载 yt-dlp（只处理"贴网址"时才需要）');
+console.log('\n2) URL downloader yt-dlp (only needed when pasting a URL)');
 const tool = await discoverYtdlp().catch((e) => ({ error: e }));
 if (tool?.error || !tool?.bin) {
-  warn('没找到 yt-dlp —— 本地文件照常用，贴 B 站/YouTube 链接会失败');
-  console.log('     → pip install --user -U yt-dlp   （或 winget install yt-dlp）');
-  console.log('       装完设 DSH_YTDLP_PATH 指到 yt-dlp.exe，然后**重启 DSH**');
+  warn('yt-dlp not found — local files keep working, but pasting Bilibili/YouTube links will fail');
+  console.log('     → pip install --user -U yt-dlp   (or winget install yt-dlp)');
+  console.log('       After installing, set DSH_YTDLP_PATH to yt-dlp.exe, then **restart DSH**');
 } else {
   const r = await run(tool.bin, ['--version']);
   ok(`yt-dlp: ${tool.bin} (${(r.stdout || '?').trim()})`);
-  // yt-dlp 合流音视频要 ffmpeg；找不到时它**不报错**，直接给一个没声音的 mp4。
+  // yt-dlp needs ffmpeg to mux audio and video; when it can't find one it **fails silently**
+  // and hands back a soundless mp4.
   const ff = DEFAULT_FFMPEG;
   if (ff.includes('/') || ff.includes('\\')) {
-    ok(`合流用的 ffmpeg 会以 --ffmpeg-location 传给 yt-dlp（${ff}）`);
+    ok(`The ffmpeg used for muxing is passed to yt-dlp as --ffmpeg-location (${ff})`);
   } else {
-    warn('ffmpeg 只在 PATH 上（没解析出绝对路径）。yt-dlp 找不到它时会静默下成无声片。');
-    console.log('     → 如果下面第 1 步是绿的就没问题；否则先把 ffmpeg 装好');
+    warn('ffmpeg is only on PATH (no absolute path resolved). If yt-dlp cannot find it, downloads silently become silent videos.');
+    console.log('     → If step 1 came out green this is fine; otherwise install ffmpeg first');
   }
 }
 
 /* ------------------------------------------------------------------ 3. ASR */
 
-console.log('\n3) 台词转写 ASR（只影响"听声音"，不影响出图）');
+console.log('\n3) Transcript ASR (only affects "hearing speech", not image output)');
 const cfg = resolveAsrConfig();
-console.log(`     目标：${describeAsrTarget()}`);
+console.log(`     target: ${describeAsrTarget()}`);
 if (canTranscribe(cfg)) {
-  // 本机服务不需要 key，但要能连上；云端要 key，也顺手探一下
+  // Local services need no key but must be reachable; cloud needs a key — probe it anyway
   const probeUrl = `${cfg.baseUrl.replace(/\/+$/, '')}/models`;
   const reachable = await fetch(probeUrl, { signal: AbortSignal.timeout(3000) })
     .then((r) => r.ok || r.status < 500).catch(() => false);
-  if (reachable) ok('ASR 端点可达，会自动转写');
+  if (reachable) ok('ASR endpoint reachable, transcription will run automatically');
   else if (lifecycleConfig(cfg)) {
-    // 配了 manage.start 的机器，端点**平时就是关的**（idleMs 到了会自己停）。
-    // 只探测不拉起，等于每次体检都报一次假故障，用户会以为 ASR 坏了。
-    console.log('     端点没在跑；asr.json 配了 manage.start，拉起一次验证…');
+    // On machines with manage.start configured, the endpoint is **off by default**
+    // (it stops itself once idleMs expires). Probing without starting would report a
+    // false failure on every checkup, making users think ASR is broken.
+    console.log('     Endpoint not running; asr.json has manage.start, starting it once to verify…');
     try {
       await ensureAsr({ baseUrl: cfg.baseUrl, config: cfg, log: (m) => console.log(`     ${m}`) });
     } catch (e) {
-      warn(`manage.start 拉起失败：${e.message}`);
+      warn(`manage.start failed to start the service: ${e.message}`);
     }
     const again = await fetch(probeUrl, { signal: AbortSignal.timeout(5000) })
       .then((r) => r.ok || r.status < 500).catch(() => false);
-    if (again) ok('本机 ASR 已按 manage.start 拉起，转写可用（闲下来会自己关）');
-    else warn(`拉起后仍连不上 ${probeUrl} —— 手动跑一次 asr.json 里的 start 命令看报错`);
+    if (again) ok('local ASR started via manage.start, transcription available (it shuts itself down when idle)');
+    else warn(`still unreachable after starting: ${probeUrl} — run the start command from asr.json manually to see its error`);
   } else {
-    warn(`连不上 ${probeUrl}（3 秒超时）`);
-    console.log('     → 本机服务没起来？先启动它（例如 D:\\asr-local\\start-asr.cmd）');
-    console.log('       远端服务：检查 ~/.dsh/asr.json 里的 baseUrl');
+    warn(`cannot reach ${probeUrl} (3s timeout)`);
+    console.log('     → Local service not running? Start it first (e.g. D:\\asr-local\\start-asr.cmd)');
+    console.log('       Remote service: check the baseUrl in ~/.dsh/asr.json');
   }
 } else {
-  warn('没有可用的 ASR：视频**能出图**，但清单里没有台词（"听不见声音"就是这个）');
-  console.log('     → 二选一：');
-  console.log('       ① 本机服务（免费、不联网）：装 funasr 后跑起来，在 ~/.dsh/asr.json 写');
+  warn('No usable ASR: storyboards **will still render**, but the manifest has no transcript ("can\'t hear speech" is this one)');
+  console.log('     → Pick one of the two:');
+  console.log('       a) Local service (free, offline): install funasr, run it, and put in ~/.dsh/asr.json:');
   console.log('          { "baseUrl": "http://127.0.0.1:8000/v1" }');
-  console.log('       ② 云端（要 key）：在 ~/.dsh/asr.json 写');
+  console.log('       b) Cloud (needs a key): put in ~/.dsh/asr.json:');
   console.log('          { "key": "sk-...", "baseUrl": "https://api.siliconflow.cn/v1",');
   console.log('            "model": "FunAudioLLM/SenseVoiceSmall" }');
-  console.log('       改完不用重启（0.5.0 起按文件 mtime 热加载）');
+  console.log('       No restart needed after editing (hot-reloaded by file mtime since 0.5.0)');
 }
 
-/* ------------------------------------------------------------------ 4. 缓存目录 */
+/* ------------------------------------------------------------------ 4. Cache dir */
 
-console.log('\n4) 缓存目录（下载的视频、扫描结果都在这儿）');
+console.log('\n4) Cache directory (downloaded videos and scan results live here)');
 const dir = mediaDir();
 try {
   await mkdir(dir, { recursive: true });
   const probeFile = join(dir, '.doctor-write-test');
   await writeFile(probeFile, 'ok');
   await rm(probeFile, { force: true });
-  ok(`可写：${dir}`);
+  ok(`writable: ${dir}`);
 } catch (e) {
-  bad(`不可写：${dir}（${e.message}）`);
-  console.log('     → 设 DSH_VIDEO_MEDIA_DIR 换一个目录');
+  bad(`not writable: ${dir} (${e.message})`);
+  console.log('     → Set DSH_VIDEO_MEDIA_DIR to a different directory');
   hardFail += 1;
 }
 
-/* ------------------------------------------------------------------ 5. 一次自检 */
+/* ------------------------------------------------------------------ 5. Self-check */
 
-console.log('\n5) 建议的下一步');
-console.log('  · 随便找一个本地视频跑一遍：');
-console.log('      node bin/storyboard.mjs "D:/某个视频.mp4" --out test.png --manifest test.json');
-console.log('  · 只想验台词链路（十几秒音频，便宜）：');
-console.log('      node bin/asr-check.mjs "D:/某个视频.mp4"');
-console.log('  · 完整教程：docs/入门-五分钟.zh.md   常见问题：docs/FAQ.zh.md');
+console.log('\n5) Suggested next steps');
+console.log('  · Run any local video once end to end:');
+console.log('      node bin/storyboard.mjs "D:/some-video.mp4" --out test.png --manifest test.json');
+console.log('  · Just verify the transcript pipeline (ten-odd seconds of audio, cheap):');
+console.log('      node bin/asr-check.mjs "D:/some-video.mp4"');
+console.log('  · Full tutorial: docs/getting-started-5min.zh.md   FAQ: docs/FAQ.zh.md');
 
 console.log('');
 if (hardFail > 0) {
-  console.log(`有 ${hardFail} 项没配好，按上面的箭头补完再重启 DSH。`);
+  console.log(`${hardFail} item(s) are not set up yet; follow the arrows above, then restart DSH.`);
   process.exit(1);
 }
-console.log('全部就绪。');
+console.log('All set.');

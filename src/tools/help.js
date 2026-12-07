@@ -1,8 +1,9 @@
 /**
- * tools/help.js — `video_help` 的 execute。
+ * tools/help.js - execute for `video_help`.
  *
- * 全部价值在于"**不碰视频、不出图、零 token**"：模型在猜参数含义时，最便宜的确认方式
- * 就是读一页纸。正文在 `../storyboard/help.js`（干跑结果里印的是同一份）。
+ * Its entire value is "**no video touched, no images produced, zero tokens**": when the
+ * model is guessing what a parameter means, the cheapest confirmation is to read one page.
+ * The body lives in `../storyboard/help.js` (the same text is printed for dry runs).
  */
 
 import { videoHelp } from '../storyboard/help.js';

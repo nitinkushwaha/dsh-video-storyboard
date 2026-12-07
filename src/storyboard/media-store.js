@@ -1,9 +1,11 @@
 /**
- * media-store.js — 「下载到哪、占多大、什么时候删」。
+ * media-store.js — "where downloads land, how much room they take, when to delete".
  *
- * 从 fetch.js 拆出来的。落盘那份低清全片是"后面随便跳"的入场费（见 fetch.js 头部的实测），
- * 于是它就成了一份需要**自己管自己**的缓存：有容量上限、有 LRU 淘汰、有磁盘余量检查。
- * 这些和"怎么把 URL 变成本地文件"是两件事，出错时查的地方也不同。
+ * Split out of fetch.js. The on-disk low-res full-length copy is the admission fee for
+ * "seek anywhere afterwards" (see the measurements at the top of fetch.js), so it becomes a
+ * cache that must **manage itself**: a capacity cap, LRU eviction, free-disk checks.
+ * Those are separate concerns from "how a URL becomes a local file", and when something
+ * breaks they are investigated in different places.
  */
 
 import { createHash } from 'node:crypto';
@@ -13,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { configuredText, readVideoFile } from './user-config.js';
 
-/** 文件在不在、可不可读。**一行一个坑**：裸 access() 抛异常，用 try 包住才是判断而不是报错。 */
+/** Does the file exist and is it readable? **One pitfall per line**: a bare access() throws; wrapping in try makes it a check, not an error. */
 export async function fileExists(path) {
   try {
     await access(path, constants.R_OK);
@@ -27,7 +29,7 @@ export const MEDIA_ENV = 'DSH_VIDEO_MEDIA_DIR';
 export const MEDIA_MAX_MB_ENV = 'DSH_VIDEO_MEDIA_MAX_MB';
 export const DEFAULT_MEDIA_MAX_MB = 300;
 
-/* ------------------------------------------------------------------ 媒体缓存 */
+/* ------------------------------------------------------------------ media cache */
 
 export function mediaDir(env = process.env) {
   const configured = configuredText(readVideoFile(env), 'mediaDir');
@@ -43,7 +45,7 @@ export function mediaMaxBytes(env = process.env) {
   return mb * 1024 * 1024;
 }
 
-/** 缓存键：归一化链接 + 落盘清晰度。**路径必须稳定**，否则下游的 sha1(路径+窗口) 会全部失效。 */
+/** Cache key: normalized URL + on-disk resolution. **Paths must stay stable**, otherwise downstream sha1(path+window) invalidates wholesale. */
 export function mediaKey(normalizedUrl, height) {
   return createHash('sha1').update(`${normalizedUrl}|${height}`).digest('hex').slice(0, 20);
 }
@@ -63,24 +65,27 @@ async function dirSize(dir) {
       const st = await stat(path);
       total += st.size;
       newest = Math.max(newest, st.mtimeMs);
-    } catch { /* 忽略 */ }
+    } catch { /* ignored */ }
   }
   return { total, newest };
 }
 
 /**
- * 超限就**按 mtime 从旧到新**删整个 `<key>/` 目录。
- * 单个目录一起删，不留半个视频——否则下次会命中一个没有 video.mp4 的空壳。
+ * When over the cap, delete whole `<key>/` directories **oldest-first by mtime**.
+ * A directory goes as a whole — never half a video, or the next hit lands on an empty shell
+ * without video.mp4.
  *
- * ## 两条不能省的护栏（issue #81）
+ * ## Two guards that cannot be dropped (issue #81)
  *
- * 1. **最新那个目录永远不删。** 它就是这一轮刚下好的片子。长片的 720p 副本
- *    本身就超过上限（实测 72 分钟 544 MB > 300 MB），只按"总量超了就删最旧的"
- *    会在下载完成的下一行把正在用的文件删掉，然后 `ffprobe: No such file`。
- *    保它意味着这一轮之后缓存可能仍然超限 —— 那也比"刚下完就删"好。
- * 2. `exclude`：调用方明确知道"这个目录正在用"时直接跳过，连统计都不算它。
- *    两处保险叠在一起，是因为 `pipeline.js` 的 `pruneStorage()` 不传 `exclude`
- *    也照样要安全。
+ * 1. **The newest directory is never deleted.** It is the video that just finished
+ *    downloading this round. A long video's 720p copy exceeds the cap on its own
+ *    (measured: 72 minutes, 544 MB > 300 MB), so a plain "total over cap → delete oldest"
+ *    would remove the in-use file on the very line after download completes, followed by
+ *    `ffprobe: No such file`. Keeping it means the cache may still be over cap afterwards —
+ *    still better than "downloaded, then instantly deleted".
+ * 2. `exclude`: when the caller knows for sure "this directory is in use", skip it entirely,
+ *    not even counted. Both safeguards stack because `pipeline.js`'s `pruneStorage()` calls
+ *    without `exclude` and must stay safe too.
  *
  * @param {{dir?: string, maxBytes?: number, exclude?: string|null}} [o]
  */
@@ -101,7 +106,8 @@ export async function pruneMedia({ dir = mediaDir(), maxBytes = mediaMaxBytes(),
     if (total > 0) dirs.push({ path, size: total, at: newest });
   }
   dirs.sort((a, b) => a.at - b.at);
-  // 调用方点了名就保它；没点名才退回"保最新的那个"（`pruneStorage()` 走这条）。
+  // If the caller names a directory, keep it; only otherwise fall back to "keep the newest"
+  // (the path `pruneStorage()` takes).
   const keep = skip ?? (dirs.length > 0 ? dirs[dirs.length - 1].path : null);
   let total = dirs.reduce((n, d) => n + d.size, 0);
   let removed = 0;
@@ -112,12 +118,12 @@ export async function pruneMedia({ dir = mediaDir(), maxBytes = mediaMaxBytes(),
       await rm(d.path, { recursive: true, force: true });
       total -= d.size;
       removed += 1;
-    } catch { /* 忽略 */ }
+    } catch { /* ignored */ }
   }
   return { removed, bytes: total };
 }
 
-/** 找到第一个存在的祖先目录：媒体目录还没建时，statfs 也要落在那块盘上。 */
+/** Find the first existing ancestor directory: while the media dir does not exist yet, statfs must still land on that disk. */
 function existingAncestor(path) {
   let probe = path;
   while (probe) {
@@ -129,7 +135,7 @@ function existingAncestor(path) {
   return null;
 }
 
-/** 磁盘剩余空间（字节）。**按目标目录所在的盘**算，不是系统临时目录。 */
+/** Free disk space in bytes. Computed on **the disk the target directory lives on**, not the system temp dir. */
 export async function freeBytes(dir = mediaDir(), { statfs: statfsFn = statfs } = {}) {
   try {
     const s = await statfsFn(existingAncestor(dir) ?? tmpdir());

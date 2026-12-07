@@ -3,15 +3,15 @@ import assert from 'node:assert/strict';
 
 import { __resetLifecycle, ensureAsr, isOwned, keepAlive, lifecycleConfig, portOf, probeEndpoint, scheduleStop, stopViaHttp } from '../src/storyboard/asr-lifecycle.js';
 
-test('lifecycleConfig: 没配 manage.start 就不托管', () => {
+test('lifecycleConfig: without manage.start configured, nothing is managed', () => {
   assert.equal(lifecycleConfig({}), null);
   assert.equal(lifecycleConfig({ manage: {} }), null);
   const c = lifecycleConfig({ manage: { start: 'x.cmd' } });
   assert.equal(c.start, 'x.cmd');
-  assert.equal(c.idleMs, 600_000, '默认 10 分钟：冷启动 30 秒，关太早等于每次重付');
+  assert.equal(c.idleMs, 600_000, 'default 10 minutes: a cold start is 30s; stopping earlier repays it every run');
 });
 
-test('probeEndpoint: /health 不通时退到 /v1/models', async () => {
+test('probeEndpoint: falls back to /v1/models when /health fails', async () => {
   const calls = [];
   const fake = async (url) => {
     calls.push(url);
@@ -22,12 +22,12 @@ test('probeEndpoint: /health 不通时退到 /v1/models', async () => {
   assert.deepEqual(calls, ['http://127.0.0.1:8000/health', 'http://127.0.0.1:8000/v1/models']);
 });
 
-test('probeEndpoint: 两个都不通就是不可用', async () => {
+test('probeEndpoint: both probes failing means unavailable', async () => {
   const fake = async () => { throw new Error('down'); };
   assert.equal(await probeEndpoint('http://127.0.0.1:8000/v1', { fetchImpl: fake }), false);
 });
 
-test('ensureAsr: 端点已经在跑 → 不启动、不算自己拥有', async () => {
+test('ensureAsr: endpoint already running → no launch, not owned', async () => {
   __resetLifecycle();
   let spawned = 0;
   const r = await ensureAsr({
@@ -37,10 +37,10 @@ test('ensureAsr: 端点已经在跑 → 不启动、不算自己拥有', async (
     spawnImpl: () => { spawned += 1; return { pid: 1, unref() {} }; },
   });
   assert.equal(r.owned, false);
-  assert.equal(spawned, 0, '别人已经在跑，不该再起一个');
+  assert.equal(spawned, 0, 'someone else\'s instance is running; must not spawn another');
 });
 
-test('ensureAsr: 端点死了 → 启动，并在 ready 后返回 owned=true', async () => {
+test('ensureAsr: endpoint dead → launch, and return owned=true once ready', async () => {
   __resetLifecycle();
   let spawned = 0;
   let alive = false;
@@ -54,15 +54,15 @@ test('ensureAsr: 端点死了 → 启动，并在 ready 后返回 owned=true', a
   assert.equal(r.owned, true);
 });
 
-test('scheduleStop: 只停自己拥有的那个，别人启动的一律不碰', () => {
+test('scheduleStop: stops only the owned instance; foreign ones are never touched', () => {
   __resetLifecycle();
   let killed = 0;
   assert.equal(scheduleStop({ owned: false, config: { manage: { start: 'x' } }, killImpl: () => { killed += 1; } }), false);
-  assert.equal(scheduleStop({ owned: true, config: {}, killImpl: () => { killed += 1; } }), false, '没配置就不托管');
+  assert.equal(scheduleStop({ owned: true, config: {}, killImpl: () => { killed += 1; } }), false, 'unconfigured means unmanaged');
   assert.equal(killed, 0);
 });
 
-test('scheduleStop: 到点才停；中途 keepAlive 会取消', async () => {
+test('scheduleStop: stops at the deadline; a keepAlive in between cancels', async () => {
   __resetLifecycle();
   let killed = 0;
   const ok = scheduleStop({
@@ -72,21 +72,21 @@ test('scheduleStop: 到点才停；中途 keepAlive 会取消', async () => {
   });
   assert.equal(ok, true);
   await new Promise((r) => setTimeout(r, 60));
-  assert.equal(killed, 1, '空闲到点应该停');
+  assert.equal(killed, 1, 'should stop once idle past the deadline');
 
   scheduleStop({ owned: true, config: { manage: { start: 'x', idleMs: 30 } }, killImpl: () => { killed += 1; } });
   keepAlive();
   await new Promise((r) => setTimeout(r, 60));
-  assert.equal(killed, 1, 'keepAlive 之后不该再停');
+  assert.equal(killed, 1, 'must not stop after keepAlive');
 });
 
-test('portOf: 从 baseUrl 抠端口，没有端口用协议默认', () => {
+test('portOf: extracts the port from baseUrl; protocol default when absent', () => {
   assert.equal(portOf('http://127.0.0.1:8000/v1'), 8000);
   assert.equal(portOf('http://example.com/v1'), 80);
   assert.equal(portOf('https://example.com/v1'), 443);
 });
 
-test('stopViaHttp: 服务支持 /shutdown 时返回 true，拒绝时返回 false', async () => {
+test('stopViaHttp: true when the service supports /shutdown, false on refusal', async () => {
   const ok = await stopViaHttp('http://127.0.0.1:8000/v1', { fetchImpl: async () => ({ ok: true }) });
   assert.equal(ok, true);
   const bad = await stopViaHttp('http://127.0.0.1:8000/v1', { fetchImpl: async () => ({ ok: false }) });
@@ -95,7 +95,7 @@ test('stopViaHttp: 服务支持 /shutdown 时返回 true，拒绝时返回 false
   assert.equal(dead, false);
 });
 
-test('isOwned: 只有我们拉起的实例才算自己拥有', async () => {
+test('isOwned: only instances we launched count as owned', async () => {
   __resetLifecycle();
   assert.equal(isOwned(), false);
 
@@ -103,11 +103,11 @@ test('isOwned: 只有我们拉起的实例才算自己拥有', async () => {
   await ensureAsr({
     baseUrl: 'http://127.0.0.1:8000/v1',
     config: { manage: { start: 'x.cmd', waitMs: 3000 } },
-    // probeEndpoint 会先试 /health 再试 /v1/models，所以前两次都失败才算端点没起
+    // probeEndpoint tries /health then /v1/models, so the first two failures mean "endpoint not up"
     fetchImpl: async () => { n += 1; if (n <= 2) throw new Error('down'); return { ok: true }; },
     spawnImpl: () => ({ pid: 777, unref() {} }),
   });
-  assert.equal(isOwned(), true, '拉起之后应该被记为"我们拥有的"');
+  assert.equal(isOwned(), true, 'after launch it must be recorded as "ours"');
 
   __resetLifecycle();
   await ensureAsr({
@@ -116,17 +116,17 @@ test('isOwned: 只有我们拉起的实例才算自己拥有', async () => {
     fetchImpl: async () => ({ ok: true }),
     spawnImpl: () => { throw new Error('should not spawn'); },
   });
-  assert.equal(isOwned(), false, '别人已经在跑，不该记成我们拥有');
+  assert.equal(isOwned(), false, 'already running means never recorded as ours');
 });
 
-test('lifecycleConfig: start 支持数组（直接起 exe，不经过 .cmd）', () => {
+test('lifecycleConfig: start accepts an array (launch the exe directly, bypassing .cmd)', () => {
   const c = lifecycleConfig({ manage: { start: ['C:/py.exe', 'srv.py'] } });
   assert.deepEqual(c.start, ['C:/py.exe', 'srv.py']);
   const s = lifecycleConfig({ manage: { start: 'a.cmd' } });
   assert.equal(s.start, 'a.cmd');
 });
 
-test('ensureAsr: 数组形式按 [exe, ...args] 起进程，且隐藏窗口', async () => {
+test('ensureAsr: array form spawns [exe, ...args] and hides the window', async () => {
   __resetLifecycle();
   const calls = [];
   let n = 0;
@@ -139,16 +139,16 @@ test('ensureAsr: 数组形式按 [exe, ...args] 起进程，且隐藏窗口', as
   assert.equal(calls.length, 1);
   assert.equal(calls[0].cmd, 'C:/py.exe');
   assert.deepEqual(calls[0].args, ['srv.py']);
-  assert.equal(calls[0].opts.windowsHide, true, '必须隐藏窗口，否则会弹一个 cmd 黑框');
+  assert.equal(calls[0].opts.windowsHide, true, 'the window must be hidden, otherwise a black cmd box pops up');
 });
 
-test('lifecycleConfig: start 直接写成 .py 时自动补解释器（否则 spawn 什么也不会发生）', () => {
+test('lifecycleConfig: a .py start gets an interpreter attached automatically (otherwise spawn does nothing)', () => {
   const c = lifecycleConfig({ manage: { start: 'D:/asr-local/server-sherpa.py' } });
-  assert.ok(Array.isArray(c.start), '.py 应该被包成 [python, script]');
+  assert.ok(Array.isArray(c.start), 'a .py must be wrapped as [python, script]');
   assert.equal(c.start.length, 2);
-  // 解释器在不同平台上叫 python / python.exe / python3 —— 只要求它是个 python
+  // the interpreter is named python / python.exe / python3 per platform — it just has to be a python
   assert.match(c.start[0], /python(3|\.exe)?$/i, `unexpected interpreter: ${c.start[0]}`);
   assert.equal(c.start[1], 'D:/asr-local/server-sherpa.py');
-  // 非 .py 保持原样
+  // non-.py stays as-is
   assert.equal(lifecycleConfig({ manage: { start: 'x.cmd' } }).start, 'x.cmd');
 });

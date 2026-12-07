@@ -1,19 +1,21 @@
 /**
- * audio.js — 音频侧的"测量层"。零模型：只用 ffmpeg 的 ebur128 与 silencedetect。
+ * audio.js — the "measurement layer" on the audio side. Zero models: only ffmpeg's ebur128 and
+ * silencedetect.
  *
- * 目的是给画面配一条**同时间轴的**参考线：哪里响、哪里静。它回答"哪里在响"，
- * 不回答"为什么响"——后者是音乐理解，得靠模型（见设计方案 §12）。
+ * Goal: give the visuals a **timeline-aligned** reference track — where it is loud, where it is
+ * quiet. It answers "where sound happens", not "why" — the latter is music understanding and
+ * needs a model (see design doc §12).
  */
 
 import { spawn } from 'node:child_process';
 
 import { DEFAULT_FFMPEG } from './probe.js';
 
-export const LUFS_FLOOR = -70;      // 低于这个值当静音（ebur128 静音输出 -120 左右）
+export const LUFS_FLOOR = -70;      // below this counts as silence (ebur128 outputs ~-120 for true silence)
 export const SILENCE_DB = -40;
 export const SILENCE_MIN = 0.6;
 
-/** 跑一次 ffmpeg，收集 stderr（ebur128 / silencedetect 都往 stderr 打） */
+/** Run ffmpeg once and collect stderr (ebur128 / silencedetect both print to stderr) */
 function runAudioFilter({ input, ffmpegPath, filter, start, end, timeoutMs = 180_000 }) {
   return new Promise((resolve, reject) => {
     const args = [ffmpegPath, '-hide_banner', '-nostdin', '-v', 'info'];
@@ -37,7 +39,7 @@ function runAudioFilter({ input, ffmpegPath, filter, start, end, timeoutMs = 180
 const M_RE = /lavfi\.r128\.M=(-?[0-9.]+)/g;
 
 /**
- * 瞬时响度曲线（EBU R128 momentary，约每 100ms 一个点）。
+ * Momentary loudness curve (EBU R128 momentary, one point roughly every 100ms).
  * @returns {Promise<{series:number[], step:number, mean:number, peak:number, dynamic:number, samples:number}>}
  */
 export async function measureLoudness({ input, ffmpegPath = DEFAULT_FFMPEG, start = 0, end } = {}) {
@@ -67,7 +69,7 @@ const SS_RE = /silence_start: (-?[0-9.]+)/g;
 const SE_RE = /silence_end: (-?[0-9.]+)/g;
 
 /**
- * 静音段（默认 -40dB 持续 0.6s 以上）。人声停顿与 BGM 间隙都在这里。
+ * Silence spans (default -40dB lasting at least 0.6s). Speech pauses and BGM gaps all land here.
  * @returns {Promise<Array<{from:number,to:number}>>}
  */
 export async function detectSilence({
@@ -78,7 +80,7 @@ export async function detectSilence({
     input, ffmpegPath, start, end,
     filter: `silencedetect=noise=${noise}dB:d=${minDur}`,
   });
-  // ffmpeg 输出的是相对本次输入的时间；加上 start 还原成绝对时间
+  // ffmpeg reports times relative to this run's input; add start to restore absolute time
   const starts = [...stderr.matchAll(SS_RE)].map((m) => Number(m[1]));
   const ends = [...stderr.matchAll(SE_RE)].map((m) => Number(m[1]));
   const out = [];
@@ -91,15 +93,15 @@ export async function detectSilence({
 }
 
 /**
- * 一次调用同时拿响度与静音（省一遍音频解码）。
+ * Fetch loudness and silences in one call (saves an extra audio decode pass).
  */
 export async function analyzeAudio({ input, ffmpegPath, start = 0, end } = {}) {
-  // 音频分析是**增量**信息：任何一项失败都不能让分镜整体失败
+  // Audio analysis is **additive** information: no single failure may sink the whole storyboard
   const safe = async (fn, fallback) => {
     try {
       return await fn();
     } catch {
-      try { return await fn(); } catch { return fallback; }   // 并发时偶发的失败，重试一次
+      try { return await fn(); } catch { return fallback; }   // transient failures under concurrency get one retry
     }
   };
   const [loudness, silences] = await Promise.all([
@@ -107,22 +109,27 @@ export async function analyzeAudio({ input, ffmpegPath, start = 0, end } = {}) {
     safe(() => detectSilence({ input, ffmpegPath, start, end }), []),
   ]);
   if (!loudness || loudness.samples === 0) {
-    // 拿不到响度但有静音信息时，仍然把静音交出去（ASR 切片要用）
+    // When loudness is unavailable but silence info exists, still hand the silences over
+    // (ASR chunking needs them)
     return silences.length > 0 ? { series: [], step: 0.1, mean: NaN, peak: NaN, dynamic: NaN, samples: 0, silences, source: 'silencedetect' } : null;
   }
   return { ...loudness, silences, source: 'ebur128' };
 }
 
 /**
- * 声音事件检测：突然变响 / 突然安静。
+ * Sound-event detection: sudden loudness rises / sudden quiet.
  *
- * 为什么需要（社区反馈里最有用的一条）：帧差只能看见"画面变了"。人说话忽然提高音量、
- * 突然一片死寂、观众爆笑的那一刻——画面可能一动不动，但事情全在声音里。
+ * Why it exists (the single most useful piece of community feedback): frame differencing only
+ * sees "the picture changed". A voice suddenly rising, a beat of dead silence, the moment an
+ * audience bursts out laughing — the picture may not move at all while everything happens in
+ * the audio.
  *
- * 判据（都对瞬时响度序列做，不引入模型）：
- *  - **rise**：0.5 秒内上升 > 6 dB（一句台词突然激动、音乐进副歌）
- *  - **drop**：从有声跌到静音区，跌幅 > 12 dB（突然安静、话说完、留白）
- * 相邻事件至少间隔 `minGap` 秒，避免把一段渐强拆成一串。
+ * Criteria (all on the momentary loudness series, no models involved):
+ *  - **rise**: up > 6 dB within 0.5s (a line turning excited, music hitting the chorus)
+ *  - **drop**: falling from audible into silence territory by > 12 dB (a sudden hush, a line
+ *    finished, a deliberate pause)
+ * Neighboring events are kept at least `minGap` seconds apart so one crescendo does not shatter
+ * into a chain.
  *
  * @param {{series:number[], step:number, silences?:Array}} loudness
  * @returns {Array<{t:number, kind:'rise'|'drop', delta:number}>}
@@ -148,8 +155,8 @@ export function detectOnsets(loudness, {
     const before = series[i - win];
     if (now <= LUFS_FLOOR && before <= LUFS_FLOOR) continue;
     const raw = now - before;
-    // 数字静音（-120 LUFS）里起声会算出 100dB 以上的假落差，截断到 maxDelta，
-    // 免得它把"真正的大事"挤出排行榜。
+    // An onset out of digital silence (-120 LUFS) computes a fake 100dB+ jump; clamp to maxDelta
+    // so it cannot crowd the "real events" out of the ranking.
     const delta = Math.max(-maxDelta, Math.min(maxDelta, raw));
     if (delta > riseDb) push(+(i * step).toFixed(2), 'rise', +delta.toFixed(1));
     else if (delta < -dropDb) push(+(i * step).toFixed(2), 'drop', +delta.toFixed(1));
@@ -157,7 +164,7 @@ export function detectOnsets(loudness, {
   return out;
 }
 
-/** 给文本清单用的一句话事实（明确区分"测出来的"和"看出来的"） */
+/** One-line fact for the text manifest (keeps "measured" and "observed" strictly apart) */
 export function describeAudio(audio, window) {
   if (!audio) return 'no audio track';
   if (audio.samples === 0) return `${audio.silences.length} silence gaps (loudness unavailable)`;
@@ -168,11 +175,13 @@ export function describeAudio(audio, window) {
 }
 
 /**
- * 这条音轨到底有没有"能画出来的东西"。
+ * Does this audio track contain anything "worth drawing".
  *
- * 用途：决定要不要在图上加那条底部波形带。整段静音（或响度根本没测出来）时它是一条空白，
- * 白占 20–70px 画布 —— 用户反馈"没台词时那条 strip 是空的"就是这个情况。
- * 注意判据是**响度**，不是"有没有台词"：没配 ASR 但有对白的片子，波形仍然有用。
+ * Purpose: decide whether to add the bottom waveform strip. All-silent input (or loudness never
+ * measured) renders as a blank band that still eats 20–70px of canvas — the user report "the
+ * strip is empty when there are no lines" was exactly this.
+ * The criterion is **loudness**, not "are there transcript lines": a film with dialogue but no
+ * ASR configured still has a useful waveform.
  */
 export function hasAudibleSamples(audio, floor = -70) {
   const series = audio?.series;

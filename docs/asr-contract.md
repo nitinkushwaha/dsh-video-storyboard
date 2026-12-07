@@ -27,8 +27,8 @@ midpoint of a silence gap when one is available.
   "model": "paraformer-zh",
   "language": "zh",
   "segments": [
-    { "start": 0.0, "end": 1.24, "text": "第一句" },
-    { "start": 1.24, "end": 2.90, "text": "第二句" }
+    { "start": 0.0, "end": 1.24, "text": "first sentence" },
+    { "start": 1.24, "end": 2.90, "text": "second sentence" }
   ]
 }
 ```
@@ -65,7 +65,7 @@ five times.
 
 | rule | condition | example |
 |---|---|---|
-| `punctuation-only` | no meaningful characters after stripping punctuation | `。` |
+| `punctuation-only` | no meaningful characters after stripping punctuation | `...` |
 | `music-like` | duration > 8 s **and** < 0.8 chars/s | 29 s / 9 chars |
 
 Normal speech is 2–6 chars/s, so a real long sentence is never dropped. Dropped segments are **reported

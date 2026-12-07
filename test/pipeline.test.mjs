@@ -1,6 +1,6 @@
 /**
- * pipeline.test.mjs — 端到端：真 ffmpeg 现造片子 → runStoryboard → 断言产物。
- * 顺带验证 apply() 的接线（注册一次、名字正确），不依赖真实 DSH 宿主。
+ * pipeline.test.mjs — end-to-end: build a real clip with ffmpeg -> runStoryboard -> assert the product.
+ * Also verifies apply() wiring (registers once, correct names) without depending on a real DSH host.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,9 +20,9 @@ import { DEFAULT_FFMPEG } from '../src/storyboard/probe.js';
 
 const run = promisify(execFile);
 let hasFfmpeg = false;
-try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* 无 */ }
+try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* none */ }
 
-/** 两个镜头、只有一个切点的长片：`maxFrames` 不能把补位关掉（issue #87）。 */
+/** Two shots with a single cut between them: `maxFrames` must not disable gap filling (issue #87). */
 async function makeOneCutFixture(dir, seconds = 30) {
   const out = join(dir, 'onecut.mp4');
   const half = seconds / 2;
@@ -38,7 +38,7 @@ async function makeOneCutFixture(dir, seconds = 30) {
   return out;
 }
 
-/** 6 个镜头各 1s，其中一个带 0.5s 的模糊（测 sharp 取帧） */
+/** Six 1-second shots, one carrying a 0.5s blur (exercises sharp frame picking) */
 async function makeFixture(dir) {
   const out = join(dir, 'f.mp4');
   const colors = ['0xff0000', '0x00ff00', '0x0000ff', '0xffff00', '0xff00ff', '0x00ffff'];
@@ -52,7 +52,7 @@ async function makeFixture(dir) {
   return out;
 }
 
-test('e2e: runStoryboard 出一张图 + 完整清单', async (t) => {
+test('e2e: runStoryboard produces one image + the full manifest', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -63,33 +63,34 @@ test('e2e: runStoryboard 出一张图 + 完整清单', async (t) => {
   const sheet = r.sheets[0];
   assert.equal(sheet.buffer.length, sheet.width * sheet.height * 3);
   assert.equal(sheet.cells.length, 4);
-  assert.ok(sheet.width * sheet.height <= 640_000, '不该超像素预算');
+  assert.ok(sheet.width * sheet.height <= 640_000, 'must not exceed the pixel budget');
 
-  // 时间码单调、首尾相接、落在窗口内
+  // timecodes monotonic, contiguous end-to-start, inside the window
   for (let i = 1; i < sheet.cells.length; i++) {
     assert.equal(sheet.cells[i].t_start, sheet.cells[i - 1].t_end);
     assert.ok(sheet.cells[i].t_frame > sheet.cells[i - 1].t_frame);
-    assert.ok(sheet.cells[i].tier >= 1 && sheet.cells[i].tier <= 8, '每格都要有档位');
+    assert.ok(sheet.cells[i].tier >= 1 && sheet.cells[i].tier <= 8, 'every cell needs a tier');
   }
   assert.equal(sheet.cells[0].t_start, 0);
   assert.ok(Math.abs(r.window.to - 6) < 0.2);
 
   const text = formatManifest(r);
-  // 清单报的是**最小格**（模型看到的最糊那张），不是平均值
+  // the manifest reports the smallest cell (the blurriest one the model sees), not an average
   assert.match(text, new RegExp(`cell>=${sheet.cellW}x${sheet.cellH}`));
-  // token 必须按**实际像素**算（像素÷1650，地板 544²，封顶 1024），不是一个常数。
-  // 这里不写死数字：图高会随"顶部时间抬头"这类装饰带变化，写死了每次都得起改。
+  // tokens must be computed from the actual pixels (pixels/1650, floor 544^2, cap 1024), not a constant.
+  // No hard-coded number here: image height shifts with decorative bands like the top time header,
+  // and a hard-coded value would need touching on every change.
   const expectTokens = imageTokens(sheet.width, sheet.height);
   assert.ok(expectTokens > 0 && expectTokens <= 1024);
   assert.match(text, new RegExp(`tokens="${expectTokens}"`),
-    `一张图要按 ${sheet.width}x${sheet.height} 的实际像素报，实得 ${expectTokens}`);
+    `an image must report tokens from its actual ${sheet.width}x${sheet.height} pixels; got ${expectTokens}`);
   assert.match(text, /ffmpeg="[^"]+"/);
   assert.match(text, /sha256="[0-9a-f]{64}"/);
   assert.match(text, /plan: strategy=compact/);
-  assert.match(text, /tiers /, '档位分布要写进清单');
+  assert.match(text, /tiers /, 'tier distribution must be written into the manifest');
 });
 
-test('e2e: maxFrames 只是上限，不会关掉补位（#87）', async (t) => {
+test('e2e: maxFrames is only a cap; it must not disable gap filling (#87)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-onecut-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -97,22 +98,22 @@ test('e2e: maxFrames 只是上限，不会关掉补位（#87）', async (t) => {
 
   const auto = await runStoryboard({ input: file, encode: false });
   const capped = await runStoryboard({ input: file, maxFrames: 12, encode: false });
-  assert.ok(auto.sheets[0].cells.length > 1, '默认应该补出多帧');
+  assert.ok(auto.sheets[0].cells.length > 1, 'the default should gap-fill into multiple frames');
   assert.equal(capped.sheets[0].cells.length, auto.sheets[0].cells.length,
-    '上限 12 不该比默认更少；补位仍可运行，只是不能越过上限');
+    'a cap of 12 must not yield fewer than the default; gap filling still runs, it just cannot exceed the cap');
 
-  // 反向也要成立：上限小的时候补位**不许**越过它。只验"不再变少"是不够的 ——
-  // 把 fits() 写错成恒真，上面那条照样绿。
+  // The converse must hold too: with a small cap, gap filling must NOT exceed it. Checking only
+  // "not fewer" is not enough — a fits() bug that always returns true would still pass the above.
   const tight = await runStoryboard({ input: file, maxFrames: 2, encode: false });
   assert.ok(tight.sheets[0].cells.length <= 2,
-    `maxFrames:2 出来了 ${tight.sheets[0].cells.length} 帧 —— 补位越过了上限`);
+    `maxFrames:2 produced ${tight.sheets[0].cells.length} frames — gap filling exceeded the cap`);
 
-  // 压张数那一路（auto 预算）以前也把补位关掉，同一个 bug 的第二个入口
+  // The sheet-squeeze path (auto budget) used to disable gap filling too; second entry of the same bug
   const sheets = (r) => r.sheets.length;
-  assert.equal(sheets(capped), sheets(auto), '上限不该让张数变多（补位不许新开图）');
+  assert.equal(sheets(capped), sheets(auto), 'the cap must not increase the sheet count (gap filling must not open a new sheet)');
 });
 
-test('e2e: 交给附件的必须是真 PNG（裸 RGB 会被判 malformed）', async (t) => {
+test('e2e: what reaches attachments must be a real PNG (raw RGB gets judged malformed)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -120,14 +121,14 @@ test('e2e: 交给附件的必须是真 PNG（裸 RGB 会被判 malformed）', as
 
   const r = await runStoryboard({ input: file, maxFrames: 4 });
   const { png, buffer, width, height } = r.sheets[0];
-  assert.ok(png && png.length > 0, '必须带 PNG 字节');
-  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'PNG 魔数');
-  assert.equal(png.readUInt32BE(16), width, 'IHDR 宽度应与画布一致');
-  assert.equal(png.readUInt32BE(20), height, 'IHDR 高度应与画布一致');
-  assert.ok(png.length < buffer.length, 'PNG 应比裸 RGB 小（说明真的编码过）');
+  assert.ok(png && png.length > 0, 'PNG bytes required');
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'PNG magic number');
+  assert.equal(png.readUInt32BE(16), width, 'IHDR width must match the canvas');
+  assert.equal(png.readUInt32BE(20), height, 'IHDR height must match the canvas');
+  assert.ok(png.length < buffer.length, 'PNG should be smaller than raw RGB (proof it was really encoded)');
 });
 
-test('e2e: encode=false 时不产生 PNG（CLI 自己落盘）', async (t) => {
+test('e2e: no PNG when encode=false (the CLI writes files itself)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -136,7 +137,7 @@ test('e2e: encode=false 时不产生 PNG（CLI 自己落盘）', async (t) => {
   assert.equal(r.sheets[0].png, undefined);
 });
 
-test('e2e: 时间窗只覆盖窗口内，清单首行写明 window', async (t) => {
+test('e2e: frames only cover inside the window; the manifest header states the window', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -145,23 +146,23 @@ test('e2e: 时间窗只覆盖窗口内，清单首行写明 window', async (t) =
   const r = await runStoryboard({ input: file, from: 2, to: 4, maxFrames: 4 });
   assert.ok(r.window.from >= 1.99 && r.window.from <= 2.01);
   for (const c of r.sheets[0].cells) {
-    assert.ok(c.t_frame >= 1.9 && c.t_frame <= 4.1, `帧 ${c.t_frame} 跑出窗口`);
+    assert.ok(c.t_frame >= 1.9 && c.t_frame <= 4.1, `frame ${c.t_frame} escaped the window`);
   }
   const text = formatManifest(r);
   assert.match(text, /window="2\.00-4\.00"/);
-  // 单图时不再写 "image 1"（纯冗余），多图时才带
+  // single-sheet output no longer writes "image 1" (pure redundancy); multi-sheet keeps it
   assert.match(text, /cell 1 = /);
   assert.match(text, /k=\d/);
   assert.match(text, /unlabeled cells are padding/);
 });
 
-test('e2e: saveStoryboards 落盘（多张时带序号）', async (t) => {
+test('e2e: saveStoryboards writes files (numbered when there are several)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = await makeFixture(dir);
 
-  // 张数不再由参数决定，是排布器算出来的；这里只验证"落盘数量 = 张数"
+  // sheet count is no longer parameter-driven; the packer computes it. Here we only check files written == sheets
   const r = await runStoryboard({ input: file, maxFrames: 30, strategy: 'full' });
   assert.ok(r.sheets.length >= 1);
   const paths = await saveStoryboards(r, join(dir, 'out.png'));
@@ -170,7 +171,7 @@ test('e2e: saveStoryboards 落盘（多张时带序号）', async (t) => {
   else assert.ok(paths[0].endsWith('out.png'));
 });
 
-test('e2e: 第二次调用命中缓存（切点不重扫）', async (t) => {
+test('e2e: the second call hits the cache (cuts are not rescanned)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   const cacheDir = await mkdtemp(join(tmpdir(), 'dsh-cache-'));
@@ -187,11 +188,11 @@ test('e2e: 第二次调用命中缓存（切点不重扫）', async (t) => {
   const first = await runStoryboard({ input: file, maxFrames: 4, encode: false });
   const second = await runStoryboard({ input: file, maxFrames: 4, encode: false });
   assert.equal(first.cached, false);
-  assert.equal(second.cached, true, '第二次应命中缓存');
-  assert.deepEqual(first.cuts.map((c) => c.t), second.cuts.map((c) => c.t), '两次切点必须一致');
+  assert.equal(second.cached, true, 'the second run should hit the cache');
+  assert.deepEqual(first.cuts.map((c) => c.t), second.cuts.map((c) => c.t), 'cuts must be identical across both runs');
 });
 
-test('e2e: cache=false 时不读写缓存', async (t) => {
+test('e2e: no cache reads or writes when cache=false', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -202,19 +203,20 @@ test('e2e: cache=false 时不读写缓存', async (t) => {
   assert.equal(r2.cached, false);
 });
 
-test('e2e: 非法 pick 立刻抛错（不跑 ffmpeg）', async () => {
+test('e2e: an invalid pick throws immediately (no ffmpeg run)', async () => {
   await assert.rejects(() => runStoryboard({ input: 'x.mp4', pick: 'blurry' }), RangeError);
 });
 
-test('插件接线: apply() 注册一个叫 video_storyboard 的工具', async (t) => {
+test('plugin wiring: apply() registers a tool named video_storyboard', async (t) => {
   const host = join(homedir(), '.dsh/profiles/node_modules/@deepseek-ai/dsh-tools/lib/index.js');
-  // CI 上没有 DSH 宿主包，apply() 会抛 "cannot resolve" —— 那是有意为之，跳过即可
+  // On CI there is no DSH host package, so apply() throws "cannot resolve" — intentional; just skip
   if (!existsSync(host)) return t.skip('no local DSH install (@deepseek-ai/dsh-tools)');
   if (!process.env.DSH_TOOLS_PATH) process.env.DSH_TOOLS_PATH = host;
   const { apply, name: pluginName, inject } = await import('../src/index.js');
   assert.equal(pluginName, 'dsh-video-storyboard');
-  // **不能声明 attachments**：cordis 的 inject 是硬依赖，服务缺失时 apply 永不被调用，
-  // 插件就永远停在"加载中"（用户侧表现：装完插件 DSH 卡死）。见 src/index.js。
+  // Never declare attachments: cordis inject is a hard dependency; with the service missing,
+  // apply() is never called and the plugin stays stuck "loading" (user-visible: DSH hangs after
+  // installing the plugin). See src/index.js.
   assert.deepEqual(inject, ['tools']);
 
   const registered = [];
@@ -233,38 +235,41 @@ test('插件接线: apply() 注册一个叫 video_storyboard 的工具', async (
     const disposer = await apply(ctx);
     assert.deepEqual(registered.map((t) => t.name).sort(),
       ['video_help', 'video_locate', 'video_probe', 'video_storyboard', 'video_subtitles', 'video_zoom']);
-    assert.equal(typeof disposer, 'function', 'apply 必须返回 disposer');
+    assert.equal(typeof disposer, 'function', 'apply must return a disposer');
     disposer();
-    assert.equal(disposed, 6, '六个工具都应被释放');
-    // help 不碰视频也不出图：它是"常驻文案瘦身"的那一半，一调必须立刻有字
+    assert.equal(disposed, 6, 'all six tools should be disposed');
+    // help touches no video and produces no image: it is the "always-available slim copy" half;
+    // one call must return text immediately
     const help = registered.find((t) => t.name === 'video_help');
     const h1 = await help.execute({});
     assert.match(h1.text, /VIDEO TOOLS MANUAL/);
-    assert.match(h1.text, /## tiers/, '整本手册要含档位那一节');
+    assert.match(h1.text, /## tiers/, 'the full manual must contain the tiers section');
     const h2 = await help.execute({ topic: 'cost' });
     assert.match(h2.text, /## cost/);
-    assert.doesNotMatch(h2.text, /## tiers/, '给了 topic 就只回那一节');
-    assert.equal(saved.length, 0, 'help 绝不能提交图片');
-    // 真跑一次 execute，确保交给附件的是真 PNG（这一条能抓住线上那个 malformed 事故）
+    assert.doesNotMatch(h2.text, /## tiers/, 'with a topic given, return only that section');
+    assert.equal(saved.length, 0, 'help must never submit images');
+    // Run execute for real to make sure a true PNG reaches attachments (this catches the
+    // production malformed incident)
     const dir2 = await mkdtemp(join(tmpdir(), 'dsh-exec-'));
     t.after(() => rm(dir2, { recursive: true, force: true }));
     const fixture = await makeFixture(dir2);
     const storyboard = registered.find((t) => t.name === 'video_storyboard');
     const value = await storyboard.execute({ input: fixture, maxFrames: 4 });
-    assert.equal(saved.length, 1, '应提交一张图');
+    assert.equal(saved.length, 1, 'exactly one image should be submitted');
     assert.equal(saved[0].mediaType, 'image/png');
-    assert.equal(saved[0].data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', '必须是 PNG 魔数');
+    assert.equal(saved[0].data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'must be the PNG magic number');
     assert.match(value.text, /<storyboard[\s\S]*cell 1/);
     assert.equal(value.images.length, 1);
 
-    // locate 也要真跑一次：这条测试就是 issue 里那个 ReferenceError 的回归守卫
-    // （0.4.1 漏了 `import ... from './locate.js'`，工具一调就崩，而测试当时没覆盖到）
+    // Run locate for real too: this test is the regression guard for that issue's ReferenceError
+    // (0.4.1 missed `import ... from './locate.js'`; the tool crashed on first call, and tests
+    // did not cover it back then)
     const locate = registered.find((t) => t.name === 'video_locate');
-    const lv = await locate.execute({ input: fixture, query: '测试' });
+    const lv = await locate.execute({ input: fixture, query: 'test' });
     assert.equal(typeof lv.text, 'string');
-    assert.ok(lv.text.length > 10, 'locate 必须返回一段可读文本');
+    assert.ok(lv.text.length > 10, 'locate must return readable text');
 
-    // zoom 也要真跑一次：窗口收窄、单图、格数默认 6
+    // Run zoom for real too: narrowed window, single sheet, default 6 cells
     saved.length = 0;
     const zoom = registered.find((t) => t.name === 'video_zoom');
     const z = await zoom.execute({ input: fixture, from: 1, to: 3 });
@@ -272,11 +277,11 @@ test('插件接线: apply() 注册一个叫 video_storyboard 的工具', async (
     assert.equal(saved[0].data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
     assert.match(z.text, /window="1\.00-3\.00"/);
 
-    // probe 也真跑一次：不取帧、不花钱，只读容器头
+    // Run probe for real too: no frames, no cost — the container header only
     const probe = registered.find((t) => t.name === 'video_probe');
     const p = await probe.execute({ input: fixture });
     assert.match(p.text, /<video[^>]*duration="6\.0/);
-    // 这个 fixture 只有视频流，正好覆盖"没音轨"的分支
+    // this fixture has a video stream only, which exactly covers the "no audio track" branch
     assert.match(p.text, /audio="no"/);
     assert.match(p.text, /no audio track/);
   } catch (error) {
@@ -287,28 +292,30 @@ test('插件接线: apply() 注册一个叫 video_storyboard 的工具', async (
   }
 });
 
-/* ---------------------------------------------------------------- 批量复用扫描 */
+/* ---------------------------------------------------------------- Batch scan reuse */
 
-test('e2e: 传入 precomputed 时不再自己扫描', async (t) => {
+test('e2e: with precomputed cuts, no own scan runs', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = await makeFixture(dir);          // 这段测试片本身有切点
+  const file = await makeFixture(dir);          // this fixture clip has real cuts of its own
 
-  // 显式 `hsv`：这条考的是"注入的切点不许被自己扫描覆盖"，跟取帧算法无关。
-  // （默认已改成 lnn，不指定的话模型会参与，测的就不是同一件事了）
+  // Explicit `hsv`: what is under test is "injected cuts must not be overwritten by our own scan",
+  // unrelated to the extraction algorithm.
+  // (The default is now lnn; unpinned, the model would join in and this would test something else)
   const own = await runStoryboard({ input: file, maxFrames: 4, encode: false, sceneDetector: 'hsv' });
-  assert.ok(own.cuts.length > 0, '正常扫描应找到切点');
+  assert.ok(own.cuts.length > 0, 'a normal scan should find cuts');
 
-  // 注入一份"窗口外的切点"：如果管线自己又扫了一遍，就会找到真实切点，测试失败
+  // Inject cuts outside the window: if the pipeline rescanned on its own, it would find real cuts
+  // and this test would fail
   const injected = await runStoryboard({
     input: file, maxFrames: 4, encode: false, sceneDetector: 'hsv',
     precomputed: { cuts: [{ t: 99 }], summary: { frames: 0, p90: 0 }, threshold: 12 },
   });
-  assert.equal(injected.cuts.length, 0, '应完全采用注入的切点（且已按窗口过滤）');
+  assert.equal(injected.cuts.length, 0, 'the injected cuts must be adopted wholesale (and filtered to the window)');
 });
 
-test('formatProbe: 长片给两种读法并标明剧透，短片不啰嗦', async () => {
+test('formatProbe: long videos get two readings with spoiler labels; short ones stay terse', async () => {
   const { formatProbe } = await import('../src/storyboard/pipeline.js');
   const base = {
     width: 1920, height: 1080, fps: 24, aspect: 16 / 9, rotation: 0,
@@ -321,32 +328,34 @@ test('formatProbe: 长片给两种读法并标明剧透，短片不啰嗦', asyn
 
   const short = await formatProbe({ ...base, duration: 30 });
   assert.match(short, /one call is enough/);
-  assert.ok(!/STRUCTURE/.test(short), '短片不该出现长片模板');
-  assert.ok(short.split('\n').length <= 3, `短片文本应很短，实得 ${short.split('\n').length} 行`);
+  assert.ok(!/STRUCTURE/.test(short), 'the long-video template must not appear for short videos');
+  assert.ok(short.split('\n').length <= 3, `short-video text should be very short; got ${short.split('\n').length} lines`);
 });
 
-test('formatProbe: 有字幕轨时不提 ASR（字幕轨免费又最准）', async () => {
+test('formatProbe: no ASR mention when a subtitle track exists (free and the most accurate)', async () => {
   const { formatProbe } = await import('../src/storyboard/pipeline.js');
   const text = await formatProbe({
     width: 1920, height: 1080, fps: 24, aspect: 16 / 9, rotation: 0,
     videoCodec: 'h264', container: 'mp4', hasAudio: true, audioCodec: 'aac',
     hasSubtitle: true, path: 'a.mp4', duration: 300,
   });
-  assert.ok(!/transcription is OFF/.test(text), '有字幕轨就不该抱怨 ASR');
+  assert.ok(!/transcription is OFF/.test(text), 'with a subtitle track there should be no ASR complaint');
 });
 
 /**
- * 没配 key 时的 probe 必须**提前说清楚转写不会发生**，否则模型会照 "must come from ASR"
- * 那句话推断"台词马上就来了"，最后拿到一个静默的空清单 —— 中间没有任何一步告诉它原因。
+ * With no key configured, probe must say up front that transcription will not happen; otherwise
+ * the model reads "must come from ASR" as "transcript is coming", ends up with a silent empty
+ * manifest — and no step in between tells it why.
  */
-test('formatProbe: 没有字幕轨又没配 key 时必须直说"转写不会发生"', async () => {
+test('formatProbe: with no subtitle track and no key, it must say outright that transcription will not happen', async () => {
   const { formatProbe } = await import('../src/storyboard/pipeline.js');
   const prevKey = process.env.DSH_ASR_KEY;
   const prevBase = process.env.DSH_ASR_BASE_URL;
   const prevHome = process.env.DSH_HOME;
   delete process.env.DSH_ASR_KEY;
   delete process.env.DSH_ASR_BASE_URL;
-  // **隔离本机配置**：开发机上 ~/.dsh/asr.json 常常指向本机 ASR，读它会让这条用例失去意义
+  // Isolate local config: on dev machines ~/.dsh/asr.json often points at a local ASR, and reading
+  // it would defeat this case
   const emptyHome = await mkdtemp(join(tmpdir(), 'dsh-home-'));
   process.env.DSH_HOME = emptyHome;
   try {
@@ -365,10 +374,11 @@ test('formatProbe: 没有字幕轨又没配 key 时必须直说"转写不会发�
   }
 });
 
-test('manifest: 没配 ASR key 时报"没跑"，而不是"没有台词"', { skip: !hasFfmpeg }, async () => {
+test('manifest: with no ASR key, report "not run" instead of "no dialogue"', { skip: !hasFfmpeg }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tr-nokey-'));
   try {
-    // 带音轨、无字幕轨的素材：有声音，但云端没配 key —— 旧逻辑会写 "ASR ran and found no speech"
+    // Clip with an audio track and no subtitle track: sound exists but no cloud key — the old logic
+    // wrote "ASR ran and found no speech"
     const out = join(dir, 'a.mp4');
     await run(DEFAULT_FFMPEG, ['-hide_banner', '-v', 'error', '-y',
       '-f', 'lavfi', '-i', 'color=c=0x203040:s=320x180:r=25:d=3',
@@ -381,7 +391,8 @@ test('manifest: 没配 ASR key 时报"没跑"，而不是"没有台词"', { skip
     const prevHome = process.env.DSH_HOME;
     delete process.env.DSH_ASR_KEY;
     delete process.env.DSH_ASR_BASE_URL;
-    // 同样要隔离本机 asr.json：本机服务不需要 key，不隔离的话这里会真的去转写
+    // Isolate the local asr.json too: a local service needs no key, and without isolation this would
+    // really transcribe
     const emptyHome2 = await mkdtemp(join(tmpdir(), 'dsh-home2-'));
     process.env.DSH_HOME = emptyHome2;
     let r;
@@ -397,53 +408,54 @@ test('manifest: 没配 ASR key 时报"没跑"，而不是"没有台词"', { skip
     assert.equal(r.transcript.source, 'no-key');
     const text = formatManifest(r);
     assert.match(text, /NOT attempted/);
-    assert.ok(!/ASR ran and found no speech/.test(text), '没跑就不能说"跑了没听到话"');
-    assert.ok(!/may be misheard/.test(text), '没跑就不该出现"可能听错"');
+    assert.ok(!/ASR ran and found no speech/.test(text), 'when it did not run, it must not claim "ran and heard nothing"');
+    assert.ok(!/may be misheard/.test(text), 'when it did not run, "may be misheard" must not appear');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-/* ---------------------------------------------------------------- 外挂转写 */
+/* ---------------------------------------------------------------- External transcript */
 
-test('transcriptFile: 给了转写就不跑 ASR，没有音轨也能用', { skip: !hasFfmpeg }, async () => {
+test('transcriptFile: with a transcript given, ASR is skipped and it works without an audio track', { skip: !hasFfmpeg }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tf-pipe-'));
   try {
     const file = await makeFixture(dir);
     const srt = join(dir, 'a.srt');
-    await writeFile(srt, '1\n00:00:00,500 --> 00:00:02,000\n来自文件的第一句\n\n' +
-      '2\n00:00:02,000 --> 00:00:04,000\n第二句\n', 'utf8');
+    await writeFile(srt, '1\n00:00:00,500 --> 00:00:02,000\nfirst line from file\n\n' +
+      '2\n00:00:02,000 --> 00:00:04,000\nsecond line\n', 'utf8');
     const r = await runStoryboard({ input: file, maxFrames: 4, transcriptFile: srt, cache: false });
     assert.equal(r.transcript.source, 'file');
     assert.equal(r.transcript.segments, 2);
-    assert.equal(r.transcript.chars, 11);
+    assert.equal(r.transcript.chars, 31);
     assert.equal(r.transcript.model, 'file:srt');
-    // 关键：fixture 没有音轨，旧逻辑会走 no-audio；显式文件必须压过它
-    assert.match(formatManifest(r), /来自文件的第一句/);
+    // Key point: the fixture has no audio track; the old logic fell through to no-audio.
+    // An explicit file must override it
+    assert.match(formatManifest(r), /first line from file/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('transcriptFile: 窗口统计只算窗口内的台词，不把整片字数除以窗口', { skip: !hasFfmpeg }, async () => {
+test('transcriptFile: window stats count only in-window lines; whole-video chars are not divided by the window', { skip: !hasFfmpeg }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tf-window-'));
   try {
     const file = await makeFixture(dir);
     const srt = join(dir, 'long.srt');
-    await writeFile(srt, '1\n00:00:00,000 --> 00:00:02,000\n' + '甲'.repeat(60) + '\n\n' +
-      '2\n00:00:02,000 --> 00:00:04,000\n甲乙丙丁\n', 'utf8');
+    await writeFile(srt, '1\n00:00:00,000 --> 00:00:02,000\n' + 'A'.repeat(60) + '\n\n' +
+      '2\n00:00:02,000 --> 00:00:04,000\nABCD\n', 'utf8');
     const r = await runStoryboard({
       input: file, from: 2, to: 4, maxFrames: 4, transcriptFile: srt, cache: false,
     });
-    assert.equal(r.transcript.segments, 1, '窗口内只应剩第二段');
-    assert.equal(r.transcript.chars, 4, '不能把窗口外的 60 字算进来');
-    assert.equal(r.transcript.charsPerSec, 2, '4 字 / 2 秒');
+    assert.equal(r.transcript.segments, 1, 'only the second segment should remain inside the window');
+    assert.equal(r.transcript.chars, 4, 'the 60 chars outside the window must not be counted');
+    assert.equal(r.transcript.charsPerSec, 2, '4 chars / 2 seconds');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('transcriptFile: 文件不存在时标 file-failed，不让整次调用失败', { skip: !hasFfmpeg }, async () => {
+test('transcriptFile: a missing file is marked file-failed without failing the whole call', { skip: !hasFfmpeg }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tf-pipe2-'));
   try {
     const file = await makeFixture(dir);
@@ -452,16 +464,16 @@ test('transcriptFile: 文件不存在时标 file-failed，不让整次调用失�
     });
     assert.equal(r.transcript.source, 'file-failed');
     assert.match(r.transcript.error, /ENOENT|no such file/i);
-    assert.ok(r.sheets.length > 0, '台词失败不该影响出图');
+    assert.ok(r.sheets.length > 0, 'a transcript failure must not affect image output');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('formatRemoteProbe: 说明"什么还没下载"和下一步', async () => {
+test('formatRemoteProbe: states what was not downloaded yet and the next step', async () => {
   const { formatRemoteProbe } = await import('../src/storyboard/pipeline.js');
   const text = formatRemoteProbe({
-    url: 'https://www.bilibili.com/video/BV1xx', title: '示例', duration: 90,
+    url: 'https://www.bilibili.com/video/BV1xx', title: 'Sample', duration: 90,
     heights: [360, 480, 720, 1080], maxHeight: 1080, auth: 'cookies',
   });
   assert.match(text, /available: 360p, 480p, 720p, 1080p \(max 1080p\)/);
@@ -469,7 +481,7 @@ test('formatRemoteProbe: 说明"什么还没下载"和下一步', async () => {
   assert.match(text, /video_zoom then reads the original stream at 1080p/);
 });
 
-test('formatRemoteProbe: 匿名时明确警告分辨率不保证', async () => {
+test('formatRemoteProbe: anonymous mode clearly warns the resolution is not guaranteed', async () => {
   const { formatRemoteProbe } = await import('../src/storyboard/pipeline.js');
   const text = formatRemoteProbe({
     url: 'https://x/y', title: null, duration: 10, heights: [360], maxHeight: 360, auth: 'anonymous',
@@ -477,11 +489,12 @@ test('formatRemoteProbe: 匿名时明确警告分辨率不保证', async () => {
   assert.match(text, /auth: anonymous \(resolution not guaranteed\)/);
 });
 
-/* ---------------------------------------------------------------- 逐窗口重判 */
+/* ---------------------------------------------------------------- Per-window re-judgment */
 
 const fps25 = 25;
-// 每 4 帧一刀（25fps 下 6.25 刀/秒）—— 这是快闪的常见密度；每 2 帧一刀会稠到
-// 和运镜无法区分（degraded 会判 motion），那不是这个测试要验证的东西。
+// One cut every 4 frames (6.25 cuts/s at 25fps) — the density typical of flash cutting; one every
+// 2 frames gets dense enough to be indistinguishable from camera motion (degraded flags motion),
+// which is not what this test verifies.
 const gapFrames = (n, score, from = 0) => Array.from({ length: n }, (_, i) => ({
   t: from + i / fps25, score: i % 4 === 3 ? score : 3,
 }));
@@ -489,41 +502,42 @@ const smooth = (n, score, from = 0) => Array.from({ length: n }, (_, i) => ({
   t: from + i / fps25, score,
 }));
 
-test('refineCutsByWindow: 快闪窗口被细判，运镜窗口保持粗判', async () => {
+test('refineCutsByWindow: flash-cut windows get refined; camera-pan windows stay coarse', async () => {
   const { refineCutsByWindow } = await import('../src/storyboard/pipeline.js');
-  // 0-2s：每两帧一刀、分数 70（真剪辑）；2-4s：每帧都在变但只有 15 分（运镜）
+  // 0-2s: a cut every two frames at score 70 (real editing); 2-4s: changing every frame but only 15 (camera pan)
   const stats = [...gapFrames(50, 70, 0), ...smooth(50, 15, 2)];
   const coarse = [{ t: 0.5, score: 70 }, { t: 4.9, score: 15 }];
   const r = refineCutsByWindow({ stats, fps: fps25, coarseCuts: coarse, winStart: 0, winDur: 4, winSec: 2 });
   const inFlash = r.cuts.filter((c) => c.t < 2).length;
   const inPan = r.cuts.filter((c) => c.t >= 2).length;
-  assert.ok(inFlash >= 10, `快闪窗口应细判出很多刀，实得 ${inFlash}`);
-  assert.ok(inPan <= 2, `运镜窗口不该被细判，实得 ${inPan}`);
+  assert.ok(inFlash >= 10, `the flash window should refine into many cuts; got ${inFlash}`);
+  assert.ok(inPan <= 2, `the pan window must not be refined; got ${inPan}`);
   assert.equal(r.refined.length, 1);
   assert.equal(r.refined[0].from, 0);
 });
 
-test('refineCutsByWindow: 采纳门槛保持绝对值（相对基线会把一拍二当剪辑）', async () => {
+test('refineCutsByWindow: the adoption threshold stays absolute (a relative baseline mistakes on-twos for cuts)', async () => {
   const { refineCutsByWindow } = await import('../src/storyboard/pipeline.js');
-  // 20 分、窗内常态 3 分：相对判据会采纳（6.7 倍落差），但它正是概念 PV 上翻车的那类窗口 ——
-  // 一刀 20 分的"落差"在动画里多半是换张画。宁可少报：25 分的硬门槛。
+  // Score 20 with an in-window norm of 3: a relative rule would adopt it (6.7x jump), but that is
+  // exactly the window class that broke the concept-PV case — a 20-point "jump" in animation is
+  // usually just a swapped frame. Prefer under-reporting: the hard 25 threshold.
   const quiet = gapFrames(50, 20, 0);
   const r1 = refineCutsByWindow({
     stats: quiet, fps: fps25, coarseCuts: [{ t: 0.5, score: 20 }], winStart: 0, winDur: 2, winSec: 2,
   });
-  assert.equal(r1.refined.length, 0, '20 分不够狠，不该采纳');
-  assert.equal(r1.cuts.length, 1, '应保留粗判结果');
+  assert.equal(r1.refined.length, 0, 'score 20 is not sharp enough; it must not be adopted');
+  assert.equal(r1.cuts.length, 1, 'the coarse result must be kept');
 
-  // 真正的大跳变（70 分）照样采纳
+  // A real big jump (score 70) is still adopted
   const loud = gapFrames(50, 70, 0);
   const r2 = refineCutsByWindow({
     stats: loud, fps: fps25, coarseCuts: [{ t: 0.5, score: 70 }], winStart: 0, winDur: 2, winSec: 2,
   });
-  assert.equal(r2.refined.length, 1, '70 分应该采纳');
-  assert.ok(r2.cuts.length >= 10, `应细判出多刀，实得 ${r2.cuts.length}`);
+  assert.equal(r2.refined.length, 1, 'score 70 should be adopted');
+  assert.ok(r2.cuts.length >= 10, `it should refine into multiple cuts; got ${r2.cuts.length}`);
 });
 
-test('e2e: cells:1 就真的给一帧 —— 不摊 2×2，清单也不说谎', async (t) => {
+test('e2e: cells:1 really yields one frame — no 2x2 spread, and the manifest does not lie', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -533,23 +547,25 @@ test('e2e: cells:1 就真的给一帧 —— 不摊 2×2，清单也不说谎', 
     input: file, from: 0, to: 2, maxFrames: 1, encode: false,
     precomputed: { cuts, summary: { p90: 50 }, threshold: 5 },
   });
-  assert.equal(r.sheets[0].cells.length, 1, 'maxFrames:1 就只出 1 帧');
+  assert.equal(r.sheets[0].cells.length, 1, 'maxFrames:1 must produce exactly 1 frame');
   const cell = r.sheets[0].cells[0];
-  assert.equal(cell.sub, undefined, '新架构没有格内摊开，永远一格一帧');
-  assert.ok(Number.isFinite(cell.t_frame), '单帧必须给 frame@');
+  assert.equal(cell.sub, undefined, 'the new architecture has no in-cell spread; always one frame per cell');
+  assert.ok(Number.isFinite(cell.t_frame), 'a single frame must carry frame@');
   const text = formatManifest(r);
   assert.match(text, /grid="1 frames on 1 image\(s\)"/);
 });
 
 
 /**
- * 极静素材的回归守卫。
+ * Regression guard for near-static footage.
  *
- * 这条测试是"函数写了但没接线"这类错误的护栏：spikeCuts 在 9adba94 就写好了、单测也绿，
- * 但 pipeline 从来没调用它 —— 于是纯 PPT 视频一条切点都找不到（用户实测）。
- * 这里造一段"几乎不动、只在第 2 秒出现一个小方块"的素材：绝对阈值看不见，相对基线能看见。
+ * This test guards against "the function was written but never wired up" mistakes: spikeCuts
+ * landed in 9adba94 with green unit tests, but the pipeline never called it — so a pure
+ * slide-deck video found zero cuts (confirmed by a user).
+ * Below we build footage that "barely moves, with one small box appearing at second 2":
+ * invisible to absolute thresholds, visible to the relative baseline.
  */
-test('e2e: 极静素材（PPT 型）也能找到那一刀', async (t) => {
+test('e2e: near-static footage (slide-deck style) still finds its cut', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-static-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -559,17 +575,18 @@ test('e2e: 极静素材（PPT 型）也能找到那一刀', async (t) => {
   await promisify(execFile)('ffmpeg', [
     '-hide_banner', '-v', 'error', '-y',
     '-f', 'lavfi', '-i', 'color=c=0x101010:s=320x180:r=25:d=6',
-    // 第 2 秒出现一块约 8% 的画面（相当于 PPT 上换了一段字）。
-    // 实测这一档峰值只有 ~12 分，绝对阈值 12~15 会漏；相对基线能看见。
+    // At second 2 a block of ~8% of the frame appears (like a line of text changing on a slide).
+    // Measured: this class peaks at only ~12, so absolute thresholds of 12-15 miss it; the relative
+    // baseline catches it.
     '-vf', "drawbox=x=160:y=80:w=90:h=50:color=0xffee66:t=fill:enable='gte(t,2)'",
     '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', out,
   ]);
   const r = await runStoryboard({ input: out, maxFrames: 2, encode: false, transcript: 'off', cache: false });
-  assert.ok(r.cuts.length >= 1, `极静素材上的小改动应该被抓到，实得 ${r.cuts.length} 刀`);
-  assert.ok(r.cuts.some((c) => Math.abs(c.t - 2) < 0.6), `切点应落在 2 秒附近，实得 ${r.cuts.map((c) => c.t.toFixed(2))}`);
+  assert.ok(r.cuts.length >= 1, `small changes on near-static footage should be caught; got ${r.cuts.length} cuts`);
+  assert.ok(r.cuts.some((c) => Math.abs(c.t - 2) < 0.6), `the cut should land near second 2; got ${r.cuts.map((c) => c.t.toFixed(2))}`);
 });
 
-test('e2e 不变量: 清单里的画面数 == planner 报的帧数', async (t) => {
+test('e2e invariant: frames drawn in sheets == frames the planner reports', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -580,11 +597,11 @@ test('e2e 不变量: 清单里的画面数 == planner 报的帧数', async (t) =
     const drawn = r.sheets.flatMap((s) => s.cells)
       .reduce((n, c) => n + (c.sub ? c.sub * c.sub : 1), 0);
     assert.equal(r.plan.frames, drawn,
-      `cells=${cells}: planner 说 ${r.plan.frames} 帧，实际画了 ${drawn} 帧`);
+      `cells=${cells}: planner says ${r.plan.frames} frames, actually drew ${drawn}`);
   }
 });
 
-test('e2e 不变量: 切张后时间覆盖与顺序原样不变', async (t) => {
+test('e2e invariant: after sheet packing, time coverage and order stay unchanged', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -592,21 +609,21 @@ test('e2e 不变量: 切张后时间覆盖与顺序原样不变', async (t) => {
 
   const r = await runStoryboard({ input: file, maxFrames: 0, pick: 'sharp' });
   const cells = r.sheets.flatMap((s) => s.cells);
-  // 顺序：起始时间严格递增
+  // order: start times strictly increasing
   for (let i = 1; i < cells.length; i++) {
-    assert.ok(cells[i].t_start >= cells[i - 1].t_start, `第 ${i} 格时间倒退了`);
+    assert.ok(cells[i].t_start >= cells[i - 1].t_start, `cell ${i} moved backwards in time`);
   }
-  // 覆盖：首格从窗口起点开始，末格到窗口末尾结束
+  // coverage: the first cell starts at the window start, the last ends at the window end
   assert.equal(cells[0].t_start, r.window.from);
   assert.ok(Math.abs(cells[cells.length - 1].t_end - r.window.to) < 0.05,
-    '末尾没覆盖到窗口结束');
-  // 不重叠、不留缝
+    'the tail does not cover up to the window end');
+  // no overlaps, no gaps
   for (let i = 1; i < cells.length; i++) {
-    assert.ok(Math.abs(cells[i].t_start - cells[i - 1].t_end) < 1e-6, `第 ${i} 格与前一格不连续`);
+    assert.ok(Math.abs(cells[i].t_start - cells[i - 1].t_end) < 1e-6, `cell ${i} is not contiguous with the previous one`);
   }
 });
 
-test('e2e: 只传 from + segment 就自动推窗，并在结果里回显进度', async (t) => {
+test('e2e: from + segment alone infers the window and echoes progress in the result', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -615,7 +632,7 @@ test('e2e: 只传 from + segment 就自动推窗，并在结果里回显进度',
     input: file, from: 1, segment: 4, maxFrames: 4, encode: false,
   });
   assert.equal(r.window.from, 1);
-  assert.ok(r.window.to <= 5.01, `segment 4 应该在第 5 秒结束，实得 ${r.window.to}`);
+  assert.ok(r.window.to <= 5.01, `segment 4 should end at second 5; got ${r.window.to}`);
   assert.equal(r.segment.sec, 4);
   assert.equal(r.segment.index, 1);
   assert.equal(r.segment.total, 2);
@@ -625,7 +642,7 @@ test('e2e: 只传 from + segment 就自动推窗，并在结果里回显进度',
 });
 
 
-test('e2e: from>0 时 cell 表存绝对时间，不重复加窗口起点（issue #37）', async (t) => {
+test('e2e: with from>0 the cell table stores absolute times and never adds the window start twice (issue #37)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   const prev = process.env.DSH_VIDEO_CACHE_DIR;
@@ -639,52 +656,54 @@ test('e2e: from>0 时 cell 表存绝对时间，不重复加窗口起点（issue
   const r = await runStoryboard({ input: file, from: 2, to: 4, maxFrames: 2, encode: false });
   const cell = r.sheets[0].cells[0];
   assert.ok(cell.t_start >= 1.9 && cell.t_start < 2.2,
-    `t_start 应该是绝对的 2s，实得 ${cell.t_start}（说明窗口起点被加了两次）`);
+    `t_start should be absolute 2s; got ${cell.t_start} (window start added twice)`);
   const hit = await lookupCell(file, 1);
-  assert.ok(hit, 'cell 表应已写入');
-  assert.equal(hit.from, cell.t_start, 'cell 表的值必须等于 t_start，不能再加一次 from');
+  assert.ok(hit, 'the cell table should have been written');
+  assert.equal(hit.from, cell.t_start, 'the cell table value must equal t_start; from must not be added again');
 });
 
-test('refineCutsByWindow: 逐帧动画（一拍二）的周期性帧差不算剪辑点', async () => {
+test('refineCutsByWindow: periodic frame deltas of step-shot animation (on twos) are not cuts', async () => {
   const { refineCutsByWindow } = await import('../src/storyboard/pipeline.js');
-  // 复刻记管概念 PV 实测：整窗大部分静止（均值 5–8），但每 2 帧换一张画 —— 8 秒里 20 个"峰"，
-  // 而抽样看画面是同一个镜头里硬币在动。真人剪辑不会 2 帧一剪，所以不采纳。
+  // Reproduces the concept-PV measurements: mostly static across the window (mean 5-8), yet the
+  // picture swaps every 2 frames — 20 "peaks" in 8 seconds, while sampled frames show a coin
+  // moving within one shot. Live-action editing never cuts every 2 frames, so it is not adopted.
   const stats = [];
   for (let i = 0; i < 8 * fps25; i++) stats.push({ t: i / fps25, score: i % 2 ? 46 : 1.2 });
   const r = refineCutsByWindow({
     stats, fps: fps25, coarseCuts: [{ t: 1, score: 46 }], winStart: 0, winDur: 8, winSec: 8,
   });
-  assert.equal(r.refined.length, 0, '一拍二不是剪辑');
-  assert.equal(r.cuts.length, 1, '保留粗判结果');
+  assert.equal(r.refined.length, 0, 'on-twos are not cuts');
+  assert.equal(r.cuts.length, 1, 'keep the coarse result');
 
-  // 同样的密度，但间隔 4 帧（0.16s）—— 这是真的快剪，应当采纳
+  // Same density but every 4 frames (0.16s) — that IS real fast cutting and should be adopted
   const real = [];
   for (let i = 0; i < 8 * fps25; i++) real.push({ t: i / fps25, score: i % 4 === 0 ? 46 : 1.2 });
   const r2 = refineCutsByWindow({
     stats: real, fps: fps25, coarseCuts: [{ t: 1, score: 46 }], winStart: 0, winDur: 8, winSec: 8,
   });
-  assert.ok(r2.cuts.length >= 20, `4 帧一剪应该数出来，实得 ${r2.cuts.length}`);
+  assert.ok(r2.cuts.length >= 20, `cutting every 4 frames should be counted; got ${r2.cuts.length}`);
 });
 
-test('插件接线: 宿主没有 attachments 服务时，apply 仍然成功、工具照样注册', async (t) => {
+test('plugin wiring: without a host attachments service, apply still succeeds and tools still register', async (t) => {
   const host = join(homedir(), '.dsh/profiles/node_modules/@deepseek-ai/dsh-tools/lib/index.js');
   if (!existsSync(host)) return t.skip('no local DSH install (@deepseek-ai/dsh-tools)');
   if (!process.env.DSH_TOOLS_PATH) process.env.DSH_TOOLS_PATH = host;
   const { apply } = await import('../src/index.js');
 
   const registered = [];
-  // 故意不给 attachments —— 这是"宿主版本偏旧 / 该 bundle 没启用"时的真实形状。
-  // 以前这里会永远卡在 cordis 的依赖等待里，现在必须照常注册、只是图片走降级。
+  // Deliberately no attachments — the real shape when "the host is older / this bundle was not
+  // enabled". This used to hang forever in cordis dependency waiting; now it must register
+  // normally and only degrade image submission.
   const ctx = {
     tools: { register: (tool) => { registered.push(tool); return () => {}; } },
   };
   const dispose = await apply(ctx);
   assert.equal(typeof dispose, 'function');
-  assert.ok(registered.length >= 5, `应该注册 5 个工具，实得 ${registered.length}`);
+  assert.ok(registered.length >= 5, `at least 5 tools should register; got ${registered.length}`);
   assert.ok(registered.some((t) => t.name === 'video_storyboard'));
 });
 
-test('e2e: planOnly（dryRun）只扫描+排布，不出图、不转写，回报各档代价', async (t) => {
+test('e2e: planOnly (dryRun) only scans + lays out — no images, no transcription — and reports each tier cost', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -692,54 +711,57 @@ test('e2e: planOnly（dryRun）只扫描+排布，不出图、不转写，回报
 
   const r = await runStoryboard({ input: file, planOnly: true });
   assert.equal(r.planOnly, true);
-  assert.deepEqual(r.sheets, [], '预演一张图都不许出');
+  assert.deepEqual(r.sheets, [], 'a dry run must not produce a single image');
   assert.equal(r.variants.length, 4, 'compact/standard/full + skim');
   const names = r.variants.map((v) => v.name);
   assert.deepEqual(names, ['compact', 'standard', 'full', 'skim']);
   for (const v of r.variants) {
-    assert.ok(v.bins >= 1 && v.minW > 0 && v.minH > 0, `${v.name} 的代价没算出来`);
-    assert.ok(v.readability, `${v.name} 缺可读性`);
+    assert.ok(v.bins >= 1 && v.minW > 0 && v.minH > 0, `${v.name}'s cost was not computed`);
+    assert.ok(v.readability, `${v.name} missing readability`);
   }
-  // 档位越大格子越大：full 的最小格不小于 compact 的
+  // A higher tier means larger cells: full's smallest cell is no smaller than compact's
   const full = r.variants.find((v) => v.name === 'full');
   const compact = r.variants.find((v) => v.name === 'compact');
   assert.ok(full.minW >= compact.minW);
 
   const text = formatPlanPreview(r);
   assert.match(text, /image="none \(dry run\)"/);
-  assert.match(text, /cuts="\d+ \(avg /, '要有切点数——这是模型选档的依据');
+  assert.match(text, /cuts="\d+ \(avg /, 'the cut count must be there — it is what the model picks a tier on');
   assert.match(text, /recommended: \*\*(compact|standard|full)\*\*/);
-  assert.match(text, /duration budget/, '张数预算要说明白');
-  assert.ok(!/tokens="\d+ \(\d+\/img/.test(text), '预演不该报会花掉的图 token');
+  assert.match(text, /duration budget/, 'the sheet budget must be spelled out');
+  assert.ok(!/tokens="\d+ \(\d+\/img/.test(text), 'a dry run must not report tokens that would be spent');
 });
 
-test('e2e: strategy=auto 按时长压张数，并把三档代价写进清单', async (t) => {
+test('e2e: strategy=auto squeezes the sheet count by duration and writes all three tier costs into the manifest', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = await makeFixture(dir);
 
   const r = await runStoryboard({ input: file, strategy: 'auto' });
-  assert.ok(r.plan.auto, 'auto 必须回报"选了什么、别的要几张"');
-  assert.ok(['compact', 'standard', 'full'].includes(r.plan.strategy), `选中的档位不合法：${r.plan.strategy}`);
+  assert.ok(r.plan.auto, 'auto must report "what was chosen and what the others would cost"');
+  assert.ok(['compact', 'standard', 'full'].includes(r.plan.strategy), `chosen tier invalid: ${r.plan.strategy}`);
   assert.equal(r.plan.auto.options.length, 3);
   assert.equal(r.plan.auto.chosen, r.plan.strategy);
-  // 6 秒的片段预算 = 1 张（autoSheetCap(6) = 1）
+  // a 6-second clip's budget = 1 sheet (autoSheetCap(6) = 1)
   assert.equal(r.plan.auto.targetCap, 1);
-  assert.ok(r.sheets.length <= 1, `预算 1 张，实得 ${r.sheets.length} 张`);
+  assert.ok(r.sheets.length <= 1, `the budget is 1 sheet; got ${r.sheets.length}`);
 
   const text = formatManifest(r);
   assert.match(text, /size policy: auto chose/);
-  // 标签从 "same window under the other policies" 压成了 "other policies"（每轮重发，省字）；
-  // 但**三档代价 + full 最贵这句警告**必须留着，否则模型下一轮还是只能猜。
+  // The label was shortened from "same window under the other policies" to "other policies"
+  // (resent every round; saves tokens);
+  // but the three-tier costs plus the "full is expensive" warning must survive, or next round the
+  // model is back to guessing.
   assert.match(text, /^other policies: /m);
-  assert.match(text, /full=/, '三档代价都要列出来，否则模型下一轮还是只能猜');
-  assert.match(text, /"full" is the expensive one/, 'full 的价码警告不能跟着散文一起删');
+  assert.match(text, /full=/, 'all three tier costs must be listed, or the model guesses again next round');
+  assert.match(text, /"full" is the expensive one/, 'the full-is-expensive warning must not be deleted along with the prose');
 });
 
-test('auto: 不给 maxSheets 时压张数仍然执行（capSheets 兜底是 Infinity，别用 >0 判）', async (t) => {
-  // 踩过的坑：`capSheets` 在"调用方没给"时兜底 `Infinity`，判据却写成 `capSheets > 0` ——
-  // `Infinity > 0` 是 true，于是 limit=Infinity、整段压张数被跳过，"按时长定张数"从未生效。
+test('auto: sheet squeezing still runs when maxSheets is absent (capSheets falls back to Infinity; never test >0)', async (t) => {
+  // Hit-in-practice pit: when "the caller did not set one", capSheets falls back to Infinity while
+  // the check read `capSheets > 0` — Infinity > 0 is true, so limit=Infinity and the whole sheet
+  // squeeze was skipped; "sheets follow duration" never took effect.
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -747,23 +769,25 @@ test('auto: 不给 maxSheets 时压张数仍然执行（capSheets 兜底是 Infi
 
   const r = await runStoryboard({ input: file, strategy: 'auto' });
   const a = r.plan.auto;
-  assert.ok(a, 'auto 必须回报计划');
-  // 只有"确实超了预算"时才有压的动作：要么压进去（capSheets>0），要么可读性让步（relaxed）
+  assert.ok(a, 'auto must report its plan');
+  // Squeezing only happens when the budget was truly exceeded: either squeezed in (capSheets>0)
+  // or readability yielded (relaxed)
   if (r.plan.sheets > a.targetCap) {
     assert.ok(a.capSheets > 0 || a.relaxed,
-      `超了预算 ${a.targetCap} 张（实得 ${r.plan.sheets}）却没有压的痕迹：capSheets=${a.capSheets}`);
+      `over the ${a.targetCap}-sheet budget (got ${r.plan.sheets}) with no squeeze trace: capSheets=${a.capSheets}`);
   }
-  // relaxed 时必须给出 skim 的价码，否则"问一句看不看"就没问
+  // When relaxed, skim's price must be present, or "ask whether to skim" never got asked
   if (a.relaxed) {
     assert.ok(Number.isFinite(a.relaxed.skimBins) && a.relaxed.skimBins > 0,
-      'relaxed 时要报 skim 的张数');
+      'relaxed must report the skim sheet count');
     assert.match(formatManifest(r), /strategy:"skim" is ≤\d+ image/);
   }
 });
 
-test('formatPlanPreview: 预算被可读性顶回去时，不许再说"→ 1 image"', async () => {
-  // 短窗（<90s）的默认文案是"→ 1 image"；一旦 auto 因为格子太小退回多张，
-  // 那句话就成了假话（56 刀的 25 秒快剪曾报 1 张、实际出 4 张）。
+test('formatPlanPreview: when the budget is pushed back by readability, it must not still say "-> 1 image"', async () => {
+  // Short windows (<90s) default to "-> 1 image"; once auto falls back to multiple sheets because
+  // cells got too small, that sentence becomes a lie (a 56-cut 25s flash edit once reported
+  // 1 sheet and produced 4).
   const variants = [
     { name: 'compact', bins: 1, minW: 100, minH: 54, readability: 'composition' },
     { name: 'standard', bins: 3, minW: 114, minH: 54, readability: 'composition' },
@@ -778,10 +802,10 @@ test('formatPlanPreview: 预算被可读性顶回去时，不许再说"→ 1 ima
     },
   };
   const text = formatPlanPreview({ ...base, plan: relaxedPlan });
-  assert.ok(!/→ \*\*1 image\*\*/.test(text), '退回多张时不能再写"1 image"');
-  assert.match(text, /kept \*\*4\*\*/, '要说明实际给了几张');
+  assert.ok(!/→ \*\*1 image\*\*/.test(text), 'once fallen back to multiple sheets, "1 image" must not be written');
+  assert.match(text, /kept \*\*4\*\*/, 'it must state how many sheets were actually delivered');
 
-  // 没有 relaxed 的短窗仍然说 1 张（这条文案本身是对的）
+  // A short window without relaxed still says 1 sheet (that copy is correct on its own)
   const okPlan = {
     sheets: 1, frames: 9, cells: 9, produced: 9, canvas: { width: 800, height: 450 },
     auto: { chosen: 'compact', targetCap: 1, capSheets: 0, options: [] },
@@ -790,11 +814,11 @@ test('formatPlanPreview: 预算被可读性顶回去时，不许再说"→ 1 ima
 });
 
 /**
- * 这条是**默认改成 lnn 之后才发现**的坑：`precomputed` 的契约是"切点由调用方给定、
- * 一个阶段都不跑"（`cuts.js:resolveCuts`），但模型接管发生在它之后 ——
- * 不拦的话注入的 2 刀会被换成模型的十几刀（实测 2 → 12）。
+ * A pit discovered only after lnn became the default: the `precomputed` contract is "cuts come
+ * from the caller, no stage runs" (`cuts.js:resolveCuts`), but model takeover happens after that —
+ * unchecked, the 2 injected cuts get swapped for the model's dozen (measured 2 -> 12).
  */
-test('e2e: precomputed 的切点不许被模型接管（默认 lnn 也不行）', async (t) => {
+test('e2e: precomputed cuts must not be taken over by the model (even with default lnn)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pre-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -803,20 +827,22 @@ test('e2e: precomputed 的切点不许被模型接管（默认 lnn 也不行）'
   const r = await runStoryboard({
     input: file, transcript: 'off', audioStrip: false, encode: false,
     cache: false, maxFrames: 4, sceneDetector: 'lnn',
-    // fixture 只有 6 秒 —— 注入点必须落在窗口内，否则会被"窗口过滤"先清掉，测不到接管
+    // the fixture is only 6s — injected points must land inside the window, or "window filtering"
+    // clears them first and takeover is never exercised
     precomputed: { cuts: [{ t: 1 }, { t: 4 }], summary: { frames: 0, p90: 0 }, threshold: 12 },
   });
-  assert.deepEqual(r.cuts.map((c) => c.t), [1, 4], '注入的切点必须原样出来');
-  assert.equal(r.sceneDetector.applied, 'hsv', '没接管就不该声称接管了');
-  assert.match(r.sceneDetector.note, /precomputed/, '要写明为什么没跑模型');
+  assert.deepEqual(r.cuts.map((c) => c.t), [1, 4], 'the injected cuts must come out unchanged');
+  assert.equal(r.sceneDetector.applied, 'hsv', 'without takeover it must not claim takeover');
+  assert.match(r.sceneDetector.note, /precomputed/, 'it must state why the model did not run');
 });
 
 /**
- * `sceneNote` 是配置层的提示（"你写的算法名不认识，这次按 lnn 跑"）。
- * board 以前只传归一后的 mode，这句提示被丢掉 —— 用户改了配置、什么都没发生、
- * 清单里也一个字不提。这里钉住"传进来就一定要出现在清单里"。
+ * `sceneNote` is the config-layer notice ("unrecognized algorithm name in your config; running as
+ * lnn this time"). board used to pass only the normalized mode and dropped this notice — the user
+ * changed the config, nothing happened, and the manifest said not a word. This pins "whatever
+ * comes in must appear in the manifest".
  */
-test('e2e: 配置层的 sceneNote 必须落到清单的 note 上（不是静默降级）', async (t) => {
+test('e2e: the config-layer sceneNote must land on the manifest note (not a silent downgrade)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-scenenote-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -825,25 +851,27 @@ test('e2e: 配置层的 sceneNote 必须落到清单的 note 上（不是静默�
   const r = await runStoryboard({
     input: file, transcript: 'off', audioStrip: false, encode: false,
     cache: false, maxFrames: 4, sceneDetector: 'lnn',
-    sceneNote: 'sceneDetector 不认识：canny；这次按 lnn 跑',
+    sceneNote: 'Unrecognized sceneDetector: canny; running as lnn this time',
     precomputed: { cuts: [{ t: 1 }], summary: { frames: 0, p90: 0 }, threshold: 12 },
   });
-  assert.match(r.sceneDetector.note, /canny/, '配置写错的名字要出现在清单里');
+  assert.match(r.sceneDetector.note, /canny/, 'the misspelled config name must appear in the manifest');
   assert.match(r.sceneDetector.note, /lnn/);
 });
 
-/* ---------------------------------------------------------------- 高清取帧的裁剪策略 */
+/* ---------------------------------------------------------------- Hi-res frame grab crop policy */
 
 /**
- * 本次修的 bug：`video_zoom` 把**扫描副本坐标系**的 contentBox 拼进高清流的滤镜，
- * 等于只取左上角一块再放大（竖版 2.25×、横版 3.00×）。
+ * The bug fixed in this change: `video_zoom` spliced the contentBox from the SCAN copy's
+ * coordinate system into the hi-res stream filter — grabbing just the top-left region and scaling
+ * it up (2.25x portrait, 3.00x landscape).
  *
- * 下面两头都测：
- *  - `prepareRemoteCrop` 的分支（纯决策，本地文件当"高清源"用，不联网）；
- *  - `runStoryboard` 端到端：高清源里藏一个扫描副本没有的标记，只有真的用了高清流才看得见。
+ * Both ends are tested below:
+ *  - the `prepareRemoteCrop` branch (pure decision; a local file plays "hi-res source", no network);
+ *  - `runStoryboard` end to end: the hi-res source hides a marker the scan copy lacks, visible
+ *    only if the hi-res stream was really used.
  */
 
-/** 黑底 + 中间白内容 + 可选红标记；用于造"有黑边"的素材 */
+/** Black background + white content in the middle + optional red marks; builds "letterboxed" footage */
 async function makeBoxedVideo(file, [w, h], rect, marks = [], secs = 2) {
   const filters = [`drawbox=x=${rect.x}:y=${rect.y}:w=${rect.w}:h=${rect.h}:color=white@1:t=fill`];
   for (const m of marks) {
@@ -857,7 +885,7 @@ async function makeBoxedVideo(file, [w, h], rect, marks = [], secs = 2) {
   return file;
 }
 
-/** 白底 + 左上红块 +（可选）右下品红标记：全画幅素材 */
+/** White background + top-left red block + optional magenta mark bottom-right: full-frame footage */
 async function makeFullVideo(file, [w, h], withMarker, secs = 2) {
   const filters = [
     `drawbox=x=${Math.round(w * 0.05)}:y=${Math.round(h * 0.05)}:w=${Math.round(w * 0.05)}:h=${Math.round(h * 0.05)}:color=red@1:t=fill`,
@@ -885,14 +913,14 @@ function countColor(sheet, pred) {
 const isMagenta = (r, g, b) => r > 140 && g < 110 && b > 140;
 const isRed = (r, g, b) => r > 140 && g < 110 && b < 110;
 
-test('prepareRemoteCrop: 没有高清源 / 扫描副本没黑边 → 不探测，原样 cover', async () => {
+test('prepareRemoteCrop: no hi-res source / scan copy without letterbox -> no probing, plain cover', async () => {
   const noRemote = await prepareRemoteCrop({
     remoteFrame: null, contentBox: { x: 0, y: 0, w: 640, h: 360 }, viewAspect: 16 / 9,
   });
   assert.deepEqual(noRemote, { remoteCrop: null, remoteFit: 'cover' });
 
-  // 全画幅 + 一个根本不存在的 URI：若真的去探测就会耗时/失败并落到 contain，
-  // 这里返回 cover 即证明"无黑边不探测"
+  // Full frame + a definitely nonexistent URI: actually probing would take time/fail and land on
+  // contain; returning cover here proves "no letterbox, no probing"
   const fullFrame = await prepareRemoteCrop({
     remoteFrame: { uri: join(tmpdir(), 'definitely-missing-zoom.mp4'), http: null },
     contentBox: { x: 0, y: 0, w: 640, h: 360 },
@@ -902,7 +930,7 @@ test('prepareRemoteCrop: 没有高清源 / 扫描副本没黑边 → 不探测�
   assert.deepEqual(fullFrame, { remoteCrop: null, remoteFit: 'cover' });
 });
 
-test('prepareRemoteCrop: 扫描副本有黑边但高清探测失败 → contain 保全', async (t) => {
+test('prepareRemoteCrop: scan copy letterboxed but hi-res probing fails -> contain to be safe', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const strategy = await prepareRemoteCrop({
     remoteFrame: { uri: join(tmpdir(), 'definitely-missing-zoom.mp4'), http: null },
@@ -913,11 +941,12 @@ test('prepareRemoteCrop: 扫描副本有黑边但高清探测失败 → contain 
   assert.deepEqual(strategy, { remoteCrop: null, remoteFit: 'contain' });
 });
 
-test('prepareRemoteCrop: 高清流上重新量框（不是拿扫描框乘比例）', async (t) => {
+test('prepareRemoteCrop: the box is re-measured on the hi-res stream (not scaled from the scan box)', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-remote-box-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  // 高清：左右黑柱 + 中间 960×1080 内容（与扫描副本 320×360 同比例、坐标不同）
+  // hi-res: black pillars left/right + 960x1080 content centered (same ratio as the 320x360 scan
+  // copy, different coordinates)
   const hd = await makeBoxedVideo(join(dir, 'hd-boxed.mp4'), [1920, 1080], { x: 480, y: 0, w: 960, h: 1080 });
 
   const strategy = await prepareRemoteCrop({
@@ -928,16 +957,16 @@ test('prepareRemoteCrop: 高清流上重新量框（不是拿扫描框乘比例�
     duration: 2,
   });
   assert.equal(strategy.remoteFit, 'cover');
-  assert.ok(strategy.remoteCrop, '高清流有真实黑边时必须给出高清坐标系的框');
-  assert.ok(Math.abs(strategy.remoteCrop.w - 960) <= 4, `高清框宽度应≈960，实得 ${strategy.remoteCrop.w}`);
-  assert.ok(Math.abs(strategy.remoteCrop.x - 480) <= 4, `高清框起点应≈480，实得 ${strategy.remoteCrop.x}`);
+  assert.ok(strategy.remoteCrop, 'with real letterbox on the hi-res stream, a box in hi-res coordinates must be returned');
+  assert.ok(Math.abs(strategy.remoteCrop.w - 960) <= 4, `hi-res box width should be ~960; got ${strategy.remoteCrop.w}`);
+  assert.ok(Math.abs(strategy.remoteCrop.x - 480) <= 4, `hi-res box origin should be ~480; got ${strategy.remoteCrop.x}`);
 });
 
-test('prepareRemoteCrop: 高清内容比例与布局不符 → contain', async (t) => {
+test('prepareRemoteCrop: hi-res content ratio mismatches the layout -> contain', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-remote-mismatch-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  // 高清是 2.37:1 的宽内容，而扫描布局是 8:9 的窄内容 → 不能拿它的框
+  // hi-res is 2.37:1 wide content while the scan layout is 8:9 narrow -> its box cannot be reused
   const hd = await makeBoxedVideo(join(dir, 'hd-wide.mp4'), [1920, 1080], { x: 0, y: 135, w: 1920, h: 810 });
 
   const strategy = await prepareRemoteCrop({
@@ -950,7 +979,7 @@ test('prepareRemoteCrop: 高清内容比例与布局不符 → contain', async (
   assert.deepEqual(strategy, { remoteCrop: null, remoteFit: 'contain' });
 });
 
-test('e2e: 全画幅扫描 + 高清直链 → 高清独有标记必须出现在成图里', async (t) => {
+test('e2e: full-frame scan + hi-res URL -> the hi-res-only marker must appear in the final image', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-hd-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -965,19 +994,19 @@ test('e2e: 全画幅扫描 + 高清直链 → 高清独有标记必须出现在�
   const sheet = r.sheets[0];
   assert.equal(sheet.buffer.length, sheet.width * sheet.height * 3);
   assert.ok(countColor(sheet, isMagenta) > 0,
-    '右下品红标记只在 1080p 流里；它出现 = 真的取了高清帧且没被扫描框裁掉');
-  assert.ok(countColor(sheet, isRed) > 0, '左上红块也得在');
+    'the bottom-right magenta mark exists only in the 1080p stream; it appearing = hi-res frames really used and not cropped by the scan box');
+  assert.ok(countColor(sheet, isRed) > 0, 'the top-left red block must be there too');
 });
 
-test('e2e: 有黑边的素材 → 高清框在高清流上另量，内容不被切掉', async (t) => {
+test('e2e: letterboxed footage -> the box is measured afresh on the hi-res stream and no content is cut off', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pipe-hd-boxed-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  // 扫描：左右黑柱，内容 320×360，内容靠边处各一个红标记
+  // scan: black pillars left/right, 320x360 content, one red mark near each content edge
   const scan = await makeBoxedVideo(join(dir, 'scan.mp4'), [640, 360], { x: 160, y: 0, w: 320, h: 360 }, [
     { x: 168, y: 20, w: 20, h: 40 }, { x: 452, y: 300, w: 20, h: 40 },
   ]);
-  // 高清：同样比例，但内容 960×1080 居中；标记按同样相对位置放大
+  // hi-res: same ratio but 960x1080 content centered; marks scaled to the same relative positions
   const hd = await makeBoxedVideo(join(dir, 'hd.mp4'), [1920, 1080], { x: 480, y: 0, w: 960, h: 1080 }, [
     { x: 504, y: 60, w: 60, h: 120 }, { x: 1356, y: 900, w: 60, h: 120 },
   ]);
@@ -988,7 +1017,8 @@ test('e2e: 有黑边的素材 → 高清框在高清流上另量，内容不被�
     maxFrames: 2, burn: 'none',
   });
   const sheet = r.sheets[0];
-  // 两侧标记都在 = 高清框没有把内容边缘切掉（套扫描框会只剩左半，右侧标记消失）
+  // both edge marks present = the hi-res box did not clip content edges (reusing the scan box would
+  // leave only the left half; the right mark vanishes)
   assert.ok(countColor(sheet, isRed) >= 2,
-    `两侧红标记都应保留，实得 ${countColor(sheet, isRed)} 个红色像素`);
+    `both red edge marks should survive; got ${countColor(sheet, isRed)} red pixels`);
 });

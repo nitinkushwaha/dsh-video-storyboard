@@ -1,10 +1,12 @@
 /**
- * tools/zoom.js — `video_zoom` 的 execute。
+ * tools/zoom.js - execute for `video_zoom`.
  *
- * 两件事这里必须自己做（不能交给 boardOptions）：
- *   1. `cellId` → 该格的绝对时间区间。查不到就**明确报错并指路**，不悄悄退回一个猜的窗口。
- *   2. 链接模式下先设法拿到高清直链 —— storyboard 那次 `-J` 通常已经记下了，
- *      这里多半是内存命中；实在没有才真的再解析一次（2.4 s）。
+ * Two things must be done here (boardOptions cannot do them):
+ *   1. `cellId` -> the cell's absolute time range. On a miss, **fail loudly with pointers**,
+ *      never silently fall back to some guessed window.
+ *   2. In URL mode, try to obtain the high-res direct link first - the storyboard run's
+ *      `-J` pass usually recorded it, so this is often a memory hit; only when that fails
+ *      do we actually re-resolve (2.4 s).
  */
 
 import { boardOptions } from '../storyboard/board.js';
@@ -20,7 +22,7 @@ export async function execute(ctx, args) {
   const problems = validateZoomArgs(args);
   if (problems.length > 0) throw new Error(`invalid arguments: ${problems.join('; ')}`);
 
-  // cellId → 该格的绝对时间区间（上一次分镜落下的表）。
+  // cellId -> the cell's absolute time range (the table recorded by the last storyboard run).
   let from = args.from;
   let to = args.to;
   if (args.cellId !== undefined && args.cellId !== null) {
@@ -32,30 +34,34 @@ export async function execute(ctx, args) {
     from = hit.from;
     to = hit.to;
   }
-  // zoom 的参数只在一处定义（src/board.js）。这里先拿它的 fetchOptions 去解析直链，
-  // 免得"扫描清晰度/zoom 清晰度"在解析和取帧两处出现两个值。
+  // zoom's arguments are defined in exactly one place (src/board.js). Resolve the direct
+  // link with its fetchOptions first, so "scan resolution / zoom resolution" cannot end up
+  // as two different values across resolution and frame extraction.
   const opts = boardOptions({ ...args, from, to }, { kind: 'zoom' });
   const fetchOptions = opts.fetchOptions;
   let frameSource = null;
   if (isHttpUrl(args.input)) {
     try {
       const resolved = await resolveInput(args.input, fetchOptions);
-      // 两条来源字段名不同（fetch.js 给 uri，resolveDirectUrl 给 url），管线只认 uri。
-      // 统一归一一次；否则"重新解析成功"的直链会被静默丢掉，高清 zoom 退回低清。
+      // The two sources use different field names (fetch.js yields uri, resolveDirectUrl
+      // yields url) while the pipeline only accepts uri. Normalize once here; otherwise a
+      // successfully re-resolved direct link gets silently dropped and high-res zoom falls
+      // back to low quality.
       frameSource = frameSourceFromDirect(
         resolved.frameSource
         ?? await resolveDirectUrl(args.input, { ...fetchOptions, height: fetchOptions.zoomHeight }),
       );
     } catch {
-      /* 直链拿不到就退回本地低清：糊一点，但整次调用不该失败 */
+      /* without a direct link, fall back to local low-res: softer image, but the call
+         must not fail as a whole */
     }
   }
-  // 必须走 shared.js 的 runWithHost()：自己直调 runStoryboard() 就漏掉宿主 speechToText，
-  // 同一个文件会「分镜能转写、放大变 no-key」（2026-11-02 实测）。
+  // Must go through shared.js's runWithHost(): calling runStoryboard() directly here skips
+  // the host speechToText, so the same file could "transcribe fine for the sheet yet hit
+  // no-key when zooming" (observed 2026-11-02).
   const result = await runWithHost(ctx, { ...opts, frameSource });
   return {
     images: await attachSheetImages(ctx, result),
     text: formatForDetail(result, { detail: args.detail ?? 'med' }),
   };
 }
-

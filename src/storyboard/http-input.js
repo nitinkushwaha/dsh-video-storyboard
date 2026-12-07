@@ -1,17 +1,20 @@
 /**
- * http-input.js — 远程取帧/探测要带的 HTTP 参数。
+ * http-input.js — the HTTP parameters remote frame extraction / probing must carry.
  *
- * B 站 CDN 对**空 UA 直接 403**（实测），Referer 也校验；两个都必须放在 `-i` 之前。
- * 本地路径不产生任何额外参数 —— 不能给所有调用都塞 header，那会让 ffmpeg 报未知选项以外的问题。
+ * Bilibili's CDN answers a **missing User-Agent with an immediate 403** (measured), and it
+ * also validates Referer; both must come before `-i`. Local paths produce no extra
+ * parameters — headers must not be pushed onto every call, or ffmpeg starts failing in
+ * ways beyond "unknown option".
  *
- * 单独成模块（无依赖）是为了让 `probe.js` 和 `sheet.js` 都能用，而两者不必互相导入：
- * 探测（ffprobe / cropdetect）和取帧（ffmpeg）需要**同一组**头，复制一份迟早会漂。
+ * A standalone module (no dependencies) exists so both `probe.js` and `sheet.js` can use it
+ * without importing each other: probing (ffprobe / cropdetect) and frame extraction
+ * (ffmpeg) need **the same** headers, and a copied set drifts sooner or later.
  */
 
 /**
- * @param {string} input 输入路径或 URL（只有 http(s) 才产生参数）
+ * @param {string} input Input path or URL (only http(s) produces arguments)
  * @param {{userAgent?:string, referer?:string}|null} http
- * @returns {string[]} 可直接展开进 argv 的参数数组
+ * @returns {string[]} Argument array ready to spread into argv
  */
 export function httpInputArgs(input, http) {
   if (!http || !/^https?:\/\//i.test(String(input))) return [];

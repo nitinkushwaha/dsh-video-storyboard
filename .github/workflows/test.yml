@@ -8,9 +8,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15          # apt 偶尔卡住，别让它挂 6 小时；重试要留出预算
+    timeout-minutes: 15          # apt stalls occasionally; don't let it hang for 6 hours — retries need budget
     strategy:
-      fail-fast: false      # 一个版本挂了不要取消另一个，否则看不到全貌
+      fail-fast: false      # one version failing must not cancel the other, otherwise you never see the full picture
       matrix:
         node: [20, 22]
     steps:
@@ -21,10 +21,10 @@ jobs:
           node-version: ${{ matrix.node }}
 
       - name: install ffmpeg
-        # --no-install-recommends 少装几十个可选的依赖，apt 快得多；也少一个卡住的点。
-        # 2026-11-05 node20 那次挂在"下 62.8MB 的包"上：一次给 180s 不够，整步 exit 124，
-        # 而 node22 同一份代码是绿的。所以改成**短超时多次重试** —— apt 会把下了一半的
-        # .deb 留在 /var/cache/apt/archives，第二次接着下，比一次给足十分钟更容易过。
+        # --no-install-recommends skips dozens of optional dependencies, making apt much faster; also one fewer stall point.
+        # On 2026-11-05 the node20 job hung on "downloading a 62.8MB package": 180s in one shot wasn't enough, the step exited 124,
+        # while node22 stayed green on the same code. So this was switched to **short timeouts, multiple retries** — apt keeps
+        # half-downloaded .debs in /var/cache/apt/archives and resumes on the next try, which passes more easily than one long window.
         run: |
           if command -v ffmpeg >/dev/null 2>&1; then
             ffmpeg -version | head -1
@@ -36,7 +36,7 @@ jobs:
             if sudo timeout 150s apt-get install -y --no-install-recommends ffmpeg; then
               break
             fi
-            echo "::warning::apt-get install 第 $i 次没在 150s 内装完（已下的包会复用），重试"
+            echo "::warning::apt-get install attempt $i did not finish within 150s (already-downloaded packages are reused), retrying"
           done
           ffmpeg -version | head -1
 

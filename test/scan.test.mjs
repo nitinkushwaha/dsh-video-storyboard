@@ -12,7 +12,7 @@ const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
 
 /* ---------------------------------------------------------------- RGB → HSV */
 
-test('rgbToHsv: 六个纯色的色相（0-255 刻度）', () => {
+test('rgbToHsv: hue of the six pure colors (0-255 scale)', () => {
   const cases = [
     [[255, 0, 0], 0],
     [[255, 255, 0], 42.5],
@@ -23,13 +23,13 @@ test('rgbToHsv: 六个纯色的色相（0-255 刻度）', () => {
   ];
   for (const [[r, g, b], hue] of cases) {
     const [h, s, v] = rgbToHsv(r, g, b);
-    assert.ok(near(h, hue, 1e-4), `rgb(${r},${g},${b}) hue=${h} 期望 ${hue}`);
-    assert.ok(near(s, 255, 1e-4), '纯色饱和度应为 255');
-    assert.ok(near(v, 255, 1e-4), '纯色明度应为 255');
+    assert.ok(near(h, hue, 1e-4), `rgb(${r},${g},${b}) hue=${h} expected ${hue}`);
+    assert.ok(near(s, 255, 1e-4), 'pure color saturation should be 255');
+    assert.ok(near(v, 255, 1e-4), 'pure color value should be 255');
   }
 });
 
-test('rgbToHsv: 灰阶没有色相与饱和度', () => {
+test('rgbToHsv: grayscale has no hue or saturation', () => {
   for (const g of [0, 64, 128, 255]) {
     const [h, s, v] = rgbToHsv(g, g, g);
     assert.equal(h, 0);
@@ -38,135 +38,136 @@ test('rgbToHsv: 灰阶没有色相与饱和度', () => {
   }
 });
 
-/* ---------------------------------------------------------------- 打分 */
+/* ---------------------------------------------------------------- scoring */
 
-test('scorePair: 同帧为 0', () => {
+test('scorePair: identical frames score 0', () => {
   const f = frameToHsv(new Uint8Array(SCAN_W * 4 * 3).fill(128));
   assert.equal(scorePair(f, f), 0);
 });
 
-test('scorePair: 黑→白只差明度 → 255/3', () => {
+test('scorePair: black→white differs only in value → 255/3', () => {
   const black = frameToHsv(new Uint8Array(12 * 3));
   const white = frameToHsv(new Uint8Array(12 * 3).fill(255));
   assert.ok(near(scorePair(black, white), 255 / 3, 1e-4));
 });
 
-test('scorePair: 红→绿只差色相 85 → 85/3', () => {
+test('scorePair: red→green differs only in hue by 85 → 85/3', () => {
   const px = (r, g, b) => new Uint8Array([r, g, b, r, g, b]);
   assert.ok(near(scorePair(frameToHsv(px(255, 0, 0)), frameToHsv(px(0, 255, 0))), 85 / 3, 1e-4));
 });
 
-test('scorePair: 色相跨 0° 时按环形算（红色→品红不该算成巨变）', () => {
-  // 0° 与 359°（255 刻度里是 0 与 254）只差 1，不该被当成差 254
+test('scorePair: hue wrap around 0° is measured circularly (red→magenta must not read as a huge change)', () => {
+  // 0° vs 359° (0 vs 254 on the 255 scale) differ by only 1 — must not be treated as a gap of 254
   const one = (r, g, b) => frameToHsv(new Uint8Array([r, g, b]));
   const red = one(255, 0, 0);
-  const wrap = scorePair(red, one(255, 0, 6));       // 极靠近 0° 的另一侧
-  const across = scorePair(red, one(0, 0, 255));     // 240°，真实的远距离
-  assert.ok(wrap < 2, `跨 0° 的分数应该很小，实得 ${wrap}`);
-  // 红(0°) → 蓝(240°)：环形最短路径是 120°，折算 85/255 → 85/3 ≈ 28.3
-  assert.ok(across > 20, `真正的远色相应该明显更大，实得 ${across}`);
+  const wrap = scorePair(red, one(255, 0, 6));       // just past 0° on the other side
+  const across = scorePair(red, one(0, 0, 255));     // 240°, a genuinely distant hue
+  assert.ok(wrap < 2, `wrap-around score should be small, got ${wrap}`);
+  // red(0°) → blue(240°): circular shortest path is 120°, which maps to 85/255 → 85/3 ≈ 28.3
+  assert.ok(across > 20, `a genuinely distant hue should score clearly higher, got ${across}`);
 });
 
-test('scorePair: 近灰像素的色相噪声不该算成切点', () => {
-  // 肉眼完全一样的两帧：色相被编码噪声甩到色环两端，但两者饱和度几乎为 0
+test('scorePair: hue noise on near-gray pixels must not read as a cut', () => {
+  // two frames that look identical to the eye: encoding noise flings the hue to opposite
+  // ends of the color wheel, but saturation is nearly 0 in both
   const one = (r, g, b) => frameToHsv(new Uint8Array([r, g, b]));
   const s1 = scorePair(one(128, 128, 127), one(128, 127, 128));
-  assert.ok(s1 < 1, `近灰的变化应接近 0，实得 ${s1.toFixed(2)}`);
+  assert.ok(s1 < 1, `near-gray change should be close to 0, got ${s1.toFixed(2)}`);
 });
 
-test('scorePair: 高饱和度的色相变化仍然要算', () => {
+test('scorePair: hue changes on saturated colors still count', () => {
   const one = (r, g, b) => frameToHsv(new Uint8Array([r, g, b]));
   const s1 = scorePair(one(255, 0, 0), one(0, 255, 0));
-  assert.ok(s1 > 20, `饱和色的换色必须还能抓到，实得 ${s1.toFixed(2)}`);
+  assert.ok(s1 > 20, `color swaps on saturated colors must stay detectable, got ${s1.toFixed(2)}`);
 });
 
-test('scorePair: 同亮度换色是 ffmpeg 的死角，本实现能抓住', () => {
-  // teal(15,118,110) → green(21,128,61)：实测亮度差 0.8%，色相差 24/255
+test('scorePair: equal-luma color swap is an ffmpeg blind spot — this implementation catches it', () => {
+  // teal(15,118,110) → green(21,128,61): measured luma diff 0.8%, hue diff 24/255
   const a = frameToHsv(new Uint8Array([15, 118, 110]));
   const b = frameToHsv(new Uint8Array([21, 128, 61]));
   const s = scorePair(a, b);
   const lumA = 0.299 * 15 + 0.587 * 118 + 0.114 * 110;
   const lumB = 0.299 * 21 + 0.587 * 128 + 0.114 * 61;
-  assert.ok(Math.abs(lumA - lumB) / 255 < 0.02, '两色亮度几乎相同');
-  assert.ok(s > 10, `HSV 分数应显著大于亮度差：${s.toFixed(1)}`);
+  assert.ok(Math.abs(lumA - lumB) / 255 < 0.02, 'the two colors have almost identical luma');
+  assert.ok(s > 10, `HSV score should be well above the luma diff: ${s.toFixed(1)}`);
 });
 
-test('scorePair: 长度不一致抛错', () => {
+test('scorePair: mismatched lengths throw', () => {
   assert.throws(() => scorePair(new Float32Array(3), new Float32Array(6)), RangeError);
 });
 
-/* ---------------------------------------------------------------- 切点抑制 */
+/* ---------------------------------------------------------------- cut suppression */
 
-test('suppressClose: 保留窗口内分数更高的那个', () => {
+test('suppressClose: keeps the higher-scoring cut inside the window', () => {
   const cuts = [{ t: 1.0, score: 30 }, { t: 1.1, score: 50 }, { t: 2.0, score: 20 }];
   const out = suppressClose(cuts, 0.35);
   assert.deepEqual(out.map((c) => c.t), [1.1, 2.0]);
 });
 
-test('suppressClose: 间隔足够时全部保留（且按时间排序）', () => {
+test('suppressClose: keeps everything when gaps are wide enough (and sorts by time)', () => {
   const out = suppressClose([{ t: 2, score: 30 }, { t: 1, score: 40 }], 0.35);
   assert.deepEqual(out.map((c) => c.t), [1, 2]);
 });
 
-test('默认阈值落在"能抓住同亮度换色"的区间', () => {
-  assert.ok(DEFAULT_THRESHOLD >= 12 && DEFAULT_THRESHOLD <= 20, `实得 ${DEFAULT_THRESHOLD}`);
+test('default threshold lands in the range that catches equal-luma color swaps', () => {
+  assert.ok(DEFAULT_THRESHOLD >= 12 && DEFAULT_THRESHOLD <= 20, `got ${DEFAULT_THRESHOLD}`);
 });
 
-/* ---------------------------------------------------------------- 自适应阈值 */
+/* ---------------------------------------------------------------- adaptive threshold */
 
-test('autoThreshold: 静止素材（分数全在 3 以下）被 floor 兜住', () => {
+test('autoThreshold: static footage (all scores below 3) is caught by the floor', () => {
   const scores = Array.from({ length: 1000 }, () => Math.random() * 2.5);
   assert.equal(autoThreshold(scores, { duration: 251 }), 12);
 });
 
-test('autoThreshold: 目标速率约等于 1 个切点 / 1.5s', () => {
+test('autoThreshold: target rate is roughly 1 cut per 1.5s', () => {
   const scores = Array.from({ length: 3000 }, () => Math.random() * 100);
-  const th = autoThreshold(scores, { duration: 300 });     // 目标 200 个
+  const th = autoThreshold(scores, { duration: 300 });     // target 200 cuts
   const above = scores.filter((v) => v >= th).length;
-  assert.ok(Math.abs(above - 200) < 60, `实得 ${above} 个，期望≈200`);
+  assert.ok(Math.abs(above - 200) < 60, `got ${above}, expected ≈200`);
 });
 
-test('autoThreshold: 同样分布，时长越长阈值越高（速率法自洽）', () => {
-  const scores = Array.from({ length: 1000 }, (_, i) => i / 10);   // 0..100 均匀
+test('autoThreshold: same distribution, longer duration raises the threshold (rate method is self-consistent)', () => {
+  const scores = Array.from({ length: 1000 }, (_, i) => i / 10);   // uniform 0..100
   const short = autoThreshold(scores, { duration: 40 });
   const long = autoThreshold(scores, { duration: 400 });
-  assert.ok(short > long, `short=${short} 应大于 long=${long}`);
+  assert.ok(short > long, `short=${short} should exceed long=${long}`);
 });
 
-test('autoThreshold: 快剪素材不会被推到切点带里（3×p95 的死因）', () => {
-  // 复刻概念 PV：p90=26、p95=43、p99=85，大量帧本身就是切点
+test('autoThreshold: fast-cut footage is not pushed out of the cut band (why 3×p95 died)', () => {
+  // replicates the concept PV: p90=26, p95=43, p99=85 — many frames are themselves cuts
   const scores = [];
   for (let i = 0; i < 2160; i++) scores.push(Math.random() * 26);
   for (let i = 0; i < 216; i++) scores.push(26 + Math.random() * 60);
   for (let i = 0; i < 100; i++) scores.push(85 + Math.random() * 40);
   const th = autoThreshold(scores, { duration: 90 });
   const cuts = scores.filter((v) => v >= th).length;
-  assert.ok(cuts >= 20, `90s 快剪素材至少该有 20 个切点，实得 ${cuts}（th=${th}）`);
-  // 关键：倍数法（3×p95=129）会给出 0 个切点，速率法必须给出一批
-  assert.ok(cuts <= 200, `也不该泛滥，实得 ${cuts}`);
+  assert.ok(cuts >= 20, `90s of fast-cut footage should yield at least 20 cuts, got ${cuts} (th=${th})`);
+  // key: the multiple method (3×p95=129) would give 0 cuts; the rate method must deliver a batch
+  assert.ok(cuts <= 200, `but it must not flood either, got ${cuts}`);
 });
 
-test('autoThreshold: 目标数上限为帧数的 25%', () => {
+test('autoThreshold: target count caps at 25% of frames', () => {
   const scores = Array.from({ length: 1000 }, () => Math.random() * 100);
-  const th = autoThreshold(scores, { duration: 1e6 });   // 时长极长 → 目标被 25% 上限截住
+  const th = autoThreshold(scores, { duration: 1e6 });   // extremely long duration → target clamped by the 25% cap
   const above = scores.filter((v) => v >= th).length;
-  assert.ok(above >= 200 && above <= 320, `实得 ${above}`);
+  assert.ok(above >= 200 && above <= 320, `got ${above}`);
 });
 
-test('autoThreshold: 短片自动收紧粒度（5s 的片子不该只给 3 个名额）', () => {
+test('autoThreshold: short clips tighten granularity automatically (a 5s clip must not get just 3 slots)', () => {
   const scores = Array.from({ length: 124 }, () => 0);
   [28.67, 29, 42.78, 57].forEach((v, i) => { scores[120 + i] = v; });
   const th = autoThreshold(scores, { duration: 5 });
-  assert.ok(th <= 28, `阈值 ${th} 会把 28.67 的切点砍掉`);
+  assert.ok(th <= 28, `threshold ${th} would cut off the 28.67 spike`);
   assert.equal(scores.filter((v) => v >= th).length, 4);
 });
 
-test('autoThreshold: 空输入不炸', () => {
+test('autoThreshold: empty input does not explode', () => {
   assert.equal(autoThreshold([]), 12);
   assert.equal(autoThreshold(undefined), 12);
 });
 
-test('scanSummary: 分位数正确且升序', () => {
+test('scanSummary: quantiles are correct and ascending', () => {
   const scores = Array.from({ length: 100 }, (_, i) => i);
   const s = scanSummary(scores);
   assert.equal(s.p50, 50);
@@ -175,160 +176,164 @@ test('scanSummary: 分位数正确且升序', () => {
   assert.deepEqual(scanSummary([]), { p50: 0, p90: 0, p95: 0, p99: 0, max: 0, frames: 0 });
 });
 
-test('assessDegraded: 运镜被切碎时标成 motion', () => {
-  // 30 秒 100 刀（中位 0.3s）+ 40% 帧超阈值 → 典型的匀速运镜被逐帧切
+test('assessDegraded: flags motion when camera movement is chopped into pieces', () => {
+  // 100 cuts in 30s (median 0.3s) + 40% of frames above threshold → a typical steady
+  // camera move chopped frame by frame
   assert.equal(assessDegraded({ span: 30, cuts: 100, hotRatio: 0.4 }), 'motion');
 });
 
-test('assessDegraded: 正常剪辑不标', () => {
-  assert.equal(assessDegraded({ span: 30, cuts: 15, hotRatio: 0.4 }), null);   // 中位 2s
-  assert.equal(assessDegraded({ span: 30, cuts: 100, hotRatio: 0.1 }), null);  // 高分帧很少
+test('assessDegraded: normal editing is not flagged', () => {
+  assert.equal(assessDegraded({ span: 30, cuts: 15, hotRatio: 0.4 }), null);   // median 2s
+  assert.equal(assessDegraded({ span: 30, cuts: 100, hotRatio: 0.1 }), null);  // few high-scoring frames
   assert.equal(assessDegraded({ span: 0, cuts: 5, hotRatio: 0.9 }), null);
   assert.equal(assessDegraded({ span: 30, cuts: 0, hotRatio: 0.9 }), null);
 });
 
-test('quantile: 取低分位用于"这片就是很快"的阈值', () => {
+test('quantile: low quantile backs the "this footage is just fast" threshold', () => {
   const scores = [3, 26, 30, 36, 39, 39, 50, 52, 55, 57, 60, 61, 62, 63, 77, 78, 89];
   assert.equal(quantile(scores, 0.10), 26);
   assert.equal(quantile(scores, 0.50), 55);
   assert.equal(quantile([], 0.1), 0);
 });
 
-test('decideCuts: 同一份逐帧分数可以用不同间隔重判（细判不需要重读视频）', () => {
-  // 每两帧一刀（25fps 下 0.04s 一个镜头），分数 70，「不动」的帧是 5
+test('decideCuts: the same per-frame scores can be re-judged at different gaps (fine pass needs no video re-read)', () => {
+  // a cut every other frame (0.04s shots at 25fps), score 70; "still" frames are 5
   const stats = Array.from({ length: 50 }, (_, i) => ({ t: i / 25, score: i % 2 ? 70 : 5 }));
-  // 关掉自适应半径：这条测的是 minGap 这个旋钮本身有没有用
+  // adaptive radius off: this tests whether the minGap knob itself does anything
   const coarse = decideCuts(stats, { threshold: 'auto-low', minGap: 0.35, duration: 2, adaptiveGap: false });
   const fine = decideCuts(stats, { threshold: 'auto-low', minGap: 1.02 / 25, duration: 2, adaptiveGap: false });
-  assert.ok(coarse.cuts.length <= 5, `粗间隔应该把密刀并掉，实得 ${coarse.cuts.length}`);
-  assert.ok(fine.cuts.length >= 20, `一帧间隔应数出几乎每一刀，实得 ${fine.cuts.length}`);
+  assert.ok(coarse.cuts.length <= 5, `the coarse gap should merge dense cuts, got ${coarse.cuts.length}`);
+  assert.ok(fine.cuts.length >= 20, `a one-frame gap should count nearly every cut, got ${fine.cuts.length}`);
 });
 
-test('decideCuts: 自适应半径 —— 0.32s 的快剪不再被"隔一刀留一刀"', () => {
-  // 复刻实测：12 镜 / 每镜 8 帧 / 25fps，切点处 20 分，镜头内 3 分
+test('decideCuts: adaptive radius — 0.32s fast cutting no longer keeps only every other cut', () => {
+  // replicates the measured case: 12 shots / 8 frames each / 25fps, 20 at cut points, 3 within a shot
   const stats = [];
   for (let i = 0; i < 96; i++) stats.push({ t: i / 25, score: i % 8 === 0 && i > 0 ? 20 : 3 });
   const auto = decideCuts(stats, { threshold: 12, minGap: 0.35, duration: 3.84 });
   const fixed = decideCuts(stats, { threshold: 12, minGap: 0.35, duration: 3.84, adaptiveGap: false });
-  assert.ok(fixed.cuts.length <= 6, `固定半径下本来就只能数出一半，实得 ${fixed.cuts.length}`);
-  assert.ok(auto.cuts.length >= 11, `自适应半径应该把 11 刀全数出来，实得 ${auto.cuts.length}`);
-  // 位置也要对：不能只多报，还得报在真切点上
+  assert.ok(fixed.cuts.length <= 6, `a fixed radius can only ever count half of them, got ${fixed.cuts.length}`);
+  assert.ok(auto.cuts.length >= 11, `the adaptive radius should count all 11 cuts, got ${auto.cuts.length}`);
+  // positions must be right too: not just more reports — they must sit on real cuts
   const drift = auto.cuts.filter((c) => Math.abs(c.t * 25 % 8) > 1.5 && Math.abs((c.t * 25) % 8) < 6.5);
-  assert.equal(drift.length, 0, `不该有偏离切点的刀：${drift.map((c) => c.t.toFixed(2)).join(',')}`);
+  assert.equal(drift.length, 0, `no cut may drift off a real cut point: ${drift.map((c) => c.t.toFixed(2)).join(',')}`);
 });
 
-test('decideCuts: 一帧之内的两帧同属一刀（不能算成两个切点）', () => {
-  // 硬切常常横跨两帧：第 40、41 帧都在阈值之上
+test('decideCuts: a hard cut spanning two frames counts once (not as two cuts)', () => {
+  // hard cuts often span two frames: frames 40 and 41 are both above threshold
   const stats = Array.from({ length: 100 }, (_, i) => ({
     t: i / 25, score: i === 40 || i === 41 ? 60 : 2,
   }));
   const r = decideCuts(stats, { threshold: 12, minGap: 0.35, duration: 4 });
-  assert.equal(r.cuts.length, 1, `同一刀横跨两帧应只报一个，实得 ${r.cuts.length}`);
+  assert.equal(r.cuts.length, 1, `one cut spanning two frames should be reported once, got ${r.cuts.length}`);
   assert.equal(r.cuts[0].score, 60);
 });
 
-test('decideCuts: auto-low 用本段自己的低分位，不会被全片平均带偏', () => {
+test('decideCuts: auto-low uses the low quantile of the segment itself, not the film-wide average', () => {
   const flat = Array.from({ length: 40 }, (_, i) => ({ t: i / 25, score: 30 }));
   const r = decideCuts(flat, { threshold: 'auto-low', minGap: 1.02 / 25, duration: 1.6 });
-  // 全段同分：阈值取到同分本身，严格大于挡掉整簇 —— 不该报出一堆假刀
-  assert.ok(r.cuts.length <= 1, `同分帧不该整簇进来，实得 ${r.cuts.length}`);
+  // uniform scores across the segment: the threshold lands on that very score, and strict
+  // greater-than filters out the whole cluster — no pile of fake cuts
+  assert.ok(r.cuts.length <= 1, `equal-score frames must not enter as a whole cluster, got ${r.cuts.length}`);
 });
 
-/* ---------------------------------------------------------------- 相对基线找切 */
+/* ---------------------------------------------------------------- relative-baseline cut detection */
 
-test('spikeCuts: PPT 型（基线接近 0，小改动也要抓到）', () => {
-  // 平时 0.3，第 50 帧出现一个 6 分的改动 —— 固定阈值 15 会漏掉，相对基线是 20 倍
+test('spikeCuts: PPT-style material (baseline near 0, small changes must still be caught)', () => {
+  // baseline 0.3, a 6-point change at frame 50 — fixed threshold 15 would miss it;
+  // relative to the baseline that is 20×
   const stats = Array.from({ length: 100 }, (_, i) => ({ t: i / 12, score: i === 50 ? 6 : 0.3 }));
   const cuts = spikeCuts(stats, { k: 3, minAbs: 1 });
   assert.equal(cuts.length, 1);
   assert.equal(cuts[0].t, 50 / 12);
-  assert.ok(cuts[0].ratio >= 10, `相对基线倍数应很大，实得 ${cuts[0].ratio}`);
+  assert.ok(cuts[0].ratio >= 10, `the ratio over baseline should be large, got ${cuts[0].ratio}`);
 });
 
-test('spikeCuts: 匀速运镜（基线高但平稳）不该报刀', () => {
+test('spikeCuts: steady camera movement (high but flat baseline) must not report cuts', () => {
   const stats = Array.from({ length: 100 }, (_, i) => ({ t: i / 12, score: 20 + (i % 3) * 0.4 }));
   assert.equal(spikeCuts(stats, { k: 3, minAbs: 6 }).length, 0);
 });
 
-test('spikeCuts: 运镜里插一刀仍然能挑出来', () => {
+test('spikeCuts: a cut inserted into camera movement is still picked out', () => {
   const stats = Array.from({ length: 100 }, (_, i) => ({ t: i / 12, score: i === 40 ? 70 : 20 }));
   const cuts = spikeCuts(stats, { k: 3, minAbs: 6 });
   assert.equal(cuts.length, 1);
   assert.equal(cuts[0].t, 40 / 12);
 });
 
-/* ---------------------------------------------------------------- 分数归一（暗场 / 黑边） */
+/* ---------------------------------------------------------------- score normalization (dark scenes / letterbox bars) */
 
-test('normalizeScores: 亮画面一个字节都不动（老口径、老阈值全保留）', () => {
+test('normalizeScores: bright frames are not touched at all (legacy scoring and thresholds fully preserved)', () => {
   const stats = [{ t: 1, score: 25 }, { t: 2, score: 12.2 }];
-  const means = [0, 200, 224];        // stats[i] 对应 means[i+1]
+  const means = [0, 200, 224];        // stats[i] pairs with means[i+1]
   assert.deepEqual(normalizeScores(stats, means), stats);
 });
 
-test('normalizeScores: 暗场按 3 倍放大（上限），一次真剪辑才够得着门槛 12', () => {
-  // 实测暗场：V 均值 42、每刀 3.9–5.6 分 —— 常数门槛 12 全漏
+test('normalizeScores: dark scenes are scaled ×3 (the cap) so a real cut can reach the gate of 12', () => {
+  // measured dark scene: V mean 42, each cut scoring 3.9–5.6 — a constant gate of 12 misses them all
   const stats = [{ t: 1, score: 5 }, { t: 2, score: 5.6 }];
   const out = normalizeScores(stats, [0, 42, 42]);
-  assert.ok(out[0].score > 12, `5 分 ×3 应该过门槛，实得 ${out[0].score}`);
-  assert.equal(out[0].gain, 3, '增益封顶 3 倍，不能无限放大噪声');
+  assert.ok(out[0].score > 12, `5 ×3 should clear the gate, got ${out[0].score}`);
+  assert.equal(out[0].gain, 3, 'gain is capped at 3×; noise must not be amplified without bound');
   assert.equal(out[1].score, 16.800000000000004 > 0 ? out[1].score : 0);
 });
 
-test('normalizeScores: 黑边按占比除回来（2.39:1 遮幅 ≈ 25%）', () => {
-  // 黑边上的差恒为 0，等于把真变化按 0.744 打折
+test('normalizeScores: letterbox bars are divided back out (2.39:1 scope ≈ 25%)', () => {
+  // differences on the bars are always 0, which discounts real changes by 0.744
   const out = normalizeScores([{ t: 1, score: 11.8 }], [0, 169], { barFrac: 0.256 });
-  assert.ok(Math.abs(out[0].score - 11.8 / 0.744) < 0.01, `实得 ${out[0].score}`);
+  assert.ok(Math.abs(out[0].score - 11.8 / 0.744) < 0.01, `got ${out[0].score}`);
 });
 
-test('normalizeScores: 没有亮度序列时保持原样（不猜）', () => {
+test('normalizeScores: stays as-is when the luma series is missing (no guessing)', () => {
   const stats = [{ t: 1, score: 5 }];
   assert.deepEqual(normalizeScores(stats, undefined), stats);
 });
 
-test('barFraction: 上下各 12% 黑边 → 0.24', () => {
+test('barFraction: 12% bars top and bottom → 0.24', () => {
   const h = 36;
   const rowV = Array.from({ length: h }, (_, y) => (y < 4 || y >= 32 ? 0 : 200));
   const rowVMax = Array.from({ length: h }, (_, y) => (y < 4 || y >= 32 ? 0 : 240));
   assert.equal(barFraction({ rowV, rowVMax, frames: 100 }), +(8 / h).toFixed(3));
 });
 
-test('barFraction: 片头黑场不算黑边（后来亮了）', () => {
-  // fadeclips：前 2 秒全黑，但同一窗里后来亮了 → 累计均值和峰值都会上去
+test('barFraction: a black opening does not count as bars (it brightens later)', () => {
+  // fadeclips: fully black for the first 2s but brightens later in the same window →
+  // both the running mean and the peak climb
   const rowV = Array.from({ length: 36 }, () => 120);
   const rowVMax = Array.from({ length: 36 }, () => 244);
   assert.equal(barFraction({ rowV, rowVMax, frames: 200 }), 0);
 });
 
-test('barFraction: 整段全黑（片尾黑场）不做补偿', () => {
+test('barFraction: fully black throughout (end-credits fade) gets no compensation', () => {
   const rowV = Array.from({ length: 36 }, () => 0);
   const rowVMax = Array.from({ length: 36 }, () => 2);
   assert.equal(barFraction({ rowV, rowVMax, frames: 200 }), 0);
 });
 
-/* ---------------------------------------------------------------- 事件聚类 / 自适应半径 */
+/* ---------------------------------------------------------------- event clustering / adaptive radius */
 
-test('cutsFromEvents: 同一刀横跨两帧只算一次', () => {
+test('cutsFromEvents: one cut spanning two frames counts once', () => {
   const above = [{ t: 1.60, score: 40 }, { t: 1.64, score: 55 }, { t: 3.00, score: 30 }];
   const cuts = cutsFromEvents(above, 0.04, { minGap: 0.35 });
   assert.deepEqual(cuts.map((c) => c.t), [1.64, 3.0]);
   assert.equal(cuts[0].score, 55);
 });
 
-test('cutsFromEvents: 0.32s 的快剪不会被成对合并', () => {
-  // 实测 12 镜 0.32s：固定 0.35 窗口只数出 5 刀（隔一刀留一刀）
+test('cutsFromEvents: 0.32s fast cuts are not pair-merged away', () => {
+  // measured: 12 shots of 0.32s — a fixed 0.35 window counts only 5 (keeps every other one)
   const above = Array.from({ length: 11 }, (_, i) => ({ t: 0.32 * (i + 1), score: 20 }));
   const adaptive = cutsFromEvents(above, 0.04, { minGap: 0.35 });
   const fixed = cutsFromEvents(above, 0.04, { minGap: 0.35, adaptive: false });
   assert.equal(adaptive.length, 11);
-  assert.ok(fixed.length <= 6, `固定半径本来就只能数出一半，实得 ${fixed.length}`);
+  assert.ok(fixed.length <= 6, `a fixed radius can only ever count half, got ${fixed.length}`);
 });
 
-test('cutsFromEvents: 正常间隔时 minGap 照旧生效', () => {
+test('cutsFromEvents: minGap still applies at normal spacing', () => {
   const above = [{ t: 1.0, score: 40 }, { t: 1.2, score: 50 }, { t: 4.0, score: 30 }, { t: 4.15, score: 20 }];
   assert.deepEqual(cutsFromEvents(above, 0.04, { minGap: 0.35 }).map((c) => c.t), [1.2, 4.0]);
 });
 
-/* ---------------------------------------------------------------- 渐变转场 */
+/* ---------------------------------------------------------------- gradual transitions */
 
 const lin = (from, to, step, fn) => {
   const out = [];
@@ -336,46 +341,46 @@ const lin = (from, to, step, fn) => {
   return out;
 };
 
-test('detectGradual: 1s 叠化（长时差高、帧差低、前后安静）被找到，位置在转场中心', () => {
+test('detectGradual: a 1s dissolve (high long-lag, low frame diff, quiet before/after) is found at the transition center', () => {
   const frame = lin(0, 9, 0.04, (t) => (t > 2 && t < 3 ? 4 : 2));
   const long = lin(0, 9, 0.04, (t) => (t > 2.1 && t < 3.5 ? 22 : 4));
   const g = detectGradual(long, frame, { threshold: 12, lagSec: 0.4 });
   assert.equal(g.length, 1);
-  assert.ok(Math.abs(g[0].t - 2.5) < 0.25, `转场中心应在 2.5 附近，实得 ${g[0].t}`);
+  assert.ok(Math.abs(g[0].t - 2.5) < 0.25, `transition center should be near 2.5, got ${g[0].t}`);
   assert.equal(g[0].kind, 'gradual');
 });
 
-test('detectGradual: 匀速运镜（前后同样吵）不报', () => {
+test('detectGradual: steady camera movement (equally noisy before/after) is not reported', () => {
   const frame = lin(0, 9, 0.04, (t) => (t > 1 && t < 8 ? 12 : 3));
   const long = lin(0, 9, 0.04, (t) => (t > 1 && t < 8 ? 22 : 4));
   assert.equal(detectGradual(long, frame, { threshold: 12, lagSec: 0.4 }).length, 0);
 });
 
-test('detectGradual: 已经报过的硬切不重复', () => {
+test('detectGradual: an already-reported hard cut is not duplicated', () => {
   const frame = lin(0, 9, 0.04, () => 2);
   const long = lin(0, 9, 0.04, (t) => (t > 2.0 && t < 2.4 ? 25 : 3));
   assert.equal(detectGradual(long, frame, { threshold: 12, lagSec: 0.4, cuts: [2.0] }).length, 0);
 });
 
-test('detectGradual: 单帧尖峰（某一帧抖了一下）不算过渡', () => {
+test('detectGradual: a single-frame spike (one frame glitched) is not a transition', () => {
   const frame = lin(0, 9, 0.04, () => 2);
   const long = lin(0, 9, 0.04, (t) => (Math.abs(t - 3) < 0.02 ? 30 : 3));
   assert.equal(detectGradual(long, frame, { threshold: 12, lagSec: 0.4 }).length, 0);
 });
 
-/* ---------------------------------------------------------------- 速率预算 */
+/* ---------------------------------------------------------------- rate budget */
 
-test('cutBudget: 目标数与间隔', () => {
+test('cutBudget: target count and gap', () => {
   const scores = Array.from({ length: 1000 }, () => 5);
   const b = cutBudget(scores, { duration: 300 });
   assert.equal(b.gap, 1.5);
   assert.equal(b.target, 200);
   assert.equal(b.total, 300);
-  // 短片收紧粒度：5s 的片子不该只给 3 个名额
+  // short clips tighten granularity: a 5s clip must not get just 3 slots
   assert.equal(cutBudget(scores, { duration: 5 }).gap, 0.5);
 });
 
-/* ---------------------------------------------------------------- 伪切点（spread / 持续运动） */
+/* ---------------------------------------------------------------- pseudo-cuts (spread / sustained motion) */
 
 const mkFrame = (w, h, fn) => {
   const f = new Float32Array(w * h * 3);
@@ -389,16 +394,16 @@ const mkFrame = (w, h, fn) => {
 
 
 
-test('decideCuts: 持续在动（甩镜/匀速摇镜）不报刀 —— 前后邻域同样吵', () => {
-  // 30 帧里每帧都在 25–30 分：这不是剪辑，是镜头在甩
+test('decideCuts: sustained motion (whip pans / steady tilts) reports no cuts — neighborhoods equally noisy on both sides', () => {
+  // every frame of the run scores 25–30: this is not editing, the camera is whipping
   const stats = Array.from({ length: 40 }, (_, i) => ({
     t: i / 25, score: i > 4 && i < 34 ? 26 + (i % 3) : 1,
   }));
   const r = decideCuts(stats, { threshold: 18, minGap: 0.35, duration: 1.6 });
-  assert.equal(r.cuts.length, 0, `持续运动不该报刀，实得 ${r.cuts.length}`);
+  assert.equal(r.cuts.length, 0, `sustained motion must not report cuts, got ${r.cuts.length}`);
 });
 
-test('decideCuts: 一抹安静里的孤立跳变照样报刀（护栏不能把真刀也挡了）', () => {
+test('decideCuts: an isolated jump amid quiet still reports a cut (the guardrail must not swallow real cuts too)', () => {
   const stats = Array.from({ length: 60 }, (_, i) => ({
     t: i / 25, score: i === 30 ? 70 : 2,
   }));
@@ -407,7 +412,7 @@ test('decideCuts: 一抹安静里的孤立跳变照样报刀（护栏不能把�
   assert.equal(r.cuts[0].t, 30 / 25);
 });
 
-test('cacheKey: minGap 必须进键（换参数不能命中旧配置的切点）', async () => {
+test('cacheKey: minGap must enter the key (changed parameters must not hit cuts cached under old ones)', async () => {
   const { cacheKey } = await import('../src/storyboard/cache.js');
   const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
@@ -416,13 +421,14 @@ test('cacheKey: minGap 必须进键（换参数不能命中旧配置的切点）
   try {
     const input = join(dir, 'f.mp4');
     await writeFile(input, 'x');
-    // 踩过的坑：键里漏了 minGap，改参数却拿回上一次的 cuts（"阈值调高刀数反而变多"就是这么来的）
+    // a pit hit before: the key omitted minGap, so changed parameters returned the previous
+    // cuts ("raising the threshold somehow increased the cut count" came from this)
     const a = await cacheKey({ input, start: 0, end: 30, threshold: 'auto', minGap: 0.35 });
     const b = await cacheKey({ input, start: 0, end: 30, threshold: 'auto', minGap: 0 });
     const c = await cacheKey({ input, start: 0, end: 30, threshold: 'auto', minGap: 0.35 });
     assert.ok(a && b);
-    assert.notEqual(a, b, 'minGap 不同必须得到不同的缓存键');
-    assert.equal(a, c, '同参数必须稳定');
+    assert.notEqual(a, b, 'different minGap must produce different cache keys');
+    assert.equal(a, c, 'same parameters must be stable');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

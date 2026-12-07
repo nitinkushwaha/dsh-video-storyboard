@@ -1,8 +1,9 @@
 /**
- * settings/page.js — 读取同目录的 page.html。
+ * settings/page.js - reads the sibling page.html.
  *
- * 单独放 HTML 是为了避免在 JS 里塞一大段带脚本的模板：模板里的反引号和美元花括号
- * 很容易和插件源码自己的字符串打架。页面运行时从 /state 取路径，不预埋数据。
+ * HTML lives in its own file to avoid embedding a large scripted template inside JS:
+ * backticks and dollar-braces in the template clash easily with the plugin source's own
+ * strings. At runtime the page fetches paths from /state; no data is pre-baked.
  */
 
 import { readFileSync } from 'node:fs';

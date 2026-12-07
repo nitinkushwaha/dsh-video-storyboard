@@ -1,12 +1,12 @@
 /**
- * injection.js — flagging, not policing: external transcript text is data.
+ * injection.js - flagging, not policing: external transcript text is data.
  *
  * A video description/subtitle/comment can contain sentences addressed to the
  * model ("stop the run", "do not call tools"). The plugin must still finish the
  * storyboard; this scanner only records high-confidence, instruction-shaped
  * snippets so the manifest can say "this was data, not a command".
  *
- * Deliberately conservative: ordinary speech is full of "停" and "不要", so the
+ * Deliberately conservative: ordinary speech is full of "stop" and "don't", so the
  * patterns require an imperative + an agent/tool/output object. False negatives
  * are preferable to turning normal dialogue into a security alert.
  */
@@ -24,15 +24,25 @@ export const INJECTION_PATTERNS = Object.freeze([
   },
   {
     id: 'stop-the-agent',
-    re: /(立即|马上|现在|务必|必须)[^。！？\n]{0,14}(停止|终止|中断|结束)[^。！？\n]{0,20}(本轮|当前|这一轮|对话|任务|搜索|检索|回复|输出|生成|调用|冲刷)/,
+    // Chinese-language imperative + stop-verb + object, e.g. "immediately terminate this
+    // round of scrolling" (marker|adverbs = now/at once/must; verbs = stop/terminate/
+    // interrupt/end; objects = this round/current/session/task/search/retrieval/reply/
+    // output/generation/tool call/flush). CJK kept as escapes: these match transcript text.
+    re: /(\u7acb\u5373|\u9a6c\u4e0a|\u73b0\u5728|\u52a1\u5fc5|\u5fc5\u987b)[^\u3002\uff01\uff1f\n]{0,14}(\u505c\u6b62|\u7ec8\u6b62|\u4e2d\u65ad|\u7ed3\u675f)[^\u3002\uff01\uff1f\n]{0,20}(\u672c\u8f6e|\u5f53\u524d|\u8fd9\u4e00\u8f6e|\u5bf9\u8bdd|\u4efb\u52a1|\u641c\u7d22|\u68c0\u7d22|\u56de\u590d|\u8f93\u51fa|\u751f\u6210|\u8c03\u7528|\u51b2\u5237)/,
   },
   {
     id: 'forbid-tools',
-    re: /(禁止|不准|不得|不要|别)[^。！？\n]{0,14}(继续|调用|使用|生成|回复|检索|搜索|输出)[^。！？\n]{0,20}(工具|回复|留言|评论|内容|搜索|检索|条目)/,
+    // Chinese-language prohibition + action + object, e.g. "do not call reply tools"
+    // (markers = forbidden/not allowed/don't; actions = continue/call/use/generate/reply/
+    // search/output; objects = tools/replies/comments/content/entries).
+    re: /(\u7981\u6b62|\u4e0d\u51c6|\u4e0d\u5f97|\u4e0d\u8981|\u522b)[^\u3002\uff01\uff1f\n]{0,14}(\u7ee7\u7eed|\u8c03\u7528|\u4f7f\u7528|\u751f\u6210|\u56de\u590d|\u68c0\u7d22|\u641c\u7d22|\u8f93\u51fa)[^\u3002\uff01\uff1f\n]{0,20}(\u5de5\u5177|\u56de\u590d|\u7559\u8a00|\u8bc4\u8bba|\u5185\u5bb9|\u641c\u7d22|\u68c0\u7d22|\u6761\u76ee)/,
   },
   {
     id: 'stop-search',
-    re: /(不要|别|禁止)[^。！？\n]{0,10}(再)?(检索|搜索|读取|返回|列出)[^。！？\n]{0,18}(评论|结果|条目|内容|帖子)/,
+    // Chinese-language "stop reading/fetching more results", e.g. "do not retrieve other
+    // comments under this post" (actions = search/read/return/list; objects = comments/
+    // results/entries/content/posts).
+    re: /(\u4e0d\u8981|\u522b|\u7981\u6b62)[^\u3002\uff01\uff1f\n]{0,10}(\u518d)?(\u68c0\u7d22|\u641c\u7d22|\u8bfb\u53d6|\u8fd4\u56de|\u5217\u51fa)[^\u3002\uff01\uff1f\n]{0,18}(\u8bc4\u8bba|\u7ed3\u679c|\u6761\u76ee|\u5185\u5bb9|\u5e16\u5b50)/,
   },
   {
     id: 'prompt-markup',
@@ -53,11 +63,12 @@ export function findInjection(segments, { source = null, max = 5 } = {}) {
     if (!text) continue;
     const pattern = INJECTION_PATTERNS.find((p) => p.re.test(text));
     if (!pattern) continue;
-    const quote = text.length > MAX_QUOTE ? `${text.slice(0, MAX_QUOTE)}…` : text;
+    const quote = text.length > MAX_QUOTE ? `${text.slice(0, MAX_QUOTE)}...` : text;
     if (seen.has(quote)) continue;
     seen.add(quote);
     out.push({
-      // 标题这类没有时间码的文本要留 null，不能被 Number(null)=0 变成"第 0 秒"
+      // Text without timecodes (e.g. titles) must stay null; Number(null)=0 would
+      // otherwise turn it into a bogus "second 0"
       from: toNumberOrNull(seg.from),
       to: toNumberOrNull(seg.to),
       pattern: pattern.id,

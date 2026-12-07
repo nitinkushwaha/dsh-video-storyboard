@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>视频分镜 · 设置</title>
+<title>Video Storyboard - Settings</title>
 <style>
 :root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--text:#1c1f24;--muted:#68707d;--line:#dfe3e9;--accent:#2563eb;--ok:#12805c;--bad:#b42318;--code:#f0f2f5}
 @media(prefers-color-scheme:dark){:root{--bg:#111418;--card:#191d23;--text:#e8eaed;--muted:#9aa3af;--line:#2b313a;--accent:#7aa2ff;--ok:#5bd6a8;--bad:#ff8b82;--code:#0e1115}}
@@ -33,122 +33,148 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
 </style>
 </head>
 <body><main>
-<h1>视频分镜 · 设置</h1>
-<p>本页只写本机 JSON，密钥不会回显；保存后工具下一次调用即生效（ASR 配置按 mtime 热读）。</p>
+<h1>Video Storyboard - Settings</h1>
+<p>This page writes local JSON only, and secrets are never echoed back; saved values take
+effect on the next tool call (ASR config is hot-reloaded by mtime).</p>
 
 <div class="card">
-  <h2>台词与 ASR</h2>
+  <h2>Transcript &amp; ASR</h2>
   <div class="grid">
-    <label class="field">转写模式
-      <select id="asrMode"><option value="auto">自动（推荐）</option><option value="off">关闭自动转写</option></select>
-      <span class="hint">关闭后只读内嵌字幕；不会为了转写去下载音频。</span>
+    <label class="field">Transcription mode
+      <select id="asrMode"><option value="auto">Auto (recommended)</option><option value="off">Disable auto transcription</option></select>
+      <span class="hint">When off, only embedded subtitles are read; audio is never downloaded
+      just for transcription.</span>
     </label>
     <label class="field">Base URL
       <input id="baseUrl" type="text" placeholder="http://127.0.0.1:8000/v1">
-      <span class="hint">OpenAI 兼容的 /audio/transcriptions 端点；留空用内置默认。</span>
+      <span class="hint">OpenAI-compatible /audio/transcriptions endpoint; leave empty for the
+      built-in default.</span>
     </label>
-    <label class="field">模型
+    <label class="field">Model
       <input id="model" type="text" placeholder="FunAudioLLM/SenseVoiceSmall">
     </label>
-    <label class="field">语言
+    <label class="field">Language
       <input id="language" type="text" placeholder="zh">
     </label>
     <label class="field">API Key
-      <input id="key" type="password" autocomplete="off" placeholder="留空保持已保存的 key">
-      <span class="hint" id="keyHint">密钥只保存在本机 asr.json。</span>
+      <input id="key" type="password" autocomplete="off" placeholder="leave empty to keep the saved key">
+      <span class="hint" id="keyHint">The key is stored only in the local asr.json.</span>
     </label>
   </div>
-  <label class="check" style="margin-top:10px"><input id="clearKey" type="checkbox"> 清除已保存的 key（环境变量里的 key 不受影响）</label>
+  <label class="check" style="margin-top:10px"><input id="clearKey" type="checkbox"> Clear the saved key (a key from environment variables is unaffected)</label>
   <div class="banner" id="asrSource"></div>
 </div>
 
 <div class="card">
-  <h2>视频与浏览器</h2>
+  <h2>Video &amp; Browser</h2>
   <div class="banner" id="videoSource"></div>
   <div class="grid">
-    <label class="field">浏览器调试端口
-      <input id="browserPort" type="number" min="1" max="65535" placeholder="9333；留空关闭">
-      <span class="hint">给 Edge 加 --remote-debugging-port=9333 后，插件才能读真实播放位置。</span>
+    <label class="field">Browser debug port
+      <input id="browserPort" type="number" min="1" max="65535" placeholder="9333; leave empty to disable">
+      <span class="hint">Only after Edge runs with --remote-debugging-port=9333 can the plugin
+      read the real playback position.</span>
     </label>
-    <label class="check" style="margin-top:22px"><input id="launchBrowser" type="checkbox"> 允许插件自己打开浏览器（默认关闭）</label>
-    <label class="field" style="grid-column:1/-1">Cookies 文件
-      <input id="cookies" type="text" placeholder="例如 C:\Users\me\.dsh\cookies.txt">
-      <span class="hint">Netscape cookies.txt，给需要登录的 B 站/YouTube 用；也可用 DSH_VIDEO_COOKIES 环境变量。</span>
+    <label class="check" style="margin-top:22px"><input id="launchBrowser" type="checkbox"> Let the plugin open a browser itself (off by default)</label>
+    <label class="field" style="grid-column:1/-1">Cookies file
+      <input id="cookies" type="text" placeholder="e.g. C:\Users\me\.dsh\cookies.txt">
+      <span class="hint">Netscape cookies.txt for Bilibili/YouTube pages that need login; the
+      DSH_VIDEO_COOKIES environment variable works too.</span>
     </label>
-    <label class="check"><input id="storyboardAuto" type="checkbox"> 自动生成分镜（storyboard.auto）</label>
-    <label class="field">取帧算法（video.json 的 sceneDetector）
+    <label class="check"><input id="storyboardAuto" type="checkbox"> Generate storyboard sheets automatically (storyboard.auto)</label>
+    <label class="field">Frame-extraction algorithm (video.json's sceneDetector)
       <select id="sceneDetector">
-        <option value="lnn">lnn · 切点模型（默认）</option>
-        <option value="hsv">hsv · 像素差分</option>
+        <option value="lnn">lnn - cut-point model (default)</option>
+        <option value="hsv">hsv - pixel differencing</option>
       </select>
-      <span class="hint" id="sceneDetectorHint">hsv 按像素变化定切点；lnn 用自己的切点模型。模型内置，不用另配。</span>
+      <span class="hint" id="sceneDetectorHint">hsv derives cut points from pixel changes; lnn
+      uses its own cut-point model. The model ships bundled - no extra setup.</span>
     </label>
-    <label class="field">切点灵敏度默认值（storyboard.cutFloor）
+    <label class="field">Default cut-point sensitivity (storyboard.cutFloor)
       <select id="cutFloor">
-        <option value="">默认 · 80（纪录片 / 电影，长镜头）</option>
-        <option value="60">60 · 短视频 / 快剪（中位镜头 &lt; 3 秒）</option>
-        <option value="40">40 · 极快剪（刀数和图会明显变多）</option>
+        <option value="">Default - 80 (documentary / film, long shots)</option>
+        <option value="60">60 - short-form / fast cuts (median shot &lt; 3 s)</option>
+        <option value="40">40 - very fast cuts (notably more cuts and images)</option>
       </select>
-      <span class="hint">只影响没显式传 cutFloor 的调用。调低 → 检出更多镜头，图更多、token 更多，但画面被拼到一起的情况更少。</span>
+      <span class="hint">Only affects calls that do not pass cutFloor explicitly. Lower =
+      more shots detected: more images and tokens, but fewer moments where several shots get
+      merged into one frame.</span>
     </label>
-    <label class="field">会话里的图涨到多少张就动手省（imageTrigger）
-      <input id="imageTrigger" type="number" min="0" max="2000" step="10" placeholder="300（默认）">
-      <span class="hint">涨到这个数，就把更早的分镜图一次性"省略"成一段文字：不再发给模型，磁盘上那份也能删。留空 = 默认 300；<b>0 = 关闭这个功能</b>。</span>
+    <label class="field">Elide session images once they exceed this count (imageTrigger)
+      <input id="imageTrigger" type="number" min="0" max="2000" step="10" placeholder="300 (default)">
+      <span class="hint">Once this count is reached, earlier storyboard images are elided into a
+      short text block: no longer sent to the model, and the on-disk copy may be deleted. Empty
+      = default 300; <b>0 = disables the feature</b>.</span>
     </label>
-    <label class="field">省完保留最近几张（imageKeep）
-      <input id="imageKeep" type="number" min="0" max="2000" step="10" placeholder="100（默认）">
-      <span class="hint"><b>必须小于上面的触发线</b>。100 张约 2.2 万 token。⚠ 每省略一次前缀缓存要全量重算，所以两数差得越大越省事。</span>
+    <label class="field">Keep this many most-recent images after eliding (imageKeep)
+      <input id="imageKeep" type="number" min="0" max="2000" step="10" placeholder="100 (default)">
+      <span class="hint"><b>Must be smaller than the trigger above</b>. 100 images is roughly
+      22k tokens. Warning: every elision forces a full prefix-cache recomputation, so the
+      wider the gap between the two numbers, the less often it hurts.</span>
     </label>
   </div>
 </div>
 
 <div class="card">
-  <h2>依赖与下载</h2>
-  <p>缺少的依赖会出现官方下载按钮；插件只打开官方来源，不静默安装、不执行下载的文件。装好后回到本页点“重新检查”。</p>
+  <h2>Dependencies &amp; Downloads</h2>
+  <p>Missing dependencies get an official download button; the plugin only opens official
+  sources, never installs silently and never executes downloaded files. Once installed, come
+  back here and press "Recheck".</p>
   <div id="deps"></div>
   <div class="help">
-    <h3>没有台词 ≠ 画面有问题</h3>
-    <p>“本地 ASR”那一行只是<strong>宿主内置语音</strong>的状态。没配也能出图，只是清单里没有台词。
-    想要台词有两条免费路线（不联网、约 15 分钟）：<strong>sherpa-onnx</strong>（体积小、冷启动快）
-    或 <strong>FunASR</strong>；也可以给 B 站 cookie 直接读站点 CC 字幕，不用装 ASR。
-    两种都写在 <a href="https://github.com/SAOS-3624/dsh-video-storyboard/blob/main/docs/INSTALL.zh.md" target="_blank" rel="noopener noreferrer">docs/INSTALL.zh.md 第 3 步</a>。</p>
+    <h3>No transcript does not mean the images are broken</h3>
+    <p>The "Local ASR" row only reflects the status of <strong>the host's built-in speech</strong>.
+    Without it you still get sheets, just without transcript lines. Two free offline routes
+    (no network, about 15 minutes) can provide transcripts: <strong>sherpa-onnx</strong>
+    (small, fast cold start) or <strong>FunASR</strong>; with a Bilibili cookie you can also
+    read the site's CC subtitles directly, no ASR install needed.
+    Both are covered in <a href="https://github.com/SAOS-3624/dsh-video-storyboard/blob/main/docs/INSTALL.zh.md" target="_blank" rel="noopener noreferrer">docs/INSTALL.zh.md, step 3</a>.</p>
   </div>
   <div class="help">
     <h3>ffmpeg / ffprobe</h3>
     <ul>
-      <li>Windows：<a href="https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" target="_blank" rel="noopener noreferrer">下载官方 FFmpeg zip</a>，解压后把里面的 <code>bin</code> 目录加进 PATH；或用 <code>winget install Gyan.FFmpeg</code><button class="copy" data-copy="winget install Gyan.FFmpeg">复制</button>。</li>
-      <li>macOS：<code>brew install ffmpeg</code><button class="copy" data-copy="brew install ffmpeg">复制</button>；Linux：用发行版包管理器。</li>
-      <li>装完用 <code>ffmpeg -version</code> 和 <code>ffprobe -version</code> 确认；本页只检查，不替你执行安装包。</li>
+      <li>Windows: <a href="https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" target="_blank" rel="noopener noreferrer">download the official FFmpeg zip</a>, then add its
+      <code>bin</code> directory to PATH; or use <code>winget install Gyan.FFmpeg</code><button class="copy" data-copy="winget install Gyan.FFmpeg">Copy</button>.</li>
+      <li>macOS: <code>brew install ffmpeg</code><button class="copy" data-copy="brew install ffmpeg">Copy</button>; Linux: use your distro's package manager.</li>
+      <li>Afterwards verify with <code>ffmpeg -version</code> and <code>ffprobe -version</code>; this page only checks - it never runs installers for you.</li>
     </ul>
-    <h3>yt-dlp（B 站/YouTube 链接才需要）</h3>
+    <h3>yt-dlp (only needed for Bilibili/YouTube links)</h3>
     <ul>
-      <li>Windows 可直接<a href="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" target="_blank" rel="noopener noreferrer">下载 yt-dlp.exe</a>，放到 PATH 里的目录。</li>
-      <li>或用 pip 装：<code>python3 -m pip install -U yt-dlp</code>（Windows 上把 <code>python3</code> 换成 <code>python</code>）<button class="copy" data-copy="python3 -m pip install -U yt-dlp">复制</button>；装完运行 <code>yt-dlp --version</code> 确认。</li>
+      <li>On Windows you can directly <a href="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" target="_blank" rel="noopener noreferrer">download yt-dlp.exe</a> and drop it into a directory on PATH.</li>
+      <li>Or install via pip: <code>python3 -m pip install -U yt-dlp</code> (on Windows replace
+      <code>python3</code> with <code>python</code>)<button class="copy" data-copy="python3 -m pip install -U yt-dlp">Copy</button>; then confirm with <code>yt-dlp --version</code>.</li>
     </ul>
-    <h3>Python（可选）</h3>
+    <h3>Python (optional)</h3>
     <ul>
-      <li>只有用 pip 安装 yt-dlp、或跑 OCR 校正字幕时才需要。</li>
-      <li>macOS：<code>brew install python</code><button class="copy" data-copy="brew install python">复制</button>；Linux：用发行版包管理器装 <code>python3</code>。</li>
-      <li>Windows：<a href="https://www.python.org/downloads/windows/" target="_blank" rel="noopener noreferrer">下载 Python</a>，安装时勾选 “Add python.exe to PATH”。</li>
-      <li>本页和插件用同一套查找顺序：先看 <code>python3</code> / <code>python</code>，再看 Homebrew、MacPorts、python.org、pyenv、asdf、conda 的默认目录。从 Finder / 程序坞启动的 DSH 拿不到终端里的 PATH，所以要额外扫这些位置。</li>
+      <li>Needed only for installing yt-dlp via pip, or when OCR-correcting subtitles.</li>
+      <li>macOS: <code>brew install python</code><button class="copy" data-copy="brew install python">Copy</button>; Linux: install <code>python3</code> with your distro's package manager.</li>
+      <li>Windows: <a href="https://www.python.org/downloads/windows/" target="_blank" rel="noopener noreferrer">download Python</a> and tick "Add python.exe to PATH" during setup.</li>
+      <li>This page uses the same lookup order as the plugin: <code>python3</code> /
+      <code>python</code> first, then the default install locations of Homebrew, MacPorts,
+      python.org, pyenv, asdf and conda. DSH launched from Finder / the Dock does not inherit
+      a terminal's PATH, which is why these extra locations are scanned.</li>
     </ul>
-    <h3>本地 ASR / SenseVoice</h3>
+    <h3>Local ASR / SenseVoice</h3>
     <ul>
-      <li>优先在 DSH 的语音设置里下载并选中本地语音提供方；本插件检测到宿主 speechToText 会优先用本地模型。<a href="https://huggingface.co/FunAudioLLM/SenseVoiceSmall" target="_blank" rel="noopener noreferrer">模型页面</a>。</li>
-      <li>直接下模型文件不会自动接上宿主，仍需在 DSH 语音设置里选提供方；本页只做检测。</li>
-      <li>没有本地模型时，填一个 OpenAI 兼容端点 + key 即可；只转写台词，不下载整片。</li>
+      <li>Prefer downloading and selecting a local speech provider inside DSH's own speech
+      settings; this plugin uses the host's speechToText first when detected. <a href="https://huggingface.co/FunAudioLLM/SenseVoiceSmall" target="_blank" rel="noopener noreferrer">Model page</a>.</li>
+      <li>Downloading the model file alone does not wire it into the host; you still select
+      the provider in DSH's speech settings. This page only detects.</li>
+      <li>Without a local model, an OpenAI-compatible endpoint + key is enough; only the
+      transcript lines are transcribed, never the whole video.</li>
     </ul>
     <h3>API Key</h3>
     <ul>
-      <li>云端示例：<a href="https://cloud.siliconflow.cn/account/ak" target="_blank" rel="noopener">获取 SiliconFlow API Key</a>。本机端点（127.0.0.1/localhost）按设计不需要 key。</li>
-      <li>环境变量优先于本页；如果 DSH_ASR_KEY 已设置，本页的 key 不会覆盖它。</li>
+      <li>Cloud example: <a href="https://cloud.siliconflow.cn/account/ak" target="_blank" rel="noopener">get a SiliconFlow API key</a>. Local endpoints (127.0.0.1/localhost) need no
+      key by design.</li>
+      <li>Environment variables win over this page; when DSH_ASR_KEY is set, a key saved here
+      does not override it.</li>
     </ul>
   </div>
 </div>
 
 <div class="card">
   <div class="paths" id="paths"></div>
-  <div class="actions"><button class="primary" id="save">保存设置</button><button id="check">重新检查环境</button><span id="status"></span></div>
+  <div class="actions"><button class="primary" id="save">Save settings</button><button id="check">Recheck environment</button><span id="status"></span></div>
 </div>
 </main>
 <script>
@@ -188,45 +214,46 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
     $('key').value = '';
     $('clearKey').checked = false;
     $('keyHint').textContent = a.keyFromEnv
-      ? '检测到环境变量 DSH_ASR_KEY：它优先于本页；本页保存的 key 不会覆盖它。'
-      : (a.hasKey ? '已保存 key；留空保持，勾选下方可清除。' : '还没有保存 key；本机端点通常不需要。');
+      ? 'Environment variable DSH_ASR_KEY detected: it wins over this page; a key saved here does not override it.'
+      : (a.hasKey ? 'A key is saved; leave empty to keep it, or tick the checkbox below to clear.' : 'No key saved yet; local endpoints usually need none.');
     $('clearKey').disabled = !a.hasKey;
-    const eff = a.effective ? (a.effective.source + ' · ' + a.effective.baseUrl + ' · ' + a.effective.model) : '未知';
-    $('asrSource').textContent = '当前生效：' + eff
-      + (a.envOverrides && a.envOverrides.length ? '；环境变量覆盖：' + a.envOverrides.join(', ') : '')
-      + (a.error ? '；文件错误：' + a.error : '');
+    const eff = a.effective ? (a.effective.source + ' - ' + a.effective.baseUrl + ' - ' + a.effective.model) : 'unknown';
+    $('asrSource').textContent = 'Currently effective: ' + eff
+      + (a.envOverrides && a.envOverrides.length ? '; overridden by env: ' + a.envOverrides.join(', ') : '')
+      + (a.error ? '; file error: ' + a.error : '');
     const v = state.video || {};
     $('browserPort').value = v.browserPort || '';
     $('launchBrowser').checked = v.launchBrowser === true;
     $('cookies').value = v.cookies || '';
     $('storyboardAuto').checked = v.storyboardAuto !== false;
     /**
-     * 取帧算法。`shadow` 是调试档（只记日志），手动配过的人仍然看得到，
-     * 但不主动提供 —— 它不解决问题，只攒证据。
+     * Frame-extraction algorithm. `shadow` is a debug tier (log-only); people who configured
+     * it by hand still see it, but it is not offered - it solves nothing, only gathers
+     * evidence.
      */
     const sd = v.sceneDetector === 'hsv' || v.sceneDetector === 'shadow' ? v.sceneDetector : 'lnn';
     if (!$('sceneDetector').querySelector('option[value="' + sd + '"]')) {
       const opt = document.createElement('option');
-      opt.value = sd; opt.textContent = sd + '（当前）';
+      opt.value = sd; opt.textContent = sd + ' (current)';
       $('sceneDetector').appendChild(opt);
     }
     $('sceneDetector').value = sd;
     $('sceneDetectorHint').textContent = sd === 'lnn' && !(v.lnnModel && v.lnnModel.ready)
-      ? '⚠️ 内置模型不可用（' + ((v.lnnModel && v.lnnModel.reason) || '未知原因') + '），实际仍会走 hsv。'
-      : 'hsv 按像素变化定切点；lnn 用自己的切点模型。模型内置，不用另配。';
+      ? 'Warning: bundled model unavailable (' + ((v.lnnModel && v.lnnModel.reason) || 'unknown reason') + '); hsv will be used in practice.'
+      : 'hsv derives cut points from pixel changes; lnn uses its own cut-point model. The model ships bundled - no extra setup.';
     $('cutFloor').value = v.cutFloor == null ? '' : String(v.cutFloor);
     $('imageTrigger').value = v.imageTrigger == null ? '' : String(v.imageTrigger);
     $('imageKeep').value = v.imageKeep == null ? '' : String(v.imageKeep);
     $('videoSource').textContent = Array.isArray(v.envOverrides) && v.envOverrides.length
-      ? '环境变量优先：' + v.envOverrides.join('、') + '；这里的改动不会覆盖它们。'
+      ? 'Env vars take precedence: ' + v.envOverrides.join(', ') + '; changes here will not override them.'
       : '';
-    $('paths').innerHTML = '<div>asr.json：<code>' + escapeHtml(state.paths.asr || '') + '</code></div>'
-      + '<div>video.json：<code>' + escapeHtml(state.paths.video || '') + '</code></div>';
+    $('paths').innerHTML = '<div>asr.json: <code>' + escapeHtml(state.paths.asr || '') + '</code></div>'
+      + '<div>video.json: <code>' + escapeHtml(state.paths.video || '') + '</code></div>';
   }
 
   function renderChecks() {
     const box = $('deps');
-    if (!state.checks.length) { box.textContent = '尚未检查。'; return; }
+    if (!state.checks.length) { box.textContent = 'Not checked yet.'; return; }
     box.innerHTML = '';
     for (const c of state.checks) {
       const row = document.createElement('div');
@@ -239,7 +266,7 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
       name.textContent = c.label || c.id;
       const detail = document.createElement('div');
       detail.className = 'detail';
-      detail.textContent = c.detail || (c.ok ? '可用' : '不可用');
+      detail.textContent = c.detail || (c.ok ? 'available' : 'unavailable');
       body.append(name, detail);
       if (!c.ok && /^https:\/\//.test(c.downloadUrl || '')) {
         const links = document.createElement('div');
@@ -249,7 +276,7 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
         a.href = c.downloadUrl;
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
-        a.textContent = c.downloadLabel || '下载';
+        a.textContent = c.downloadLabel || 'Download';
         links.append(a);
         body.append(links);
       }
@@ -259,7 +286,7 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
   }
 
   async function load() {
-    setStatus('加载中…');
+    setStatus('Loading...');
     try {
       const data = await api('/state');
       state.asr = data.asr; state.video = data.video; state.checks = data.checks || []; state.paths = data.paths || {};
@@ -270,7 +297,7 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
   }
 
   async function save() {
-    setStatus('保存中…');
+    setStatus('Saving...');
     try {
       const asr = {
         enabled: $('asrMode').value === 'auto',
@@ -287,24 +314,25 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
         storyboardAuto: $('storyboardAuto').checked,
         sceneDetector: $('sceneDetector').value,
         cutFloor: $('cutFloor').value === '' ? 0 : Number($('cutFloor').value),
-        // 空串 = 恢复默认（删键，走插件默认 300 / 100）；trigger 设 0 = 关掉这个功能
+        // empty string = restore default (delete keys, use plugin defaults 300 / 100);
+        // trigger set to 0 = turn this feature off
         imageTrigger: $('imageTrigger').value === '' ? '' : Number($('imageTrigger').value),
         imageKeep: $('imageKeep').value === '' ? '' : Number($('imageKeep').value),
       };
       const data = await api('/save', { asr, video });
       state.asr = data.asr; state.video = data.video;
       render();
-      setStatus('已保存；下次工具调用生效。', 'ok');
+      setStatus('Saved; takes effect on the next tool call.', 'ok');
     } catch (e) { setStatus(e.message, 'bad'); }
   }
 
   async function check() {
-    setStatus('检查中…');
+    setStatus('Checking...');
     try {
       const data = await api('/check', {});
       state.checks = data.checks || [];
       renderChecks();
-      setStatus('检查完成。', 'ok');
+      setStatus('Check complete.', 'ok');
     } catch (e) { setStatus(e.message, 'bad'); }
   }
 
@@ -315,8 +343,8 @@ code{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var
     if (!btn) return;
     try {
       await navigator.clipboard.writeText(btn.dataset.copy || '');
-      setStatus('命令已复制。', 'ok');
-    } catch (e) { setStatus('复制失败，请手动选择命令。', 'bad'); }
+      setStatus('Command copied.', 'ok');
+    } catch (e) { setStatus('Copy failed; please select the command manually.', 'bad'); }
   });
   load();
 })();

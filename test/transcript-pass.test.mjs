@@ -1,13 +1,13 @@
 /**
- * transcript-pass.test.mjs — 「只转写、不扫图」那一路。
+ * transcript-pass.test.mjs — the "transcribe only, no image scanning" path.
  *
- * 它是陪看字幕轨的底座，所以判据必须和 pipeline 完全一致 —— 差别只有"不要图"。
- * 下面每一条都对应一种"看起来跑通了、其实给错了"的情形：
+ * It underpins the watch-together subtitle track, so its rules must match pipeline exactly — the only difference being "no images".
+ * Each case below corresponds to a way it can "look like it worked while actually returning the wrong thing":
  *
- *   · 缓存已经覆盖窗口 → 必须秒回，且**不能**去拉起 ASR（拉起一次要好几秒 + 几百 MB）；
- *   · 窗口往后多要 10 秒 → 段边界落在句子中间时，下一段的窗口也能被同一次结果覆盖；
- *   · 裁剪回请求范围 → 多要的那 10 秒不能漏给调用方；
- *   · 没有声音 / 没配后端 → 老实说不行，不要假装成功。
+ *   · cache already covers the window → must answer instantly and **must not** spin up ASR (a cold start costs seconds + hundreds of MB);
+ *   · 10 extra seconds past the window → when a segment boundary lands mid-sentence, the next window is covered by the same result;
+ *   · trim back to the requested range → those extra 10 seconds must not leak to the caller;
+ *   · no audio / no backend configured → honestly report failure, never fake success.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,10 +23,10 @@ import { DEFAULT_FFMPEG } from '../src/storyboard/probe.js';
 
 const run = promisify(execFile);
 let hasFfmpeg = false;
-try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* 无 ffmpeg 就跳过 */ }
+try { await run(DEFAULT_FFMPEG, ['-version']); hasFfmpeg = true; } catch { /* skip when ffmpeg is absent */ }
 
-// **隔离本机配置**：`~/.dsh/asr.json` 里配了 `manage.start` + `waitMs: 60000`，
-// 不隔离的话测试会真的去拉起本机的 ASR 服务，然后等它一分钟 —— 跑一次测试就污染一次机器状态。
+// **Isolate local config**: `~/.dsh/asr.json` may set `manage.start` + `waitMs: 60000`,
+// and without isolation the tests would actually spin up the machine's ASR service and wait a minute — polluting machine state on every run.
 process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'tp-home-'));
 
 async function makeMedia(dir, { audio = true } = {}) {
@@ -39,7 +39,7 @@ async function makeMedia(dir, { audio = true } = {}) {
   return out;
 }
 
-/** 带音轨 + 内嵌 mov_text 字幕的本地片：用来验证“内嵌字幕优先于 ASR” */
+/** Local clip with an audio track + embedded mov_text subtitles: proves "embedded subtitles take precedence over ASR" */
 async function makeMediaWithSubtitles(dir) {
   const srt = join(dir, 'embedded.srt');
   const out = join(dir, 'with-subtitles.mp4');
@@ -59,11 +59,11 @@ async function makeMediaWithSubtitles(dir) {
   return out;
 }
 
-/** 最小 OpenAI 兼容转写服务；记录每次请求，便于断言"到底有没有拉起 ASR" */
+/** Minimal OpenAI-compatible transcription service; records every request so tests can assert "was ASR actually invoked" */
 async function startFakeAsr(segments) {
   const seen = [];
   const server = createServer(async (req, res) => {
-    for await (const _ of req) { /* 读完 body */ }
+    for await (const _ of req) { /* drain the body */ }
     seen.push({ url: req.url });
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ text: segments.map((s) => s.text).join(''), segments }));
@@ -77,7 +77,7 @@ async function startFakeAsr(segments) {
   };
 }
 
-/** 把 ASR 配置临时指向假服务（配置优先读 env，改完 env 立刻生效），结束后还原 */
+/** Point the ASR config at the fake service for a while (config reads env first, so changing env takes effect immediately), then restore */
 async function withAsr(baseUrl, fn) {
   const prev = {
     base: process.env.DSH_ASR_BASE_URL,
@@ -97,7 +97,7 @@ async function withAsr(baseUrl, fn) {
   }
 }
 
-test('没有音轨：直接说不行，不要假装成功', async (t) => {
+test('no audio track: report failure outright, never fake success', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'tp-'));
   process.env.DSH_VIDEO_CACHE_DIR = dir;
@@ -106,13 +106,13 @@ test('没有音轨：直接说不行，不要假装成功', async (t) => {
     const r = await prefetchTranscript({ input: media, from: 0, to: 5 });
     assert.equal(r.ok, false);
     assert.equal(r.source, 'no-audio');
-    assert.deepEqual(r.segments, [], '拿不到就说没有，不要给空壳句子');
+    assert.deepEqual(r.segments, [], 'when nothing can be heard, say so — no empty shell segments');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('内嵌字幕 + 无 ASR key：字幕先到，不要回 no-key', async (t) => {
+test('embedded subtitles + no ASR key: subtitles win, never fall back to no-key', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'tp-sub-'));
   process.env.DSH_VIDEO_CACHE_DIR = dir;
@@ -129,9 +129,9 @@ test('内嵌字幕 + 无 ASR key：字幕先到，不要回 no-key', async (t) =
     const r = await prefetchTranscript({
       input: media, from: 0, to: 5, ffmpegPath: DEFAULT_FFMPEG,
     });
-    assert.equal(r.source, 'subtitle', `应走内嵌字幕，实得 ${r.source}：${r.reason ?? ''}`);
-    assert.equal(r.ok, true, '内嵌字幕有句子时必须 ok');
-    assert.ok(r.segments.some((s) => /内嵌第一句/.test(s.text)), '要把字幕原句带回来');
+    assert.equal(r.source, 'subtitle', `expected the embedded track, got ${r.source}: ${r.reason ?? ''}`);
+    assert.equal(r.ok, true, 'must be ok when the embedded track has lines');
+    assert.ok(r.segments.some((s) => /内嵌第一句/.test(s.text)), 'the original subtitle line must come back');
   } finally {
     for (const [k, v] of [
       ['DSH_ASR_KEY', prev.key], ['DSH_ASR_BASE_URL', prev.base], ['DSH_ASR_MODEL', prev.model],
@@ -142,11 +142,11 @@ test('内嵌字幕 + 无 ASR key：字幕先到，不要回 no-key', async (t) =
   }
 });
 
-test('本地片 + ASR：句子落在请求窗口内，且窗口外多要的那 10 秒不漏给调用方', async (t) => {
+test('local clip + ASR: segments stay inside the requested window, and the extra 10s never leak to the caller', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'tp2-'));
   process.env.DSH_VIDEO_CACHE_DIR = dir;
-  // 句子铺满 0–30 秒，每 2 秒一句 —— 请求 0–10 秒时，10 秒之后的句子必须被裁掉
+  // Lines fill 0–30s, one every 2s — for a 0–10s request, anything past 10s must be trimmed off
   const raw = [];
   for (let i = 0; i < 15; i += 1) raw.push({ start: i * 2, end: i * 2 + 2, text: `第${i + 1}句内容` });
   const fake = await startFakeAsr(raw);
@@ -155,19 +155,19 @@ test('本地片 + ASR：句子落在请求窗口内，且窗口外多要的那 1
     const r = await withAsr(fake.baseUrl, () => prefetchTranscript({
       input: media, from: 0, to: 10, ffmpegPath: DEFAULT_FFMPEG, asrKey: 'test-key',
     }));
-    assert.equal(r.ok, true, `应该成功，实得 ${r.source} ${r.reason ?? ''}`);
-    assert.ok(r.segments.length > 0, '要有句子');
+    assert.equal(r.ok, true, `expected success, got ${r.source} ${r.reason ?? ''}`);
+    assert.ok(r.segments.length > 0, 'segments are required');
     for (const s of r.segments) {
-      assert.ok(s.from >= 0 && s.to <= 10 + 0.001, `句子越界了：${s.from}–${s.to}（请求 0–10）`);
+      assert.ok(s.from >= 0 && s.to <= 10 + 0.001, `segment out of bounds: ${s.from}–${s.to} (requested 0–10)`);
     }
-    assert.ok(fake.seen.length >= 1, '这一路应该是真的打了 ASR');
+    assert.ok(fake.seen.length >= 1, 'this path must actually have hit ASR');
   } finally {
     await fake.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('缓存已覆盖窗口：秒回，且不再拉起 ASR', async (t) => {
+test('cache covers the window: instant answer, and ASR is not spun up again', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'tp3-'));
   process.env.DSH_VIDEO_CACHE_DIR = dir;
@@ -182,17 +182,17 @@ test('缓存已覆盖窗口：秒回，且不再拉起 ASR', async (t) => {
     assert.equal(first.ok, true);
     const callsAfterFirst = fake.seen.length;
 
-    // 第二次要的是**里面**的一小段（0–5）：缓存已经覆盖，不该再打服务
+    // The second call wants a small span **inside** it (0–5): already covered, so the service must not be hit again
     const second = await withAsr(fake.baseUrl, () => prefetchTranscript({
       input: media, from: 0, to: 5, ffmpegPath: DEFAULT_FFMPEG, asrKey: 'test-key',
     }));
     assert.equal(second.ok, true);
-    assert.equal(fake.seen.length, callsAfterFirst, '缓存命中还在打 ASR —— 冷启动那几百 MB 就白省了');
-    assert.ok(second.segments.length > 0, '缓存里也要能切出句子');
-    // 句子跨越窗口边界时允许整句保留（切成半句更糟），但起点必须落在窗口内
+    assert.equal(fake.seen.length, callsAfterFirst, 'still hitting ASR on a cache hit — those cold-start hundreds of MB were saved for nothing');
+    assert.ok(second.segments.length > 0, 'the cache must still slice out segments');
+    // A segment straddling the window edge may survive whole (halving it is worse), but its start must fall inside the window
     for (const s of second.segments) {
-      assert.ok(s.from < 5, `切到了窗口外的句子：${s.from}–${s.to}（请求 0–5）`);
-      assert.ok(s.to > 0.001, `切到了窗口前的句子：${s.from}–${s.to}`);
+      assert.ok(s.from < 5, `cut out a segment past the window: ${s.from}–${s.to} (requested 0–5)`);
+      assert.ok(s.to > 0.001, `cut out a segment before the window: ${s.from}–${s.to}`);
     }
   } finally {
     await fake.close();
@@ -200,19 +200,19 @@ test('缓存已覆盖窗口：秒回，且不再拉起 ASR', async (t) => {
   }
 });
 
-test('后端不可达：失败要带原因，不能静默返回空句子', async (t) => {
+test('backend unreachable: failure carries a reason, never a silent empty segment list', async (t) => {
   if (!hasFfmpeg) return t.skip('ffmpeg not on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'tp4-'));
   process.env.DSH_VIDEO_CACHE_DIR = dir;
   try {
     const media = await makeMedia(dir);
-    // 指到一个一定没人听的端口：这条路必须"报错且说清"，而不是 ok:true + []
+    // Point at a port nobody can possibly be listening on: this path must "fail loudly and clearly", not ok:true + []
     const r = await withAsr('http://127.0.0.1:9/v1', () => prefetchTranscript({
       input: media, from: 0, to: 5, ffmpegPath: DEFAULT_FFMPEG, asrKey: 'test-key', cache: false,
     }));
-    assert.equal(r.ok, false, '服务不可达时必须返回 ok:false');
-    assert.deepEqual(r.segments, [], '不许给空壳句子');
-    assert.ok(String(r.reason ?? '').length > 0, '失败必须带原因');
+    assert.equal(r.ok, false, 'must return ok:false when the service is unreachable');
+    assert.deepEqual(r.segments, [], 'no empty shell segments allowed');
+    assert.ok(String(r.reason ?? '').length > 0, 'failure must carry a reason');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

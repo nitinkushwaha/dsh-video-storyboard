@@ -1,9 +1,10 @@
 /**
- * 设置页 token：**跨进程重启保持稳定**。
+ * Settings-page token: **stable across process restarts**.
  *
- * 旧实现每次 createSettingsPage() 都 randomBytes(32)。宿主重启后 token 变了，
- * 而浏览器里已经打开的那一页仍拿着旧的注入 token，设置表单就会显示“token 无效”。
- * 把 token 落到 $DSH_HOME 下一次启动继续用，旧页面不用刷新也能继续保存。
+ * The old implementation ran randomBytes(32) on every createSettingsPage(). After a host
+ * restart the token changed while the already-open browser page still held the old injected
+ * one, so the settings form showed "invalid token". Persisting the token under $DSH_HOME
+ * lets the next boot keep using it, and an old page can keep saving without a refresh.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -23,11 +24,11 @@ export function settingsToken(env = process.env) {
   try {
     const raw = readFileSync(path, 'utf8').trim();
     if (/^[a-f0-9]{64}$/i.test(raw)) return raw;
-  } catch { /* 没建过或读不了，下面生成 */ }
+  } catch { /* never created or unreadable; generate below */ }
   const token = randomBytes(32).toString('hex');
   try {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, token + '\n', { mode: 0o600 });
-  } catch { /* 写不进去就用这次进程内的 token */ }
+  } catch { /* unwritable: keep the in-process token for this run */ }
   return token;
 }

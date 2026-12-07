@@ -1,23 +1,26 @@
 /**
- * cuts.js — 切点链路的**唯一**编排点。
+ * cuts.js — the **single** orchestration point of the cut-point pipeline.
  *
- * 为什么单独一个文件：从 `scanShots` 的原始输出到"带标签的最终切点"之间有五个阶段，
- * 其中**前三个都拿 `cuts.length` 做准入判断**。它们必须按固定顺序跑，而这个顺序
- * 在代码里是隐式的 —— 谁把新阶段插错位置，就会悄悄抬高后面阶段的门槛。
+ * Why a separate file: between `scanShots`' raw output and "final labeled cuts" there
+ * are five stages, and **the first three all gate admission on `cuts.length`**. They
+ * must run in a fixed order, and that order is implicit in the code — anyone who
+ * inserts a new stage in the wrong spot silently raises later stages' thresholds.
  *
- * 2026-11-03 实测代价：把"abs 尖峰补刀"夹在 `scanShots` 内部合并，SHOT 27 段掉 3.2 个点
- * （一段的极静路径被整条跳过，一段的细扫结果被丢弃）。挪到链路末尾后回到 −0.3。
+ * Measured cost 2026-11-03: merging the "abs spike catch-up" inside `scanShots` dropped
+ * shot 27's segment by 3.2 points (one segment's still-material path was skipped
+ * entirely, another's fine-scan results were discarded). Moved to the pipeline tail,
+ * it returned to −0.3.
  *
- * 阶段表（顺序不可变）：
+ * Stage table (order is immutable):
  *
- *   ┌ 0. 粗扫           scanShots 已给出 cuts（本文件不管）
- *   ├ 1. 极静素材补刀   perSec < 0.1 才进；会**替换**整个 cuts
- *   ├ 2. 爆点细扫       fine.length > coarse.length 才采纳；会**整窗替换**
- *   ├ 3. 丐中丐合并     cuts+1 > 56 才触发；**逐轮加大间隔**直到装得下
- *   └ 4. 打标签         只加 type/evidence，**不增不删**
+ *   ┌ 0. Coarse scan        scanShots already produced cuts (not handled here)
+ *   ├ 1. Still-fill spikes  entered only when perSec < 0.1; **replaces** all cuts
+ *   ├ 2. Burst fine scan    adopted only if fine.length > coarse.length; **replaces the whole window**
+ *   ├ 3. Thrifty merge      triggered only when cuts+1 > 56; **widens the interval each round** until it fits
+ *   └ 4. Tagging            only adds type/evidence; **never adds or removes**
  *
- * **新增"加刀"或"删刀"的阶段，只能排在 3 之后、4 之前。**
- * 排在 1~3 之前会抬高它们的门槛；排在 4 之后会丢掉类型标签。
+ * **New "add-cut" or "drop-cut" stages may only sit after stage 3 and before stage 4.**
+ * Placed before 1–3 they raise those stages' thresholds; placed after 4 they drop type labels.
  */
 
 import {
@@ -26,23 +29,25 @@ import {
 import { tagCuts } from './flash.js';
 import { STRATEGIES } from './tiers.js';
 
-/** 极静素材的入口密度：低于这个值才认为"这段几乎不动"（PPT / 代码录屏 / 固定机位） */
+/** Entry density for still material: below this, the segment counts as nearly static (PPT / code screencast / fixed camera) */
 export const STILL_PER_SEC = 0.1;
-/** 极静素材补刀的分数地板：abs 口径 4 分够用，mc 口径必须高得多（刻度是占比） */
+/** Score floor for still-fill spikes: 4 suffices in abs mode; mc mode needs far more (the scale is a ratio) */
 export const STILL_MIN_ABS = { abs: 4, mc: 25 };
-/** 一屏最多几格（1/8 档 8×8=64，留余量取 56 —— 格子会浮动到 1/7，那时只有 49 格） */
+/** Max cells per sheet (the 1/8 tier is 8×8=64; keep margin at 56 — cells can float to 1/7, which has only 49) */
 export const ONE_SHEET_CAP = 56;
 
 /**
- * 极静素材补刀该不该采纳。
+ * Whether still-fill spikes should be adopted.
  *
- * 这道门是 0.6.x 修的：早先只看"补出了更多刀就用"，结果 BBC 第一集 503 刀被换成
- * 8792 刀（精度掉到 6%）。现在要求两条同时成立：
- *   ① 确实补出了更多刀；
- *   ② 补刀后的密度仍在"静态素材"该有的范围内（≤0.3 刀/秒）——
- *      入口已经认定这是 PPT/代码录屏，它不可能每秒换 3 次画面。
- * 再加一条新颖度：补出来的刀里要有相当一部分**离任何粗扫刀都远**（>2s），
- * 否则是"同一刀的重复检测"，没有意义。
+ * This gate was fixed in 0.6.x: it used to accept spikes whenever "more cuts were
+ * found", which replaced BBC episode 1's 503 cuts with 8792 (precision dropped to
+ * 6%). Now both conditions must hold:
+ *   (1) it really did find more cuts;
+ *   (2) the post-fill density is still within what "static material" should have
+ *       (≤0.3 cuts/sec) — entry already classified this as PPT/screencast, which
+ *       cannot change the frame 3 times per second.
+ * Plus a novelty check: a substantial share of the filled cuts must be **far from
+ * every coarse cut** (>2s); otherwise it is re-detection of the same cut and meaningless.
  */
 export function shouldTakeSpikes({
   coarse = 0, spikes = 0, winDur = 0, spikeTimes = null, coarseTimes = null,
@@ -65,15 +70,17 @@ export function shouldTakeSpikes({
 }
 
 /**
- * 「丐中丐」档的装一屏：自适应加大最小间隔，直到整段能装进一张图。
+ * Thrifty-tier fit-one-sheet: adaptively widen the minimum interval until the whole segment fits on one sheet.
  *
- * 抽成独立函数是因为**两条检测链路都要用它**：hsv 的切点（`resolveCuts`）和
- * 模型出的切点（`liquid`）。它属于"把刀装进一屏"，不属于"怎么找刀" ——
- * 所以 `liquid` 换了找刀的办法，这一步照样要跑，否则 thrifty 档会开出一堆图。
+ * It is a separate function because **both detection pipelines need it**: the hsv
+ * cut points (`resolveCuts`) and the model-produced cuts (`liquid`). It belongs to
+ * "fitting cuts onto one sheet", not to "how to find cuts" — so even when `liquid`
+ * changes how it finds cuts, this step still runs; otherwise the thrifty tier would
+ * open a pile of sheets.
  *
  * @param {Array<{t:number, score?:number}>} cuts
  * @param {{strategy?:string, capGap?:number}} o
- * @returns {{cuts:Array, trace:string|null}} `trace` 里有合并记录时才非 null
+ * @returns {{cuts:Array, trace:string|null}} `trace` is non-null only when a merge was recorded
  */
 export function capToOneSheet(cuts, { strategy, capGap = 0 } = {}) {
   if (!STRATEGIES[strategy]?.fitOneSheet || cuts.length + 1 <= ONE_SHEET_CAP) {
@@ -92,21 +99,21 @@ export function capToOneSheet(cuts, { strategy, capGap = 0 } = {}) {
 }
 
 /**
- * 跑完整条切点链路。
+ * Runs the full cut-point pipeline.
  *
  * @param {object} o
- * @param {object} o.scan           `scanShots()` 的返回值
- * @param {string} o.scanMode       'mc' | 'abs'（决定极静补刀的分数地板）
- * @param {number} o.capGap         扫描期最小间隔（0 = 不合并）
- * @param {string} o.strategy       档位名（丐中丐要读 fitOneSheet）
- * @param {boolean} o.refineBursts  是否跑爆点细扫
- * @param {boolean} o.textOnly      纯文本模式：跳过所有图像相关的阶段
- * @param {boolean} o.precomputed   复用已有扫描结果：**原样返回**，一个阶段都不跑
+ * @param {object} o.scan           return value of `scanShots()`
+ * @param {string} o.scanMode       'mc' | 'abs' (determines the still-fill score floor)
+ * @param {number} o.capGap         minimum interval from the scan phase (0 = no merging)
+ * @param {string} o.strategy       tier name (thrifty reads fitOneSheet)
+ * @param {boolean} o.refineBursts  whether to run the burst fine scan
+ * @param {boolean} o.textOnly      text-only mode: skips every image-related stage
+ * @param {boolean} o.precomputed   reuse an existing scan result: **returned as-is**, no stage runs
  * @param {number} o.fps
- * @param {number} o.winStart       窗口起点（秒）
- * @param {number} o.winDur         窗口长度（秒）
- * @param {Array}  [o.prints]       逐帧指纹（打标签用）
- * @param {Array}  [o.means]        逐帧亮度均值（打标签用）
+ * @param {number} o.winStart       window start (seconds)
+ * @param {number} o.winDur         window length (seconds)
+ * @param {Array}  [o.prints]       per-frame fingerprints (for tagging)
+ * @param {Array}  [o.means]        per-frame luminance means (for tagging)
  * @returns {{cuts: Array, refinedBursts: Array, trace: string[]}}
  */
 export function resolveCuts({
@@ -116,10 +123,11 @@ export function resolveCuts({
 }) {
   const trace = [];
   let cuts = scan.cuts ?? [];
-  // 复用缓存时不做任何变换：那些阶段跑过一次了，重跑只会因为 stats 缺失而行为不同
+  // When reusing a cached result, apply no transformations: those stages already ran;
+  // rerunning would only behave differently because stats is missing
   if (precomputed) return { cuts, refinedBursts: [], trace };
 
-  // ---- 1. 极静素材补刀：绝对阈值会漏掉"只改了几个像素"的翻页
+  // ---- 1. Still-fill spikes: absolute thresholds miss page turns that "change only a few pixels"
   if ((scan.stats?.length ?? 0) > 20) {
     const perSec = cuts.length / Math.max(1, winDur);
     if (perSec < STILL_PER_SEC) {
@@ -135,7 +143,7 @@ export function resolveCuts({
     }
   }
 
-  // ---- 2. 爆点细扫：粗扫看不见 0.35s 以下的刀
+  // ---- 2. Burst fine scan: the coarse scan cannot see cuts below 0.35s
   let refinedBursts = [];
   if (refineBursts && !textOnly) {
     const r = refineCutsByWindow({
@@ -147,15 +155,15 @@ export function resolveCuts({
     for (const x of r.refined) trace.push(`refine:${x.from}-${x.to}s ${x.coarse}->${x.fine}`);
   }
 
-  // ---- 3. 丐中丐档：自适应加大最小间隔，直到整段能装进一张图
-  // （实现搬到 `capToOneSheet()`：liquid 链路也要用它，两份会漂）
+  // ---- 3. Thrifty tier: adaptively widen the minimum interval until the whole segment fits on one sheet
+  // (implementation moved to `capToOneSheet()`: the liquid pipeline uses it too; two copies would drift)
   {
     const capped = capToOneSheet(cuts, { strategy, capGap });
     if (capped.trace) trace.push(capped.trace);
     cuts = capped.cuts;
   }
 
-  // ---- 4. 打标签：**一个都不删**（删掉误检会让这段在插件眼里变成"完全静止"）
+  // ---- 4. Tagging: **remove nothing** (dropping false positives would make this segment look "fully static" to the plugin)
   if (!textOnly && Array.isArray(prints) && prints.length) {
     cuts = tagCuts(cuts, {
       prints, means, fps, scores: scan.stats?.map((s) => s.score),

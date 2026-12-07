@@ -1,22 +1,27 @@
 /**
- * hwaccel.js — 连续解码走**硬件解码器**（NVDEC / D3D11VA），逐帧 seek 不走。
+ * hwaccel.js - sequential decoding may use a **hardware decoder** (NVDEC / D3D11VA);
+ * per-frame seeking does not.
  *
- * ## 为什么只给扫描用
+ * ## Why scan-only
  *
- * 扫描是"整片顺序解码一遍"，硬件解码的收益来自**每帧成本**：实测同一支 AV1 640×360
- * 212 秒的片子，软解 13.7s、`-hwaccel cuda` 3.9s（3.5×）。
+ * Scanning decodes the whole video once in order, so hardware wins on **per-frame cost**:
+ * measured on the same 212 s AV1 640x360 clip, software took 13.7 s and `-hwaccel cuda`
+ * 3.9 s (3.5x).
  *
- * 取帧正好相反：单帧 `-ss` 每次都要新建一个 CUDA 上下文，实测 8 帧串行
- * 软解 3005ms / cuda 4212ms —— **硬件反而更慢**。所以 `extractFrameRaw` 完全不碰这里。
+ * Frame extraction is the opposite: each single-frame `-ss` build pays for a fresh CUDA
+ * context; measured over 8 serial frames, software took 3005 ms vs cuda 4212 ms -
+ * **hardware is slower there**. So `extractFrameRaw` never touches this module.
  *
- * ## 为什么要探测而不是直接加 `-hwaccel cuda`
+ * ## Why probe instead of just adding `-hwaccel cuda`
  *
- * 三件事都可能不成立：没有 N 卡、卡不支持这个编码（AV1 比 H.264 晚两代）、
- * 驱动没装好。任何一条不成立时 ffmpeg 的行为是**直接失败退出**，而扫描一失败整张分镜就没了。
- * 所以先花一次 ~300ms 试解码 5 帧，成功才在正式扫描里用。
+ * Three assumptions can each be false: no NVIDIA card, the card lacks this codec (AV1 came
+ * two generations after H.264), or a broken driver. When any fails, ffmpeg **exits with
+ * failure** and one scan failure loses the whole sheet. So spend ~300 ms once to decode
+ * 5 frames; only on success does the real scan use hardware.
  *
- * `-hwaccel auto` 不能替代探测：实测在这台机器上它**什么都没选**（13.8s，和软解一样），
- * 因为 ffmpeg 的 auto 只在 `-hwaccel_device` 等条件都齐时才挑硬件。
+ * `-hwaccel auto` cannot replace probing: measured on this machine it **picked nothing**
+ * (13.8 s, same as software), because ffmpeg's auto only chooses hardware when conditions
+ * like `-hwaccel_device` are all met.
  */
 
 import { execFile } from 'node:child_process';
@@ -24,10 +29,12 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 
-/** 探测顺序：NVDEC 优先（AV1/HEVC 支持最全、实测最快），D3D11VA 兜底（Intel/AMD） */
+/** Probe order: NVDEC first (widest AV1/HEVC support, fastest measured), D3D11VA as the
+ * fallback (Intel/AMD). */
 export const HWACCELS = ['cuda', 'd3d11va'];
 
-/** 进程内缓存：key 是 `ffmpegPath|input`。同一部片子反复扫描不要重复探测（进程内同一路径视为同一文件）。 */
+/** In-process cache keyed by `ffmpegPath|input`; repeated scans of the same video must not
+ * re-probe (the same path within one process counts as the same file). */
 const probeCache = new Map();
 
 function explicitChoice(env) {
@@ -35,12 +42,13 @@ function explicitChoice(env) {
   if (!raw) return null;
   if (raw === 'none' || raw === 'off' || raw === '0' || raw === 'false') return { hwaccel: null, forced: true };
   if (HWACCELS.includes(raw)) return { hwaccel: raw, forced: true };
-  // 写错的值不静默吞掉：退回自动，但留一句话，免得以为配上了
+  // A mistyped value is never swallowed silently: fall back to auto, but log one line so
+  // nobody believes the override took effect.
   return { hwaccel: undefined, forced: false, unknown: raw };
 }
 
 /**
- * 这个 ffmpeg + 这个片源能不能硬件解码。
+ * Whether this ffmpeg binary plus this source can hardware-decode.
  *
  * @param {{ffmpegPath:string, input:string, env?:NodeJS.ProcessEnv, timeoutMs?:number}} opts
  * @returns {Promise<'cuda'|'d3d11va'|null>}
@@ -49,32 +57,34 @@ export async function resolveHwaccel({ ffmpegPath, input, env = process.env, tim
   const choice = explicitChoice(env);
   if (choice?.forced) return choice.hwaccel;
   if (env.DSH_HWACCEL_UNKNOWN && choice?.unknown) {
-    process.stderr.write(`[hwaccel] unknown DSH_HWACCEL=${choice.unknown}，按自动探测处理\n`);
+    process.stderr.write(`[hwaccel] unknown DSH_HWACCEL=${choice.unknown}; falling back to auto-probe\n`);
   }
 
   const key = `${ffmpegPath}|${input}`;
   if (probeCache.has(key)) return probeCache.get(key);
 
-  // 只解前 5 帧：编码格式、硬件支持、驱动状态这三件事在头几帧就全部暴露了。
-  // `-v error` + 检查 stderr 里的 "Failed"/"doesn't support"：ffmpeg 对不支持的 hwaccel
-  // 有时 exit 0 但 stderr 报错（format 回退），只看退出码会误判成"可用"。
+  // Decode only the first 5 frames: codec, hardware support and driver state all surface
+  // within them. `-v error` plus a stderr check for "Failed"/"doesn't support": for an
+  // unsupported hwaccel ffmpeg sometimes exits 0 while stderr reports the error (format
+  // fallback), so exit codes alone would misread as "usable".
   for (const hw of HWACCELS) {
     try {
       const { stderr } = await run(ffmpegPath, [
         '-hide_banner', '-v', 'error', '-nostdin',
         '-hwaccel', hw, '-i', input, '-frames:v', '5', '-an', '-sn', '-f', 'null', '-',
       ], { timeout: timeoutMs, maxBuffer: 4 << 20 });
-      // stderr 不是字符串 ⇒ 这个环境的 promisify 把 execFile 的 stderr 丢了
-      // （probe.js 头注释记的宿主实测）。hwaccel 的判断**全靠这段文本**，
-      // 丢了就只能按"看起来成功"放行 —— 而猜错的代价是"扫描直接死"，不是慢。
-      // 所以这里宁可退回软解：拿不到证据就不开硬件。
+      // stderr not a string => this environment's promisify drops execFile's stderr
+      // (recorded in probe.js's header note from host testing). The hwaccel verdict rests
+      // **entirely on that text**; without it we could only wave things through as
+      // "looks successful" - and a wrong guess kills the whole scan rather than slowing it.
+      // So prefer software decoding here: no evidence, no hardware.
       if (typeof stderr !== 'string') continue;
       if (!/Failed|doesn't support|not supported|No device/i.test(stderr)) {
         probeCache.set(key, hw);
         return hw;
       }
     } catch {
-      /* 这一档不可用，试下一档 */
+      /* this tier unavailable, try the next */
     }
   }
   probeCache.set(key, null);

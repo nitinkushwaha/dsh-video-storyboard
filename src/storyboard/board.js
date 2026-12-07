@@ -1,13 +1,15 @@
 /**
- * board.js — 「跑一次分镜要传什么」只有一份定义。
+ * board.js — the single definition of "what gets passed to a storyboard run".
  *
- * storyboard / zoom / watch 三个入口，以前各自手写一遍 runStoryboard 的参数默认值，
- * 三次抄写已经长出了三种行为。收成一处之后，加参数只需要加一次。
+ * The three entry points (storyboard / zoom / watch) each used to hand-write the runStoryboard
+ * argument defaults, and three copies had already grown into three different behaviors.
+ * Centralizing them means a new parameter only needs to be added once.
  *
- * 2026-11-01 的参数收敛（配合档位 + 可变网格）：
- *   cells / sheets / need / maxPerSheet / adaptive / tileFirst / planThresholds 全部删除。
- *   「每张几格」不再是输入 —— 张数是排布器（pack.solve）的结果。
- *   换成三个真正决定画面的旋钮：**帧多少（maxFrames）、多大（strategy）、画布多大（budget）**。
+ * 2026-11-01 parameter consolidation (alongside tiers + the variable grid):
+ *   cells / sheets / need / maxPerSheet / adaptive / tileFirst / planThresholds were all removed.
+ *   "Cells per sheet" is no longer an input — the sheet count is the packer's (pack.solve) output.
+ *   Replaced by three knobs that actually shape the image: **how many frames (maxFrames), how large
+ *   each is (strategy), and how big the canvas is (budget)**.
  */
 
 import { configuredNumber, configuredText, readVideoFile } from './user-config.js';
@@ -19,70 +21,76 @@ import {
   IMAGE_UPSCALE_AREA, MAX_CANVAS_SIDE as TIER_MAX_CANVAS_SIDE, MAX_IMAGE_AREA,
 } from './tiers.js';
 
-/** 三个入口。默认值不同，但都由这里决定。 */
+/** The three entry points. Their defaults differ, but all are decided here. */
 export const BOARD_KINDS = Object.freeze(['board', 'zoom', 'watch']);
 
 /**
- * auto 选档能不能用。**默认开**，两个地方可以关掉：
+ * Whether the auto tier picker may run. **On by default**; two switches turn it off:
  *
- *   - 环境变量 `DSH_STORYBOARD_AUTO=0`（false/off/no 也算）
- *   - `~/.dsh/video.json` 里 `{"storyboard": {"auto": false}}`
+ *   - the `DSH_STORYBOARD_AUTO=0` environment variable (false/off/no also count)
+ *   - `{"storyboard": {"auto": false}}` in `~/.dsh/video.json`
  *
- * 关掉之后默认回到 `compact`，也就是 0.6.0 的默认值 —— 行为可复现，不会因为升级变了口味。
- * 桌面版 DSH 读不到 setx 的环境变量，所以配置文件那条路是必须的。
+ * When disabled, the default falls back to `compact`, i.e. the 0.6.0 default — reproducible
+ * behavior, no surprise flavor change from an upgrade. The desktop DSH cannot read env vars set
+ * via setx, which is why the config-file path exists at all.
  */
 export function autoStrategyEnabled() {
   const env = process.env.DSH_STORYBOARD_AUTO;
   if (env !== undefined && env !== '') {
     return !/^(0|false|off|no)$/i.test(String(env).trim());
   }
-  // 走 user-config 的唯一入口：路径规则（DSH_HOME / USERPROFILE / HOME）和"坏文件按空配置"
-  // 只在那边写一次。以前这里自己又拼了一遍路径、又 parse 了一遍 —— 同一份 video.json
-  // 一次调用读两次盘，且两份的容错口径可以慢慢长歪。
+  // Go through user-config's single entry point: the path rules (DSH_HOME / USERPROFILE / HOME) and
+  // "treat a bad file as empty config" are written only there. This code used to re-derive the path
+  // and re-parse video.json itself — one call hit the disk twice for the same file, and two copies
+  // of error handling can slowly drift apart.
   const v = readVideoFile()?.storyboard?.auto;
   if (typeof v === 'boolean') return v;
   if (typeof v === 'string') return !/^(0|false|off|no)$/i.test(v.trim());
   return true;
 }
 
-/** board 的默认策略。model 不点名时用它：auto（可关）> compact。 */
+/** board's default strategy. Used when the model does not name one: auto (disablable) > compact. */
 export function defaultBoardStrategy() {
   return autoStrategyEnabled() ? AUTO_STRATEGY : DEFAULT_STRATEGY;
 }
 
 /**
- * `<detail>` → 每格给多少字。**这里定义一次**，storyboard / zoom / watch 共用。
- * 60/120/400 是实测出来的：中文台词比图贵得多，med 比"每格硬切 180 字"还便宜 12%。
+ * `<detail>` → how many characters per cell. **Defined once here**, shared by
+ * storyboard / zoom / watch. 60/120/400 are empirically tuned: dialogue text costs far more than
+ * images, and med runs 12% cheaper than "hard-capping every cell at 180 characters".
  */
 export const DETAIL_CHARS = Object.freeze({ low: 60, med: 120, high: 400 });
 export const charsForDetail = (detail) => DETAIL_CHARS[detail] ?? DETAIL_CHARS.med;
 
 /**
- * 画布的像素预算范围。**常量只有一份**（在 tiers.js），这里只做转出，避免两处各写一个 800。
+ * The canvas pixel budget range. **The constants live only in tiers.js**; this file just re-exports
+ * them so two places don't each hardcode an 800.
  *
- * 上限 = 1300×1300（官方现行的缩放目标，见 tiers.MAX_CANVAS_SIDE 的注释）；
- * **默认 = 360k**，也就是 16:9 的 800×450 —— 与 0.6.1 之前的输出**逐像素相同**。
- * 以前默认写 640k 却被单边 800 卡成 360k，等于"说要 640k、实际只给 360k"；
- * 现在默认直接是 360k，参数和结果对得上，想要更大的画布自己给 budget。
+ * Cap = 1300×1300 (the official current resize target, see the tiers.MAX_CANVAS_SIDE comment);
+ * **default = 360k**, i.e. 800×450 at 16:9 — **pixel-identical to pre-0.6.1 output**.
+ * The default used to say 640k but was clamped to 360k by the 800 side cap, effectively "asking
+ * for 640k while only ever giving 360k". Now the default is simply 360k so parameter and result
+ * agree; pass a bigger budget yourself if you want a larger canvas.
  */
 export const MAX_CANVAS_SIDE = TIER_MAX_CANVAS_SIDE;
 export const MAX_BUDGET = MAX_IMAGE_AREA;
 export const DEFAULT_BUDGET = TIER_DEFAULT_BUDGET;
 
 /**
- * 出图几何：像素预算（会被夹到 [64k, 1300²]）。
+ * Output geometry: the pixel budget (clamped to [64k, 1300²]).
  *
- * 旧版按 `size` 把像素预算 / 每张几格 / 下载清晰度绑在一起，结果是
- * small 允许 16 格、large 反而只允许 9 格 —— 方向和直觉是反的。现在只有一个数。
+ * The old version tied the pixel budget / cells per sheet / download resolution together via
+ * `size`, with the result that small allowed 16 cells while large only got 9 — backwards from
+ * intuition. Now there is a single number.
  */
 export function boardGeometry(args = {}) {
   const raw = Number(args.budget);
   const requested = Number.isFinite(raw) && raw > 0
     ? Math.min(MAX_BUDGET, Math.max(64_000, Math.round(raw)))
     : DEFAULT_BUDGET;
-  // **地板**：小于 544² 的图计费时一律按 544² 收（`tiers.imageTokens`），
-  // 所以给一个更小的预算只会更糊、不会更便宜。这里抬到地板，并把"抬过"记下来，
-  // 清单会写明 —— 不能偷偷改用户给的数。
+  // **Floor**: images below 544² are billed at 544² (`tiers.imageTokens`), so a smaller budget only
+  // buys more blur, never savings. Raise the area to the floor here and record that it happened —
+  // the manifest states it; silently rewriting the user's number is not allowed.
   const budget = Math.max(IMAGE_UPSCALE_AREA, requested);
   return {
     budget,
@@ -92,8 +100,9 @@ export function boardGeometry(args = {}) {
 }
 
 /**
- * `<detail>` 决定每格给多少字。只有故事板/zoom 用它，watch 用自己的总预算。
- * 这里是"什么时候开 OCR"的唯一判据：要能引用原话（high）才值得花 3 秒做硬字幕校正。
+ * `<detail>` decides the characters per cell. Only storyboard/zoom use it; watch has its own total
+ * budget. This is also the sole criterion for enabling OCR: only when original dialogue can be
+ * quoted (high) is it worth spending 3 seconds on hard-subtitle correction.
  */
 export function ocrFor(args = {}, detail = args.detail ?? 'med') {
   if (args.ocr === true) return true;
@@ -102,11 +111,12 @@ export function ocrFor(args = {}, detail = args.detail ?? 'med') {
 }
 
 /**
- * `quality` → 下载高度（工具契约承诺过的东西，见 tool-spec/help）。
+ * `quality` → download height (something the tool contract promises, see tool-spec/help).
  *
- * 以前这里**只读 `scanHeight`**：模型按文档传 `quality:"high"`，下载高度一点没变、
- * 清单里也不提，属于"文档说有、代码没有"的静默失效。两档映射本来就不同
- * （分镜的格子小、zoom 要细节），所以按 kind 分表，别硬凑成一张。
+ * This used to **read only `scanHeight`**: the model passed `quality:"high"` per the docs, yet the
+ * download height never changed and the manifest never mentioned it — a silent failure where the
+ * docs promised what the code didn't do. The two mappings genuinely differ (board cells are small;
+ * zoom wants detail), so keep one table per kind instead of forcing them together.
  */
 const QUALITY_HEIGHT = Object.freeze({
   board: Object.freeze({ low: 360, medium: 720, high: 1080 }),
@@ -120,11 +130,13 @@ function qualityHeight(args = {}, kind = 'board') {
 }
 
 function fetchOptionsFor(args = {}, kind = 'board', geom = null) {
-  // 下载清晰度跟着**格子最大尺寸**走，不再跟着预算的"名义值"走：
-  // 默认画布 800×450 的 1 档格子就是整幅，720p（1280×720）已是 1.6 倍超采样，再高只是白下。
-  // 阈值 300k 是"画布能放下 800×450"的分界：过了它就该给 720p，所以**默认 360k 仍然是 720p**，
-  // 换画布口径不会偷偷把抓帧降到 480p（那样输出的像素就不是原来那张了）。
-  // 优先级：`scanHeight`（精确值）> `quality`（档位名）> 按画布算的默认值。
+  // Download resolution tracks the **largest cell size**, not the budget's "nominal" value:
+  // on the default 800×450 canvas a tier-1 cell is the whole frame, and 720p (1280×720) is already
+  // 1.6x oversampling — anything higher is a wasted download.
+  // The 300k threshold marks "canvas large enough to hold 800×450": past it you want 720p, so the
+  // **default of 360k still gets 720p**. Changing the canvas budget must not silently drop frame
+  // grabs to 480p (the output would stop being the same pixels).
+  // Priority: `scanHeight` (exact value) > `quality` (tier name) > the canvas-derived default.
   const byQuality = qualityHeight(args, kind);
   const scanHeight = args.scanHeight
     ?? byQuality
@@ -133,19 +145,23 @@ function fetchOptionsFor(args = {}, kind = 'board', geom = null) {
     cookies: args.cookies,
     allowAnonymous: args.allowAnonymous === true,
     scanHeight,
-    // 键里带清晰度：zoom / 陪看的本地副本只做探测和兜底，隔壁已有同一条链接的副本就直接用，
-    // 不为一个兜底文件重新解析 + 重新下载（匿名重下高清会 503，2026-11-02 实报）。
-    // **分镜不能开**：它的本地副本就是产出源，清晰度必须严格照参数走。
+    // The cache key includes resolution: the local copy for zoom / watch exists only for probing
+    // and as a fallback, so if another cached copy of the same URL is already there just reuse it
+    // instead of re-resolving + re-downloading for a fallback file (anonymous HD re-downloads hit
+    // 503; reported 2026-11-02).
+    // **Must stay off for board**: its local copy IS the output source, so resolution must follow
+    // the parameters exactly.
     ...(kind !== 'board' ? { reuseCached: true } : {}),
-    // zoom 回原始流取高清：它是"看细节"的，不该被 board 的像素预算拖低。
-    // `quality` 在 zoom 上说的是"特写高度"，所以两个高度一起跟着它走。
+    // zoom goes back to the original stream for HD: it is "looking at detail" and must not be
+    // dragged down by board's pixel budget.
+    // On zoom `quality` means "close-up height", so both heights follow it together.
     ...(kind === 'zoom' ? { zoomHeight: args.zoomHeight ?? byQuality ?? 1080 } : {}),
   };
 }
 
 /**
- * 把 maxFrames / maxSheets 夹到合理范围。
- * **0 / 负数 / 非数字 = 沿用 fallback**（board 的 fallback 是 0，也就是"不封顶"）。
+ * Clamp maxFrames / maxSheets into a sane range.
+ * **0 / negative / non-numeric = keep the fallback** (board's fallback is 0, meaning "no cap").
  */
 export function clampFrames(v, fallback) {
   const n = Math.round(Number(v));
@@ -154,34 +170,39 @@ export function clampFrames(v, fallback) {
 }
 
 /**
- * 组装 runStoryboard 的参数。
+ * Assemble the runStoryboard arguments.
  *
- * @param {object} args 工具参数（或它们的合并结果）
+ * @param {object} args tool arguments (or their merged result)
  * @param {{kind?: 'board'|'zoom'|'watch', frameSource?: object|null}} [o]
- * @returns {object} 直接喂给 runStoryboard
+ * @returns {object} passed straight to runStoryboard
  */
 export function boardOptions(args = {}, { kind = 'board', frameSource = null } = {}) {
   if (!BOARD_KINDS.includes(kind)) throw new RangeError(`unknown board kind: ${kind}`);
   const detail = args.detail ?? 'med';
   const geom = boardGeometry(args);
-  // 旧名在这里就归一化（quality→full / frugal→compact…），下层的日志和清单只认新名
+  // Legacy names are normalized here (quality→full / frugal→compact…); lower layers' logs and
+  // manifests only know the new names.
   /**
-   * 用户级配置（`~/.dsh/video.json`）读一次，下面 strategy 和 tierMap 共用。
+   * User-level config (`~/.dsh/video.json`) is read once and shared by the strategy and tierMap
+   * blocks below.
    *
-   * 读一次而不是各读各的：这个函数在每次调用都会跑，多读一遍盘只为了省一行代码不划算。
+   * One read, not one per knob: this function runs on every call, and an extra disk read just to
+   * save a line of code is not worth it.
    */
   const userCfg = readVideoFile();
   const sbCfg = userCfg && typeof userCfg.storyboard === 'object' && !Array.isArray(userCfg.storyboard)
     ? userCfg.storyboard
     : {};
   /**
-   * 取帧算法（`~/.dsh/video.json` 的顶层 `sceneDetector` / `liquidModel`）。
+   * Frame-picking algorithm (top-level `sceneDetector` / `liquidModel` in `~/.dsh/video.json`).
    *
-   * **默认是 `lnn`**（`shadow.js:DEFAULT_SCENE_DETECTOR`）。所以"什么都没配"时这里
-   * 也会往下传 `sceneDetector: 'liquid'` —— 以前默认 hsv 时是"一个字段都不加"，
-   * 那条"默认配置下输出逐字节不变"的保证随着改默认一起失效了，别再照旧注释理解。
+   * **The default is `lnn`** (`shadow.js:DEFAULT_SCENE_DETECTOR`). So even with nothing configured
+   * this still passes `sceneDetector: 'liquid'` down — under the old hsv default not a single field
+   * was added, which silently voided the "byte-identical output under default config" guarantee.
+   * Don't read older comments that assume otherwise.
    *
-   * 想回到纯像素差分：配置里写 `"sceneDetector": "hsv"`，或工具参数传 `sceneDetector: 'hsv'`。
+   * To go back to plain pixel differencing: set `"sceneDetector": "hsv"` in the config, or pass
+   * `sceneDetector: 'hsv'` as a tool argument.
    */
   const scene = readSceneConfig(userCfg);
   const sceneOpts = scene.mode === 'hsv'
@@ -190,14 +211,17 @@ export function boardOptions(args = {}, { kind = 'board', frameSource = null } =
       sceneDetector: scene.mode,
       ...(scene.model ? { liquidModel: scene.model } : {}),
       ...(scene.stride > 1 ? { shadowStride: scene.stride } : {}),
-      // 默认 `tap`（帧复用）；只有显式写 `decode` 才回退成"模型自己再解一遍"
+      // Default is `tap` (frame reuse); only an explicit `decode` falls back to "the model decodes
+      // frames itself"
       ...(scene.frames === 'decode' ? { shadowFrames: 'decode' } : {}),
       shadowLog: scene.logPath,
     };
   const wanted = resolveStrategy(args.strategy);
   const configuredStrategy = resolveStrategy(sbCfg.strategy);
-  // 不点名 → auto（可被关掉，见 autoStrategyEnabled）；点名就照办，`auto` 也是合法值。
-  // 调用方没传才看配置 —— 设置页写的默认值不该压掉某一次调用的显式指定。
+  // Unnamed → auto (disablable, see autoStrategyEnabled); a named strategy is honored as-is, and
+  // `auto` itself is a legal value.
+  // The config is consulted only when the caller passed nothing — a settings-page default must not
+  // override an explicit per-call choice.
   const picked = wanted || configuredStrategy;
   const strategy = picked === AUTO_STRATEGY
     ? AUTO_STRATEGY
@@ -207,12 +231,13 @@ export function boardOptions(args = {}, { kind = 'board', frameSource = null } =
     from: args.from ?? 0,
     to: args.to ?? 0,
     pick: args.pick ?? 'mid',
-    // 场景检测器（默认 hsv 时这里什么都不加，见上面 sceneOpts）
+    // Scene detector (with the hsv default this block adds nothing, see sceneOpts above)
     ...sceneOpts,
-    // `readSceneConfig` 的"认不出这个名字"提示必须往下传：以前只传归一后的 mode，
-    // 于是配置写错的算法名会被静默换成默认算法，清单里一个字都不提
+    // `readSceneConfig`'s "unrecognized name" note must be passed down: only the normalized mode
+    // used to be forwarded, so a mistyped algorithm name was silently swapped for the default and
+    // the manifest never said a word about it.
     ...(scene.note ? { sceneNote: scene.note } : {}),
-    // 三个调试旋钮原样透传（undefined 时 pipeline 用自己的默认值）
+    // The three debug knobs pass through verbatim (pipeline applies its own defaults when undefined)
     ...(args.scanGap !== undefined ? { scanGap: args.scanGap } : {}),
     ...(args.integral !== undefined ? { integral: args.integral } : {}),
     ...(args.integralSeconds !== undefined ? { integralSeconds: args.integralSeconds } : {}),
@@ -224,10 +249,10 @@ export function boardOptions(args = {}, { kind = 'board', frameSource = null } =
     ocr: ocrFor(args, detail),
     fetchOptions: fetchOptionsFor(args, kind, geom),
     /**
-     * 档位映射表（pipeline 在策略之后应用）。
+     * Tier remap table (the pipeline applies it after the strategy).
      *
-     * 三层优先序，和 `cutFloor` 一致：本次调用显式传的 > `video.json` 的
-     * `storyboard.tierMap`（设置页写的默认值）> 不传（不做映射）。
+     * Same three-level precedence as `cutFloor`: explicitly passed on this call >
+     * `storyboard.tierMap` in `video.json` (the settings-page default) > absent (no remap).
      */
     ...(() => {
       const explicit = args.tierMap && typeof args.tierMap === 'object' && !Array.isArray(args.tierMap)
@@ -243,13 +268,15 @@ export function boardOptions(args = {}, { kind = 'board', frameSource = null } =
   if (kind === 'zoom') {
     return {
       ...base,
-      // zoom 就是"看细节"：帧少、每帧往大里给（quality = 每帧升一档，1 档不再升）
+      // zoom is "look closer": few frames, each as large as possible (full = bump every frame a
+      // tier; tier 1 stays)
       strategy: resolveStrategy(args.strategy) in STRATEGIES ? resolveStrategy(args.strategy) : 'full',
       maxFrames: clampFrames(args.maxFrames, 9),
-      maxSheets: clampFrames(args.maxSheets, 1),   // zoom 默认一张图：几格大的
-      // 一个 23 秒长镜头在窗口里可能一个切点都没有 —— 至少等分到 4 帧，否则"重看"只给一张
+      maxSheets: clampFrames(args.maxSheets, 1),   // zoom defaults to one sheet: a few large cells
+      // A 23s long take may contain no cut at all in this window — split evenly into at least 4
+      // frames, otherwise "re-watch" gets a single frame
       minFrames: 4,
-      // 统一档位：n 帧铺成 √n×√n 的一张图（6 帧 → 1/3 档 2 行 3 个；9 帧 → 3×3 满格）
+      // Uniform tier: n frames laid out as a √n×√n sheet (6 → 1/3 tier, 2 rows × 3; 9 → 3×3 full)
       uniformTier: 'auto',
       budget: geom.budget,
       maxCanvasSide: geom.maxCanvasSide,
@@ -260,11 +287,11 @@ export function boardOptions(args = {}, { kind = 'board', frameSource = null } =
   if (kind === 'watch') {
     return {
       ...base,
-      // 陪看一段 60–90 秒，5 帧够讲清"这一段发生了什么"
+      // watch covers a 60–90s span; 5 frames suffice to convey "what happened in this stretch"
       strategy: resolveStrategy(args.strategy) in STRATEGIES ? resolveStrategy(args.strategy) : 'compact',
       maxFrames: clampFrames(args.maxFrames, 5),
-      maxSheets: clampFrames(args.maxSheets, 1),   // 陪看一段只发一张图
-      minFrames: 4,                                 // 陪看也别只给一帧
+      maxSheets: clampFrames(args.maxSheets, 1),   // a watch span sends exactly one sheet
+      minFrames: 4,                                 // even watch should not return a single frame
       budget: geom.budget,
       maxCanvasSide: geom.maxCanvasSide,
       frameSource,
@@ -274,11 +301,12 @@ export function boardOptions(args = {}, { kind = 'board', frameSource = null } =
   return {
     ...base,
     strategy,
-    // 切点判定下限。三层优先序，与项目里其它配置一致：
-    //   ① 本次调用显式传的 args.cutFloor
-    //   ② ~/.dsh/video.json 里的 storyboard.cutFloor（设置页写的默认值）
-    //   ③ 不传 —— scanShots 按口径取默认（mc:80 / abs:12）
-    // 这是"这段素材该怎么切"的入口：80 适合纪录片/电影，60 适合短视频/快剪。
+    // Cut-point threshold floor. Three-level precedence, consistent with the rest of this project:
+    //   ① args.cutFloor explicitly passed on this call
+    //   ② storyboard.cutFloor in ~/.dsh/video.json (the settings-page default)
+    //   ③ absent — scanShots applies its own defaults (mc:80 / abs:12)
+    // This is the entry point for "how aggressively to cut this footage": 80 suits film/documentary,
+    // 60 suits short-form / fast-cut video.
     ...(() => {
       const explicit = Number(args.cutFloor);
       const v = Number.isFinite(explicit) && explicit > 0
@@ -286,34 +314,38 @@ export function boardOptions(args = {}, { kind = 'board', frameSource = null } =
         : configuredNumber(userCfg, 'storyboard.cutFloor', { min: 1, max: 255 });
       return v ? { cutFloor: Math.min(255, Math.round(v)) } : {};
     })(),
-    // 七道阈值取哪一套（`~/.dsh/video.json` 的 `storyboard.tierCurve`）。
-    // 认不出来的名字在 thresholdsFor 里退回 docx，这里只负责把配置读出来。
+    // Which of the seven-threshold tables to use (`storyboard.tierCurve` in `~/.dsh/video.json`).
+    // Unknown names fall back to docx inside thresholdsFor; this block only reads the config.
     ...(() => {
       const v = configuredText(userCfg, 'storyboard.tierCurve');
       return v ? { tierCurve: v } : {};
     })(),
     /**
-     * 帧率归一化（`storyboard.timeNormalize`，**默认开**）。
+     * Frame-rate normalization (`storyboard.timeNormalize`, **on by default**).
      *
-     * 关了就是老口径：窗宽恒 100 帧，60fps 素材会被判成 2 档（30fps 是 4 档）。
-     * 只有"想复现旧分镜"时才该关。
+     * Turning it off restores the old semantics: a fixed 100-frame window judges 60fps footage as
+     * tier 2 (30fps gets tier 4). Only "reproducing an old storyboard" warrants turning it off.
      */
     ...(() => {
       const v = configuredText(userCfg, 'storyboard.timeNormalize');
       if (v === null || v === undefined || String(v).trim() === '') return {};
       return { timeNormalize: !/^(0|false|off|no)$/i.test(String(v).trim()) };
     })(),
-    // **默认不封顶**：帧数由切点决定，张数由排布决定，用户要看多少就给多少
+    // **No cap by default**: cuts decide the frame count, packing decides the sheet count; give the
+    // user as much as they asked for
     maxFrames: clampFrames(args.maxFrames, 0),
     maxSheets: clampFrames(args.maxSheets, 0),
     budget: geom.budget,
-    // 预算被地板抬过（<544² 一分钱不省）时把原值带上，清单要写明白
+    // When the floor raised the budget (<544² saves nothing), carry the original value along —
+    // the manifest has to say so plainly
     ...(geom.floorRaisedFrom ? { budgetFloorRaisedFrom: geom.floorRaisedFrom } : {}),
     maxCanvasSide: geom.maxCanvasSide,
     textOnly: args.textOnly === true,
-    // 预演：只扫描 + 排布，回报切点数与各档代价，不出图（也是"先看刀数再选档"的入口）
+    // Dry run: scan + pack only, report cut counts and per-tier costs without emitting images
+    // (also the entry point for "check the cut density before picking a tier")
     planOnly: args.dryRun === true,
-    // 自动分段：只传 from 时，窗口默认这么长（秒）；0 = 一直看到片尾
+    // Auto segmenting: when only `from` is given, the window defaults to this many seconds;
+    // 0 = run all the way to the end
     ...(Number(args.segment) > 0 ? { segment: Math.round(Number(args.segment)) } : {}),
   };
 }

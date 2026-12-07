@@ -1,25 +1,30 @@
 /**
- * shadow-report.js — 把 `shadow-cuts.jsonl` 读成人能判断的东西。
+ * shadow-report.js — turns `shadow-cuts.jsonl` into something a human can judge.
  *
- * ## 为什么需要它
+ * ## Why it exists
  *
- * shadow 每跑一段素材就往日志里追加一行。单看一行只能知道"这一段差多少"，
- * 而"要不要把切点换成模型出"是个**跨素材**的判断 —— 需要看：
+ * shadow appends one log line per material segment it runs. A single line only says
+ * "how far off this segment was"; whether to switch cuts to model output is a
+ * **cross-material** judgment — it requires looking at:
  *
- *   1. 有效读数有几条（`ok:false`、两边都是 0 刀、截断的都不算）；
- *   2. 加权后的分歧率（按刀数加权，不是把几个百分比取平均 —— 刀多的段更可信）；
- *   3. 分歧的分布（<3% / 3~8% / 8~15% / >15%），一支片子掉进 >15% 就说明那类素材不认。
+ *   1. how many valid reads there are (`ok:false`, both sides at 0 cuts, and
+ *      truncated ones do not count);
+ *   2. the weighted divergence rate (weighted by cut counts, not an average of
+ *      percentages — segments with more cuts are more trustworthy);
+ *   3. the divergence distribution (<3% / 3~8% / 8~15% / >15%); a piece falling into
+ *      >15% means that material type is not recognized.
  *
- * 这一层只做**陈述**，不做决定：判据（3%~8% 正常、>15% 不适用）写在交接文档里，
- * 工具只把它算出来并标出来，免得每次都靠人肉对照时间戳。
+ * This layer only **reports**; it does not decide: the criteria (3%~8% normal,
+ * >15% inapplicable) live in the handoff doc — the tool merely computes and flags
+ * them, so nobody has to eyeball timestamps by hand every time.
  *
- * 纯函数：输入日志文本，输出结构。不读盘、不打印，方便单测。
+ * Pure functions: log text in, structure out. No disk reads, no printing — easy to unit-test.
  */
 
-/** 干净读数的门槛：少于这么多条就还判断不了。 */
+/** Threshold for clean reads: below this count, no judgment is possible yet. */
 export const MIN_VALID_READS = 20;
 
-/** 分歧率的分档（右开）。与交接里的判据同一套数。 */
+/** Divergence-rate buckets (right-open). Same numbers as the handoff criteria. */
 export const BUCKETS = Object.freeze([
   { name: '<3%', max: 0.03 },
   { name: '3~8%', max: 0.08 },
@@ -27,7 +32,7 @@ export const BUCKETS = Object.freeze([
   { name: '>15%', max: Infinity },
 ]);
 
-/** 一行 JSONL → 记录。坏行（截断写坏、手改过）直接丢掉，不让它把整份日志读废。 */
+/** One JSONL line → record. Bad lines (corrupted mid-write, hand-edited) are dropped outright so they cannot spoil the whole log. */
 export function parseShadowLog(text) {
   const out = [];
   for (const line of String(text ?? '').split('\n')) {
@@ -36,32 +41,33 @@ export function parseShadowLog(text) {
     try {
       const r = JSON.parse(s);
       if (r && typeof r === 'object') out.push(r);
-    } catch { /* 坏行跳过 */ }
+    } catch { /* bad line skipped */ }
   }
   return out;
 }
 
-/** 当前日志口径版本（`shadow.js` 写进每行）。缺这个字段 = 旧口径，时间基准可能不同。 */
+/** Current log schema version (`shadow.js` writes it into every line). Missing field = old schema; the time base may differ. */
 export const LOG_VERSION = 1;
 
 /**
- * 一条记录为什么"不算有效读数"。空数组 = 有效。
+ * Why a record "does not count as a valid read". Empty array = valid.
  *
- * **0/0 是最容易骗人的一种**：`divergenceRate` 兜底成 0，看起来"完全一致"，
- * 实际上是两边都没出点（录屏素材就这样）。拿它当证据会得出反向结论。
+ * **0/0 is the most deceptive case**: `divergenceRate` falls back to 0, which looks
+ * like "perfect agreement", but in fact neither side produced cuts (screencast
+ * material is exactly like this). Using it as evidence yields the reverse conclusion.
  */
 export function flagsOf(r) {
   const f = [];
-  if (r?.ok !== true) f.push(`失败：${r?.error ?? '未知'}`);
-  if (!(Number(r?.v) >= LOG_VERSION)) f.push('旧口径（时间基准可能不同）');
-  if (r?.truncated) f.push('截断');
-  if (Number(r?.stride) > 1) f.push(`降采样 ×${r.stride}`);
-  if (Number(r?.cutsHsv) === 0 && Number(r?.cutsLiquid) === 0) f.push('两边都是 0 刀');
-  else if (Number(r?.cutsHsv) === 0 || Number(r?.cutsLiquid) === 0) f.push('只有一边出点');
+  if (r?.ok !== true) f.push(`failed: ${r?.error ?? 'unknown'}`);
+  if (!(Number(r?.v) >= LOG_VERSION)) f.push('old log schema (time base may differ)');
+  if (r?.truncated) f.push('truncated');
+  if (Number(r?.stride) > 1) f.push(`downsampled ×${r.stride}`);
+  if (Number(r?.cutsHsv) === 0 && Number(r?.cutsLiquid) === 0) f.push('both sides at 0 cuts');
+  else if (Number(r?.cutsHsv) === 0 || Number(r?.cutsLiquid) === 0) f.push('only one side produced cuts');
   return f;
 }
 
-/** 分档：落在哪个区间（用分歧率，0 = 完全一致）。缺值返回 null —— **别把 null 当 0**。 */
+/** Bucketing: which interval the rate falls in (0 = perfect agreement). Missing value returns null — **do not treat null as 0**. */
 export function bucketOf(rate) {
   if (rate === null || rate === undefined || rate === '') return null;
   const v = Number(rate);
@@ -70,15 +76,15 @@ export function bucketOf(rate) {
 }
 
 /**
- * 汇总一批记录。
+ * Summarizes a batch of records.
  *
- * @param {object[]} records `parseShadowLog()` 的输出
+ * @param {object[]} records output of `parseShadowLog()`
  * @returns {{rows:object[], totals:object, buckets:object, verdict:object}}
  */
 export function summarizeShadow(records = []) {
   const rows = [];
   const buckets = Object.fromEntries(BUCKETS.map((b) => [b.name, 0]));
-  let valid = 0;              // 有效读数 = 两边都出点、没失败、没截断、没降采样
+  let valid = 0;              // valid read = both sides produced cuts, no failure, not truncated, not downsampled
   let sumHsv = 0;
   let sumLiquid = 0;
   let sumAgreed = 0;
@@ -116,13 +122,13 @@ export function summarizeShadow(records = []) {
   const totalCuts = sumHsv + sumLiquid;
   const totals = {
     records: records.length,
-    /** 有效读数：两边都出点、没失败、没截断、没降采样 ——**判断只能靠这些** */
+    /** Valid reads: both sides produced cuts, no failure, not truncated, not downsampled — **judgment can rest only on these** */
     usable: valid,
     failed,
     sumHsv,
     sumLiquid,
     sumAgreed,
-    /** 按刀数加权：`1 - 2Σagreed/Σ(hsv+liquid)`。没有有效读数时是 null。 */
+    /** Weighted by cut counts: `1 - 2Σagreed/Σ(hsv+liquid)`. null when there are no valid reads. */
     rate: totalCuts === 0 ? null : +(1 - (2 * sumAgreed) / totalCuts).toFixed(3),
   };
 
@@ -130,7 +136,8 @@ export function summarizeShadow(records = []) {
 }
 
 /**
- * 结论分三档。措辞刻意保守：工具不替人决定要不要切 `liquid`。
+ * Verdicts come in three levels. Deliberately conservative wording: the tool does
+ * not decide for you whether to switch to `liquid`.
  *
  * @param {{usable:number, rate:number|null}} totals
  */
@@ -140,22 +147,23 @@ export function verdictOf(totals) {
   if (n === 0) {
     return {
       level: 'insufficient',
-      text: '还没有一条有效读数。需要"两边都出点"的素材（有硬切的真人剪辑片）——'
-        + '录屏/动效片两边都是 0 刀，读数没有信息量。',
+      text: 'No valid reads yet. Needs material where "both sides produce cuts" '
+        + '(live-action footage with hard cuts) — screencasts/motion-graphics clips '
+        + 'sit at 0 cuts on both sides, so the read carries no information.',
     };
   }
   if (n < MIN_VALID_READS) {
     return {
       level: 'insufficient',
-      text: `有效读数 ${n} 条，还不够（门槛 ${MIN_VALID_READS} 条）。加权分歧率 ${rate === null ? '—' : `${(rate * 100).toFixed(1)}%`} 只能当参考。`,
+      text: `${n} valid reads, not enough yet (threshold is ${MIN_VALID_READS}). The weighted divergence rate ${rate === null ? '—' : `${(rate * 100).toFixed(1)}%`} is reference only.`,
     };
   }
-  if (rate === null) return { level: 'insufficient', text: '有效读数里两边都没出点，无法计算。' };
+  if (rate === null) return { level: 'insufficient', text: 'Neither side produced cuts among the valid reads; cannot compute a rate.' };
   if (rate <= 0.08) {
-    return { level: 'promising', text: `加权分歧率 ${(rate * 100).toFixed(1)}%，落在 3%~8% 的正常带里 —— 这时才值得讨论切 liquid。` };
+    return { level: 'promising', text: `Weighted divergence rate ${(rate * 100).toFixed(1)}%, inside the 3%~8% normal band — only now is switching to liquid worth discussing.` };
   }
   if (rate > 0.15) {
-    return { level: 'risky', text: `加权分歧率 ${(rate * 100).toFixed(1)}% 超过 15% —— 模型不认这类素材，这时切 liquid 会出事。` };
+    return { level: 'risky', text: `Weighted divergence rate ${(rate * 100).toFixed(1)}% exceeds 15% — the model does not handle this material; switching to liquid now will cause trouble.` };
   }
-  return { level: 'watch', text: `加权分歧率 ${(rate * 100).toFixed(1)}%，介于 8%~15% —— 先看 onlyHsv 的样本是不是假切点。` };
+  return { level: 'watch', text: `Weighted divergence rate ${(rate * 100).toFixed(1)}%, between 8%~15% — first check whether the onlyHsv samples are false cuts.` };
 }

@@ -1,14 +1,15 @@
 /**
- * settings/server.js — 插件自己的本机设置页与 API。
+ * settings/server.js - the plugin's own local settings page and API.
  *
- * 页面本体仍是独立 HTML，供工具返回的 URL 直接打开；DSH 里的设置页由
- * lib/client.js 用原生 React 表单渲染，直接调用同一套 API，不再套 iframe。
+ * The page itself remains standalone HTML, opened directly via the URL a tool returns; the
+ * in-DSH settings page is rendered by lib/client.js as a native React form calling the same
+ * API, with no iframe wrapper.
  *
- * 安全边界：
- *  - 只有本机 webServer 存在时才注册；
- *  - 页面 URL 带 32 字节随机 token，API 同时校验 header；
- *  - API 只接受 JSON、限制 body 大小、不返回 key；
- *  - 不做“一键安装”，避免把任意命令执行暴露给浏览器。
+ * Security boundaries:
+ *  - registered only when a local webServer exists;
+ *  - the page URL carries a 32-byte random token, and the API validates the header too;
+ *  - the API accepts JSON only, caps body size, and never returns the key;
+ *  - no "one-click install", keeping arbitrary command execution out of browser reach.
  */
 
 import { checkEnvironment } from './deps.js';
@@ -24,17 +25,19 @@ const INDEX_GLOBAL = '__DSH_VIDEO_STORYBOARD_SETTINGS__';
 export const SETTINGS_TOOL_NAME = 'video_storyboard_settings';
 
 /**
- * 设置页工具的**契约部分**（name / description / parameters / output）。
+ * The **contract part** of the settings-page tool (name / description / parameters / output).
  *
- * 单独抽出来只为一件事：它是**第六个**工具，schema 同样每轮重发。
- * `test/manifest.test.mjs` 的体积守门要能称到它 —— 建工具对象需要 webServer，
- * 测试里造不出来；契约在这里就可以直接 `JSON.stringify`。
+ * Split out for one reason: this is the **sixth** tool and its schema rides along with every
+ * turn too. `test/manifest.test.mjs`'s size gate must be able to weigh it - building the
+ * live tool object needs a webServer, which tests cannot construct; the contract alone can
+ * be `JSON.stringify`ed right here.
  */
 export function settingsToolSpec() {
   return {
     name: SETTINGS_TOOL_NAME,
-    // 描述只说"能干什么、回什么"。**别写 GUI 里还有一份同样的设置页** ——
-    // 那是给人看的，模型每轮要为这句话付一次钱。
+    // The description states only "what it does, what comes back". **Do not mention the
+    // duplicate settings page inside the GUI** - that is for humans, and the model would
+    // pay for those words every single turn.
     description: 'Open the local settings page (ASR on/off, API key, endpoint/model/language, '
       + 'browser port, read-only dependency check). Returns a tokenized local URL; '
       + 'secrets are never returned.',
@@ -80,7 +83,7 @@ function readBody(req) {
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > MAX_BODY) {
-        reject(new Error('请求体太大'));
+        reject(new Error('request body too large'));
         req.destroy();
         return;
       }
@@ -89,7 +92,7 @@ function readBody(req) {
     req.on('end', () => {
       const text = Buffer.concat(chunks).toString('utf8');
       if (!text) return resolve({});
-      try { resolve(JSON.parse(text)); } catch { reject(new Error('请求体不是合法 JSON')); }
+      try { resolve(JSON.parse(text)); } catch { reject(new Error('request body is not valid JSON')); }
     });
     req.on('error', reject);
   });
@@ -117,7 +120,7 @@ export function createSettingsPage({ ctx, env = process.env, log = () => {} } = 
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       if (url.pathname === PAGE_PATH) {
-        if (!sameToken(url.searchParams.get('token'), token)) return json(res, 403, { error: 'token 无效' });
+        if (!sameToken(url.searchParams.get('token'), token)) return json(res, 403, { error: 'invalid token' });
         const html = settingsPage();
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
@@ -128,7 +131,7 @@ export function createSettingsPage({ ctx, env = process.env, log = () => {} } = 
         return;
       }
       if (!url.pathname.startsWith(API_PREFIX + '/')) return json(res, 404, { error: 'not found' });
-      if (!sameToken(req.headers['x-settings-token'], token)) return json(res, 401, { error: 'token 无效' });
+      if (!sameToken(req.headers['x-settings-token'], token)) return json(res, 401, { error: 'invalid token' });
 
       const action = url.pathname.slice(API_PREFIX.length);
       if (req.method === 'GET' && action === '/state') {
@@ -136,7 +139,7 @@ export function createSettingsPage({ ctx, env = process.env, log = () => {} } = 
       }
       if (req.method === 'POST' && action === '/save') {
         const body = await readBody(req);
-        if (!body || typeof body !== 'object') throw new Error('请求体必须是对象');
+        if (!body || typeof body !== 'object') throw new Error('request body must be an object');
         if (body.asr !== undefined) writeAsrSettings(body.asr, env);
         if (body.video !== undefined) writeVideoSettings(body.video, env);
         return json(res, 200, statePayload(ctx, env));
@@ -156,7 +159,8 @@ export function createSettingsPage({ ctx, env = process.env, log = () => {} } = 
   try {
     routeDispose = webServer.register({ kind: 'prefix', path: PAGE_PATH, handler: handle });
   } catch (e) {
-    // 路由被占或 webServer 正在关闭时不拖垮插件；工具会给出 null。
+    // Do not drag the plugin down when the route is taken or webServer is shutting
+    // down; the tool will report null instead.
     log('[dsh-video-storyboard] settings page unavailable: ' + String(e?.message ?? e));
     return null;
   }
@@ -187,10 +191,10 @@ export function createSettingsPage({ ctx, env = process.env, log = () => {} } = 
         url,
         available: true,
         text: [
-          '视频分镜设置页：',
+          'Video Storyboard settings page:',
           url,
-          '在浏览器打开；页面里的 API 用这个 URL 的 token 校验，不要把它发给别人。',
-          '设置保存到 asr.json / video.json，下一次工具调用生效。',
+          'Open it in a browser; the page API validates with this URL\'s token - do not share it.',
+          'Settings persist to asr.json / video.json and take effect on the next tool call.',
         ].join('\n'),
       };
     },

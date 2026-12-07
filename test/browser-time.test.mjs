@@ -1,38 +1,40 @@
 /**
- * browser-time.test.mjs — 从浏览器读真实播放位置。
+ * browser-time.test.mjs — reading the real playback position from the browser.
  *
- * 这条是给"SMTC 刷新太稀疏"兜底的：浏览器里的 `currentTime` 是毫秒级真值。
- * 但它是**显式开启**的（要带 --remote-debugging-port 启动），而且必须排除宿主自己的页面。
+ * This is the fallback for "SMTC refreshes too sparsely": `currentTime` inside the browser
+ * is a millisecond-accurate truth. But it is **opt-in** (the browser must start with
+ * --remote-debugging-port), and the host's own pages must be excluded.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { hasDebugPort, listTargets, pickVideoTarget, probeBrowser, readBrowserPosition } from '../src/storyboard/browser-time.js';
 
-test('端口没开就返回 null（不抛错，不打扰）', async () => {
-  const port = 6553;                       // 没人监听
+test('returns null when the port is closed (no throw, no noise)', async () => {
+  const port = 6553;                       // nobody listens
   assert.equal(await listTargets({ port, timeoutMs: 400 }), null);
   assert.equal(await hasDebugPort({ port }), false);
   assert.equal(await readBrowserPosition({ port, timeoutMs: 400 }), null);
 });
 
 /**
- * probeBrowser 存在的唯一理由：**"浏览器没开"和"开着但没视频"必须能被区分出来**。
- * 以前两者都只是 `null`，上层于是拿"有没有位置"去猜"浏览器在不在"。
+ * The sole reason probeBrowser exists: **"browser not running" and "running but no video"
+ * must be distinguishable**. Both used to be plain `null`, and the upper layer had to infer
+ * "is the browser there" from "is there a position".
  */
-test('probeBrowser: 没配端口 → unconfigured（不是 closed，也不是 error）', async () => {
+test('probeBrowser: no port configured → unconfigured (not closed, not error)', async () => {
   const r = await probeBrowser({ port: null });
   assert.equal(r.state, 'unconfigured');
   assert.equal(r.port, null);
 });
 
-test('probeBrowser: 端口不通 → closed', async () => {
+test('probeBrowser: port unreachable → closed', async () => {
   const r = await probeBrowser({ port: 6553, timeoutMs: 400 });
   assert.equal(r.state, 'closed');
   assert.equal(r.port, 6553);
 });
 
-test('挑目标时 C站 页面优先', () => {
+test('target picking prefers Bilibili pages', () => {
   const targets = [
     { type: 'page', id: 'a', url: 'https://example.com/', webSocketDebuggerUrl: 'ws://a' },
     { type: 'page', id: 'b', url: 'https://www.bilibili.com/video/BV1xx', webSocketDebuggerUrl: 'ws://b' },
@@ -41,12 +43,12 @@ test('挑目标时 C站 页面优先', () => {
   assert.equal(pickVideoTarget(targets).id, 'b');
 });
 
-test('没有页面目标就 null（不是抛错）', () => {
+test('null when there are no page targets (not a throw)', () => {
   assert.equal(pickVideoTarget([]), null);
   assert.equal(pickVideoTarget([{ type: 'service_worker', url: 'x' }]), null);
 });
 
-test('file:// 地址能还原成本地路径（本地视频用浏览器打开时靠它）', async () => {
+test('file:// URLs decode back to local paths (how locally opened videos become inputs)', async () => {
   const { fileUrlToPath } = await import('../src/storyboard/browser-time.js');
   assert.equal(fileUrlToPath('file:///D:/a%20b.mp4'), 'D:/a b.mp4');
   assert.equal(fileUrlToPath('file:///D:/JiJiDown/x.mp4'), 'D:/JiJiDown/x.mp4');
@@ -55,7 +57,7 @@ test('file:// 地址能还原成本地路径（本地视频用浏览器打开时
   assert.equal(fileUrlToPath(null), null);
 });
 
-test('端口配置可以写在 ~/.dsh/video.json（桌面版读不到 setx 的 env）', async () => {
+test('port config can live in ~/.dsh/video.json (the desktop build cannot see setx env vars)', async () => {
   const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -63,12 +65,12 @@ test('端口配置可以写在 ~/.dsh/video.json（桌面版读不到 setx 的 e
 
   const home = await mkdtemp(join(tmpdir(), 'vcfg-'));
   try {
-    // 没有文件 + 没有 env → 没开
+    // No file + no env → not enabled
     assert.equal(configuredPort({ DSH_HOME: home }), null);
-    // 文件里写了端口 → 用它
+    // Port in the file → use it
     await writeFile(join(home, 'video.json'), JSON.stringify({ browserPort: 9444 }), 'utf8');
     assert.equal(configuredPort({ DSH_HOME: home }), 9444);
-    // 显式关掉
+    // Explicitly disabled
     await writeFile(join(home, 'video.json'), JSON.stringify({ browserPort: false }), 'utf8');
     assert.equal(configuredPort({ DSH_HOME: home }), null);
   } finally {
@@ -76,15 +78,15 @@ test('端口配置可以写在 ~/.dsh/video.json（桌面版读不到 setx 的 e
   }
 });
 
-test('cookie 能转成 Netscape 格式（yt-dlp 认这个）', async () => {
+test('cookies convert to Netscape format (what yt-dlp understands)', async () => {
   const { cookiesToNetscape } = await import('../src/storyboard/browser-time.js');
   const txt = cookiesToNetscape([
     { name: 'SESSDATA', value: 'abc%2C123', domain: '.bilibili.com', path: '/', expires: 1800000000, secure: true },
     { name: 'buvid3', value: 'x', domain: 'www.bilibili.com', path: '/', expires: -1, secure: false },
-    { value: 'no-name' },                       // 脏数据要跳过
+    { value: 'no-name' },                       // dirty data must be skipped
   ]);
   const lines = txt.split('\n').filter((l) => l && !l.startsWith('#'));
-  assert.equal(lines.length, 2, '只有两条有效 cookie');
+  assert.equal(lines.length, 2, 'exactly two valid cookies');
   assert.match(lines[0], /^\.bilibili\.com\tTRUE\t\/\tTRUE\t1800000000\tSESSDATA\tabc%2C123$/);
   assert.match(lines[1], /^www\.bilibili\.com\tFALSE\t\/\tFALSE\t0\tbuvid3\tx$/);
 });

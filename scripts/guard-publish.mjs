@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /**
- * guard-publish.mjs — `npm publish` 前的一道闸门。
+ * guard-publish.mjs — a gate in front of `npm publish`.
  *
- * 为什么需要它：`npm pack/publish` 打包的是**磁盘上的工作区**，跟 git 提交完全无关。
- * 0.5.11 就是在这个误解下发的 —— 工作区里留着别人未提交的改动，一起被打进了包里。
- * 现在反过来：**只要工作区不干净，就拒绝发布**。想发就先 commit（或 stash）到干净状态，
- * 这样"发出去的"和"仓库里的"永远是同一份东西。
+ * Why it exists: `npm pack/publish` packs **the working tree on disk**, entirely unrelated
+ * to git commits. 0.5.11 shipped under exactly that misconception — uncommitted changes
+ * left in the working tree went out with the package. Now it is the other way around:
+ * **refuse to publish while the working tree is dirty**. To ship, first commit (or stash)
+ * to a clean state, so "what got published" and "what is in the repo" are always the same.
  *
- * 直接跑：`node scripts/guard-publish.mjs`（只看状态，不发包）。
+ * Run directly: `node scripts/guard-publish.mjs` (status check only, does not publish).
  */
 import { execFileSync } from 'node:child_process';
 
@@ -19,7 +20,7 @@ let dirty;
 try {
   dirty = git(['status', '--porcelain']);
 } catch (e) {
-  console.error(`guard-publish: 读不到 git 状态（${e.message.split('\n')[0]}）—— 跳过检查`);
+  console.error(`guard-publish: cannot read git status (${e.message.split('\n')[0]}) — skipping the check`);
   process.exit(0);
 }
 
@@ -28,17 +29,17 @@ if (dirty) {
   const show = lines.slice(0, 12).map((l) => `  ${l}`).join('\n');
   console.error([
     '',
-    '✗ 拒绝发布：工作区有未提交的改动。',
+    '✗ publish rejected: the working tree has uncommitted changes.',
     '',
-    '  npm publish 打包的是**磁盘文件**，不是 git 提交 —— 这些改动会被原样发出去。',
-    `  当前 ${lines.length} 处：`,
+    '  npm publish packs **files on disk**, not git commits — these changes would ship as-is.',
+    `  Currently ${lines.length} path(s):`,
     show,
-    lines.length > 12 ? `  …（还有 ${lines.length - 12} 处）` : '',
+    lines.length > 12 ? `  …(${lines.length - 12} more)` : '',
     '',
-    '  想发布：先 git add / git commit（或 git stash）到干净状态，再重跑。',
+    '  To publish: git add / git commit (or git stash) to a clean state first, then rerun.',
     '',
   ].filter(Boolean).join('\n'));
   process.exit(1);
 }
 
-console.log('guard-publish: 工作区干净，可以发布。');
+console.log('guard-publish: working tree clean, safe to publish.');

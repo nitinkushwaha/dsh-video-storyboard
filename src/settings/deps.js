@@ -1,8 +1,10 @@
 /**
- * settings/deps.js — 设置页的“环境自检”。只读、不安装、不下载。
+ * settings/deps.js - the settings page's "environment self-check". Read-only; installs
+ * nothing, downloads nothing.
  *
- * 插件不替用户装 ffmpeg/yt-dlp：那是宿主机器的软件，静默下载既慢又不可审计。
- * 这里只回答“在不在、版本是多少”，把安装命令和官方链接留给页面。
+ * The plugin never installs ffmpeg/yt-dlp for the user: that is software on the host
+ * machine, and silent downloads are both slow and unauditable. We only answer "is it there
+ * and which version", leaving install commands and official links to the page.
  */
 
 import { execFile } from 'node:child_process';
@@ -23,9 +25,9 @@ async function version(command, args) {
   try {
     const { stdout, stderr } = await run(command, args, { timeout: TIMEOUT, windowsHide: true, maxBuffer: 64 * 1024 });
     const text = String(stdout || stderr).trim().split(/\r?\n/)[0].slice(0, 120);
-    return { ok: true, detail: text || '已安装' };
+    return { ok: true, detail: text || 'installed' };
   } catch (e) {
-    return { ok: false, detail: e?.code === 'ENOENT' ? '未找到' : String(e?.message ?? e).slice(0, 120) };
+    return { ok: false, detail: e?.code === 'ENOENT' ? 'not found' : String(e?.message ?? e).slice(0, 120) };
   }
 }
 
@@ -53,24 +55,24 @@ function downloadFor(id, platform = process.platform) {
         downloadUrl: win
           ? 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
           : 'https://ffmpeg.org/download.html',
-        downloadLabel: win ? '下载 FFmpeg zip' : '下载 FFmpeg',
+        downloadLabel: win ? 'Download FFmpeg zip' : 'Download FFmpeg',
       };
     case 'ytdlp':
       return {
         downloadUrl: win
           ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
           : 'https://github.com/yt-dlp/yt-dlp/releases/latest',
-        downloadLabel: win ? '下载 yt-dlp.exe' : '下载 yt-dlp',
+        downloadLabel: win ? 'Download yt-dlp.exe' : 'Download yt-dlp',
       };
     case 'python':
       return {
         downloadUrl: win ? 'https://www.python.org/downloads/windows/' : 'https://www.python.org/downloads/',
-        downloadLabel: '下载 Python',
+        downloadLabel: 'Download Python',
       };
     case 'speech':
       return {
         downloadUrl: 'https://huggingface.co/FunAudioLLM/SenseVoiceSmall',
-        downloadLabel: '模型页面',
+        downloadLabel: 'Model page',
       };
     default:
       return {};
@@ -79,48 +81,53 @@ function downloadFor(id, platform = process.platform) {
 
 function hostSpeech(ctx, env) {
   const service = ctx?.get?.('speechToText');
-  if (!service) return { ok: false, detail: '宿主未提供 speechToText（仍可走 HTTP ASR）' };
+  if (!service) return { ok: false, detail: 'host provides no speechToText (HTTP ASR still works)' };
   const snap = service.snapshot?.();
   const id = snap?.selection?.providerId;
   const provider = snap?.providers?.find((p) => p.id === id);
-  if (!provider) return { ok: false, detail: '没有选中的本地语音提供方' };
+  if (!provider) return { ok: false, detail: 'no local speech provider selected' };
   const phase = provider.preparation?.phase;
   const model = join(dshHome(env), 'speech-to-text', 'sensevoice', 'models', 'sensevoice-onnx', 'model.int8.onnx');
   return {
     ok: phase === 'ready' || phase === 'standby',
-    detail: `${provider.id} · ${phase ?? '未准备'} · 模型${existsSync(model) ? '已下载' : '未下载'}`,
+    detail: `${provider.id} - ${phase ?? 'not prepared'} - model ${existsSync(model) ? 'downloaded' : 'not downloaded'}`,
   };
 }
 
 /**
- * yt-dlp 在哪 —— **必须和真正跑的时候用同一个发现逻辑**，否则设置页会撒谎。
+ * Where is yt-dlp - **must use the exact discovery logic of a real run**, otherwise the
+ * settings page lies.
  *
- * 以前这里只 `spawn('yt-dlp')` 裸命令；而实际运行时 `discoverYtdlp()` 除了 PATH，
- * 还会扫 pip 的 Scripts 目录（`%APPDATA%\\Python\\Python3XX\\Scripts`）。
- * 结果是"pip 装好、实际能用，但 UI 写着未找到"，用户以为自己没装（社区实报）。
+ * This used to spawn the bare `yt-dlp` command, while at runtime `discoverYtdlp()` also
+ * scans pip's Scripts directory (`%APPDATA%\\Python\\Python3XX\\Scripts`) beyond PATH.
+ * Result: "installed via pip, actually works, yet the UI says not found" - users assumed
+ * they had never installed it (community report).
  */
 async function ytdlpStatus(env) {
   try {
     const found = await discoverYtdlp({ env });
-    return { ok: true, detail: found.version ? `${found.version} · ${found.bin}` : String(found.bin) };
+    return { ok: true, detail: found.version ? `${found.version} - ${found.bin}` : String(found.bin) };
   } catch (e) {
-    const tried = Array.isArray(e?.tried) && e.tried.length ? `，试过 ${e.tried.length} 处` : '';
-    return { ok: false, detail: `未找到（PATH 与 pip 的 Scripts 目录都没有${tried}）` };
+    const tried = Array.isArray(e?.tried) && e.tried.length ? `, tried ${e.tried.length} locations` : '';
+    return { ok: false, detail: `not found (neither PATH nor pip's Scripts directories${tried})` };
   }
 }
 
-/** 版本号里的大版本；`python --version` 有的写 stdout 有的写 stderr，version() 两边都收 */
+/** Major version from the output; some `python --version` builds print to stdout, others
+ * to stderr - version() collects both */
 function pythonMajor(detail) {
   const m = /Python\s+(\d+)/i.exec(String(detail || ''));
   return m ? Number(m[1]) : null;
 }
 
 /**
- * Python 在哪 —— **必须和真正跑 OCR 时用同一套候选链**（`pythonCandidates`）。
+ * Where is Python - **must use the same candidate chain as a real OCR run**
+ * (`pythonCandidates`).
  *
- * 以前这里只试 `python` / `py`：macOS 上 Homebrew 装出来的命令叫 `python3`，
- * 而且从 Finder / 程序坞启动的 DSH 拿不到登录 shell 的 PATH（`/opt/homebrew/bin` 不在里面），
- * 于是"明明装了 Python，设置页还让你再下载一遍" —— 和上面 yt-dlp 那一行是同一个坑。
+ * This used to try only `python` / `py`: on macOS the Homebrew-installed command is named
+ * `python3`, and DSH launched from Finder / the Dock never sees a login shell's PATH
+ * (`/opt/homebrew/bin` is absent), so "Python clearly installed, yet the settings page asks
+ * you to download it again" - the same trap as the yt-dlp row above.
  *
  * @returns {Promise<{ok:boolean, detail:string, command?:string}>}
  */
@@ -128,13 +135,14 @@ export async function pythonStatus(env = process.env, { candidates = pythonCandi
   const tried = [];
   for (const command of candidates) {
     const probe = await version(command, ['--version']);
-    // Python 2 也会回 0，但插件要的是 3（rapidocr 只支持 3.8+）：别把它算成"装好了"。
+    // Python 2 also exits 0, but the plugin needs 3 (rapidocr supports only 3.8+): do not
+    // count it as "installed".
     if (probe.ok && (pythonMajor(probe.detail) ?? 3) >= 3) {
-      return { ok: true, detail: `${probe.detail} · ${command}`, command };
+      return { ok: true, detail: `${probe.detail} - ${command}`, command };
     }
     tried.push(command);
   }
-  return { ok: false, detail: tried.length ? `未找到（试过 ${tried.length} 个解释器）` : '未找到' };
+  return { ok: false, detail: tried.length ? `not found (tried ${tried.length} interpreters)` : 'not found' };
 }
 
 /** @returns {Promise<Array<{id:string,label:string,ok:boolean,detail:string}>>} */
@@ -146,18 +154,18 @@ export async function checkEnvironment(ctx, env = process.env) {
   const speech = hostSpeech(ctx, env);
   const video = readVideoSettings(env);
   const port = video.browserPort;
-  const browser = port ? await portOpen(port) : { ok: false, detail: '未配置 browserPort' };
+  const browser = port ? await portOpen(port) : { ok: false, detail: 'browserPort not configured' };
   const rows = [
     { id: 'ffmpeg', label: 'ffmpeg', ...ffmpeg },
     { id: 'ffprobe', label: 'ffprobe', ...ffprobe },
     { id: 'ytdlp', label: 'yt-dlp', ...ytdlp },
     { id: 'python', label: 'Python', ...python },
-    { id: 'speech', label: '本地 ASR（SenseVoice）', ...speech },
+    { id: 'speech', label: 'Local ASR (SenseVoice)', ...speech },
     {
       id: 'browser',
-      label: `浏览器调试端口 :${port ?? '未配置'}`,
+      label: `Browser debug port :${port ?? 'not configured'}`,
       ok: Boolean(browser.ok),
-      detail: browser.ok ? '可连接' : browser.detail,
+      detail: browser.ok ? 'reachable' : browser.detail,
     },
   ];
   return rows.map((row) => ({ ...row, ...downloadFor(row.id) }));

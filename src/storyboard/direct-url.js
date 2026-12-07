@@ -1,11 +1,13 @@
 /**
- * direct-url.js — 高清直链：只给 zoom 取几帧用，不落盘、不留档。
+ * direct-url.js — high-res direct links: used only to grab a few frames for zoom, never
+ * written to disk, never persisted.
  *
- * 从 fetch.js 拆出来的。它和 fetchMedia 是**两条完全不同的路**：
- * fetchMedia 要一份完整的本地低清片（几十 MB、可缓存、可重读）；
- * 这里只要一个带签名的临时 URI（2–6 帧、几次 HTTP seek 就作废）。
+ * Split out of fetch.js. It and fetchMedia are **two entirely different paths**:
+ * fetchMedia wants a complete local low-res copy (tens of MB, cacheable, re-readable);
+ * this only wants a signed temporary URI (2–6 frames; a few HTTP seeks and it is void).
  *
- * 直链**只存在进程内存里**：落盘的凭证比多花 2.4 秒危险得多。
+ * Direct links **live only in process memory**: a credential written to disk is far more
+ * dangerous than spending another 2.4 seconds.
  */
 
 import {
@@ -15,16 +17,17 @@ import {
 import { assertFetchableUrlResolved, normalizeUrl } from './url.js';
 
 /**
- * 直链是有签名的临时凭证，只在进程内存里留一会儿。
- * 为什么值得记：storyboard 已经跑过一次 `-J`（2.4 s），zoom 紧接着再来一次纯属浪费；
- * 而且 zoom 之后往往还有第二个 zoom。
- * 过期就丢——**绝不落盘**，落盘的凭证比多花 2.4 秒危险得多。
+ * Direct links are signed temporary credentials, kept in process memory for a short while.
+ * Why worth remembering: the storyboard sheet has already run `-J` once (2.4s); zoom
+ * immediately running it again is pure waste; and a second zoom often follows the first.
+ * Expired entries are dropped — **never written to disk**; a credential on disk is far more
+ * dangerous than another 2.4 seconds.
  */
 const directCache = new Map();
 
 export function rememberDirect(normalizedUrl, height, info) {
   directCache.set(`${normalizedUrl}|${height}`, { ...info, storedAt: Date.now() });
-  // 顺手清掉过期的，避免长会话里无限膨胀
+  // Also drop expired entries so long sessions do not grow unbounded
   if (directCache.size > 64) {
     const now = Date.now();
     for (const [key, value] of directCache) {
@@ -47,12 +50,13 @@ export function __clearDirectCache() {
   directCache.clear();
 }
 
-/** 从 yt-dlp 的 formats 里挑一条不超过 height 的最好画面轨 */
+/** Pick the best video track not exceeding height from yt-dlp's formats */
 export function pickVideoFormat(formats, height) {
   const video = formats.filter((f) => f.vcodec && f.vcodec !== 'none');
   if (video.length === 0) return null;
-  // **按短边比，不按 height**：竖屏视频的 height 是长边（1080x1920），用 height<=1080 会把
-  // 1080x1920 排除、退到 480x852 —— 清单写着 1080p，实际给的是 852（issue #9）。
+  // **Compare by short side, not height**: a portrait video's height is the long edge
+  // (1080x1920), so height<=1080 would exclude 1080x1920 and fall back to 480x852 — the
+  // manifest claims 1080p while what actually plays is 852 (issue #9).
   const short = (f) => Math.min(f.height ?? 0, f.width ?? 0) || (f.height ?? 0);
   const below = video
     .filter((f) => !f.height || short(f) <= height)
@@ -60,7 +64,7 @@ export function pickVideoFormat(formats, height) {
   return below[0] ?? [...video].sort((a, b) => short(a) - short(b))[0];
 }
 
-/** 从 `-J` 的结果里直接挑出 zoom 要用的那一档直链（不下载任何东西）。 */
+/** Pick the direct-link tier zoom needs straight from the `-J` result (downloads nothing). */
 export function directFromSummary(summary, height) {
   return directFromFormat(pickVideoFormat(summary?.formats, height));
 }
@@ -73,14 +77,16 @@ function directFromFormat(chosen) {
     height: chosen.height ?? null,
     userAgent: chosen.http_headers?.['User-Agent'] || DEFAULT_UA,
     referer: chosen.http_headers?.Referer || null,
-    // B 站直链带 deadline（约 2 小时）；拿不到就按 90 分钟算，宁可早重解析
+    // Bilibili direct links carry a deadline (about 2 hours); without one assume 90
+    // minutes — better to re-resolve early than late
     expiresAt: Number.isFinite(deadline) && deadline > 0 ? deadline * 1000 : Date.now() + 90 * 60 * 1000,
   };
 }
 
 /**
- * 拿一条**只含画面**的高清直链（zoom 用），不落盘。
- * 先查进程内缓存（storyboard 那次 `-J` 已经顺手记下了），miss 才真解析。
+ * Get a **video-only** high-res direct link (for zoom), never written to disk.
+ * Checks the in-process cache first (the storyboard run's `-J` already recorded it along
+ * the way); only on miss does it actually resolve.
  *
  * @returns {Promise<{url:string, height:number, userAgent:string, referer:string|null, expiresAt:number}>}
  */
@@ -130,11 +136,13 @@ export async function resolveDirectUrl(input, opts = {}) {
 }
 
 /**
- * 把直链记录归一成管线认识的 `frameSource` 形状。
+ * Normalize a direct-link record into the `frameSource` shape the pipeline understands.
  *
- * 两条来源的字段名不一样：`fetch.js` 的 frameSource 用 `uri`，`resolveDirectUrl` 用 `url`，
- * 而 `pipeline.js` 只读 `frameSource.uri`。不归一的话，"重新解析成功"的那条直链会被静默丢掉，
- * 高清 zoom 退回本地低清 —— 症状是输出与扫描档 zoom 逐字节相同，清单却照样写着 reads 1080p。
+ * The two sources disagree on field names: `fetch.js`'s frameSource uses `uri`,
+ * `resolveDirectUrl` uses `url`, and `pipeline.js` reads only `frameSource.uri`. Without
+ * normalization, the direct link from a successful re-resolution gets silently dropped and
+ * high-res zoom falls back to the local low-res copy — the symptom is output byte-identical
+ * with a scan-tier zoom while the manifest still claims reads 1080p.
  *
  * @param {{uri?:string,url?:string,userAgent?:string,referer?:string,height?:number,expiresAt?:number}|null} direct
  * @returns {{uri:string,userAgent?:string,referer?:string,height?:number,expiresAt?:number}|null}

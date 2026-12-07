@@ -1,18 +1,23 @@
 /**
- * storyboard/register.js — 视频识别那七个工具的注册入口
- * （storyboard / zoom / probe / locate / subtitles / index / danmaku / help）。
+ * storyboard/register.js - registration entry point for the seven video-recognition tools
+ * (storyboard / zoom / probe / locate / subtitles / index / danmaku / help).
  *
- * 七个工具都在这一个目录里：schema 在 `./tool-spec.js`，handler 在 `../tools/`，注册在这里。
- * `video_help` 是唯一不出图的：它只印 `./help.js` 那份手册，替 schema 里那些"一辈子问不到
- * 两次"的调优说明省常驻 token。
- * `video_index` / `video_danmaku` 是唯一**不解码**的：都走 B 站公开接口
- * （`./sprite-index.js` / `./danmaku.js`），和另外五个"本地取帧"的工具是两条资源路径，
- * 所以它们是并列的工具而不是某个工具的模式。
- * 陪看（`watch_together`）曾经和这里对称，现在是另一个包 `dsh-watch-together`。
+ * All of them live in this one directory: schemas in `./tool-spec.js`, handlers in
+ * `../tools/`, registration here.
+ * `video_help` is the only one that never produces images: it prints the manual from
+ * `./help.js`, sparing the always-resident tokens that the schema's "asked maybe twice a
+ * lifetime" tuning notes would otherwise cost.
+ * `video_index` / `video_danmaku` are the only ones that **never decode**: both go through
+ * Bilibili's public API (`./sprite-index.js` / `./danmaku.js`) - a separate resource path
+ * from the other five "local frame extraction" tools, which is why they are standalone
+ * tools rather than modes of another tool.
+ * Watch-together (`watch_together`) used to mirror this file; it now lives in the separate
+ * `dsh-watch-together` package.
  *
- * 为什么 handler 没跟着搬进 `storyboard/`：那四个 handler 加起来 154 行，且都被
- * `test/schema-audit.test.mjs` 按 `src/tools/*.js` 扫；搬家的收益只是好看，
- * 而陪看的 handler 必须搬是因为它要跟插件一起走。**该拆的拆，不该拆的不动。**
+ * Why the handlers did not move into `storyboard/`: those add up to 154 lines and are
+ * scanned by `test/schema-audit.test.mjs` under `src/tools/*.js`; moving them would be
+ * cosmetic, whereas the watch handler had to move because it ships with its own plugin.
+ * **Split what must be split, leave the rest alone.**
  */
 
 import {
@@ -29,9 +34,9 @@ import * as videoIndex from '../tools/video-index.js';
 import * as zoom from '../tools/zoom.js';
 
 /**
- * @param {(spec: object) => object} defineTool  宿主的 defineTool
- * @param {object} ctx  宿主上下文（存图用）
- * @returns {object[]} 已经 `defineTool()` 好的工具
+ * @param {(spec: object) => object} defineTool  the host's defineTool
+ * @param {object} ctx  host context (used to store images)
+ * @returns {object[]} tools already passed through `defineTool()`
  */
 export function storyboardTools(defineTool, ctx) {
   return [
@@ -40,11 +45,13 @@ export function storyboardTools(defineTool, ctx) {
     defineTool({ ...probeToolSpec(), execute: (args) => probe.execute(ctx, args) }),
     defineTool({ ...locateToolSpec(), execute: (args) => locate.execute(ctx, args) }),
     defineTool({ ...subtitlesToolSpec(), execute: (args) => subtitles.execute(ctx, args) }),
-    // 索引排在取图工具之后：它是"先看一眼全片有什么"的便宜入口，但主力仍是 storyboard/zoom
+    // The index sits after the image tools: a cheap "glance at what is in the whole video"
+    // entry, while storyboard/zoom remain the workhorses
     defineTool({ ...indexToolSpec(), execute: (args) => videoIndex.execute(ctx, args) }),
-    // 弹幕是纯文本旁路数据，和索引同一条路（pagelist → 公开接口），也不解码
+    // Danmaku is plain-text side data on the same path as the index (pagelist -> public
+    // API); it never decodes either
     defineTool({ ...danmakuToolSpec(), execute: (args) => danmaku.execute(ctx, args) }),
-    // 手册放在最后：它不该排在四个能干活的工具前面抢注意力。
+    // The manual comes last: it must not outrank the four working tools for attention.
     defineTool({ ...helpToolSpec(), execute: (args) => help.execute(ctx, args) }),
   ];
 }

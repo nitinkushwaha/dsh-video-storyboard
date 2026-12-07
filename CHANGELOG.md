@@ -2,1375 +2,1375 @@
 
 ## [0.8.5] - 2026-12-06
 
-### Fixed — `quality` 参数从来没被读过（文档说有、代码没有）
+### Fixed — the `quality` parameter was never read (documented, but absent from code)
 
-`tool-spec` 与 `help` 一直写着"`quality` 选下载高度（low/medium/high = 360/720/1080）"，
-但 `fetchOptionsFor()` 只读 `scanHeight` —— 模型传 `quality:"high"` 下载高度一点不变，
-清单里也一个字不提。现在按 kind 分表映射（board 360/720/1080、zoom 480/720/1080），
-`scanHeight` 仍然优先；zoom 的 `quality` 同时管两个高度（它说的是"特写高度"）。
+`tool-spec` and `help` always claimed "`quality` picks the download height (low/medium/high = 360/720/1080)",
+but `fetchOptionsFor()` only read `scanHeight` — passing `quality:"high"` changed the download height not at all,
+now mapped per kind into separate tables (board 360/720/1080, zoom 480/720/1080),
+`scanHeight` still wins; zoom's `quality` governs both heights at once (it means "close-up height").
 
-### Fixed — `video_subtitles` 的 `times` 是"写了却永远收不到"
+### Fixed — `video_subtitles`'s `times`: written but never received
 
-handler 读 `args.times`、校验器也验它，但 schema 里没有这个参数 —— 宿主按 schema 过滤，
-模型传了也到不了 handler。已补上声明，并把 `test/schema-audit` 的覆盖面从 5 个工具扩到 8 个
-（subtitles / index / danmaku 一直不在审计里，这个口子就是它漏出去的）。
+The handler reads `args.times` and the validator checks it, but the schema never declared the argument — the host filters by schema,
+so a model-supplied value never reaches the handler. The declaration is added, and `test/schema-audit`'s coverage widens from 5 tools to 8
+(subtitles / index / danmaku were never in the audit — that is exactly the hole this slipped through).
 
-### Fixed — 配置里写错取帧算法名会静默降级
+### Fixed — a mistyped frame-tiering algorithm name in config silently degraded
 
-`readSceneConfig()` 认出"canny"这类名字时会生成一句 note，但 `boardOptions()` 只往下传归一后的
-`mode`，note 被丢掉 —— 用户改了配置、什么都没发生、清单里也不提。现在 note 透传到清单；
-同时删掉 `pipeline.js` 里那条要求 `sceneMode === 'hsv'` 的判断（默认算法改成 lnn 之后它永远不成立）。
+`readSceneConfig()` generates a note when it recognizes names like "canny", but `boardOptions()` only forwarded the normalized
+`mode`, dropping the note — the user changed config, nothing happened, and the manifest said nothing. The note now passes through to the manifest;
+Also removes the `sceneMode === 'hsv'` check in `pipeline.js` (never true again once the default algorithm became lnn).
 
-### Fixed — 硬件解码在拿不到 stderr 时按"成功"处理
+### Fixed — hardware decode treated as "success" when stderr is unavailable
 
-`hwaccel.js` 靠 stderr 里的 "Failed / doesn't support" 判断"exit 0 但其实回退了软解"。
-如果宿主那版 `promisify(execFile)` 丢了 stderr（`probe.js` 头注释记过这个坑），正则测试
-`/re/.test(undefined)` 恒为 false → 不可用的 hwaccel 被缓存起来一直复用。
-现在拿不到 stderr 就直接跳过这一档（退回软解，宁可慢不可死）。
+`hwaccel.js` relied on "Failed / doesn't support" appearing in stderr to catch "exit 0 but actually fell back to software decoding".
+If the host's `promisify(execFile)` drops stderr (a trap already noted in `probe.js`'s header comment), the regex test
+`/re/.test(undefined)` is always false → an unusable hwaccel got cached and reused forever.
+Now, with no stderr available, that tier is skipped outright (falling back to software decode — slower beats dead).
 
-### Fixed — ASR 端点探测失败时定时器不清
+### Fixed — timers not cleared when ASR endpoint probing fails
 
-`clearTimeout` 写在 `await fetch` 后面那一行，而端点没起来时 fetch 必然 reject（常态分支）——
-每次探测留一个活动定时器，CLI 退出被白白拖住 1.5~3 秒。两处都挪进 `finally`。
+`clearTimeout` sat on the line after `await fetch`, and when the endpoint is down fetch always rejects (the normal branch) —
+every probe left a live timer behind, holding CLI exit for 1.5–3 s for nothing. Both spots move into `finally`.
 
-### Changed — 同一个事实只留一处
+### Changed — each fact lives in exactly one place
 
-- `SIGNIFICANT_PAD = 0.005` 与写在清单里的字面量 `0.005` 是同一个判据，改用常量。
-- "多开一张图的代价"以前三处各写 `1.02`（`pack` 默认值、`pipeline` 兜底、`tiers.BIN_COST`），
-  现在 `DEFAULT_BIN_COST` 由 `tiers.BIN_COST.standard` 派生，另两处引用它。
-- 扫描与模型那一遍的解码参数抽成 `scan.frameDecodeArgs()`：以前靠 `shadow.js` 一句注释
-  "必须与 scan.js 逐字一致"保证 —— 改一处忘了另一处，分歧率就变成噪声。
-- `autoStrategyEnabled()` 不再自己拼一遍 `DSH_HOME` + 读第二遍 `video.json`，走 `user-config`。
+- The `SIGNIFICANT_PAD = 0.005` constant and the literal `0.005` written into the manifest are the same criterion; the constant is now used.
+- The "cost of opening one more sheet" was written as `1.02` in three places (`pack` default, `pipeline` fallback, `tiers.BIN_COST`);
+   now `DEFAULT_BIN_COST` derives from `tiers.BIN_COST.standard`, and the other two reference it.
+- The decode arguments for the scan pass and the model pass are extracted into `scan.frameDecodeArgs()`: previously a comment in `shadow.js` saying
+"must match scan.js verbatim" held the guarantee — change one, forget the other, and the divergence rate turns into noise.
+- `autoStrategyEnabled()` no longer assembles its own `DSH_HOME` and reads a second copy of `video.json`; it goes through `user-config`.
 
 ### Removed
 
-- `audio.js` 的"语音/音乐判别"整块（`rhythmProfile` / `measureEnvelope` / 调制谱，125 行）：
-  全仓库零调用方、不在 `exports` 里，只被自己的测试引用 —— 测试一并删除。
-- `format.js` 里 `plan.requested.cells` 那段（pipeline 的 `requested` 是字符串，`.cells` 恒 undefined）。
+- The whole "speech/music discrimination" block of `audio.js` (`rhythmProfile` / `measureEnvelope` / modulation spectrum, 125 lines):
+   zero callers across the repo, absent from `exports`, referenced only by its own tests — which are deleted along with it.
+- The `plan.requested.cells` block in `format.js` (the pipeline's `requested` is a string, so `.cells` was always undefined).
 
 ### Docs
 
-- `pick` 的默认值是 **mid**（原文写 sharp，`frame@` 只在 sharp 下才打）。
-- `maxStrips` 默认 **24**（原文写 12；代码三处都是 24）。
+- The `pick` default is **mid** (the original said sharp; `frame@` only prints under sharp).
+- The `maxStrips` default is **24** (the original said 12; three places in code all say 24).
 
 ## [0.8.4] - 2026-12-06
 
-### Fixed — 链接视频的高清 `zoom` 被扫描框裁掉（PR #102，longlz112）
+### Fixed — linked-video HD `zoom` cropped away by the scan box (PR #102, longlz112)
 
-`contentBox`（去黑边的像素框）是在**低清扫描副本**上量出来的（`pipeline.js:249`），
-却原样当成 `crop` 传给高清直链取帧。`sheet.js` 的 `coverFilter()` 把 `crop=` 放在
-`scale=` 之前 —— 于是 1080p 流上实际执行的是 `crop=480:640:0:0 → scale`，
-只取左上角一块再放大：竖版 2.25×、9:16 2.00×、横版 16:9 **3.00×（整格空白）**。
+`contentBox` (the bar-trimmed pixel box) was measured on the **low-res scan copy** (`pipeline.js:249`),
+then passed as-is as `crop` to HD direct-link grabs. `sheet.js`'s `coverFilter()` puts `crop=` before
+`scale=` — so what actually executed on the 1080p stream was `crop=480:640:0:0 → scale`,
+grabbing only the top-left block and enlarging it: portrait 2.25×, 9:16 2.00×, landscape 16:9 **3.00× (a whole cell of blank)**.
 
-现在高清与本地各用各的框（`frames.js` 的 `remoteCrop` / `remoteFit`）：
+Now HD and local each use their own box (`remoteCrop` / `remoteFit` in `frames.js`):
 
-- 扫描副本没有显著黑边（padX/padY ≤ 0.5%）→ 高清原样 `cover`，**零额外探测**；
-- 有真实黑边 → 在高清流上重探尺寸与净画幅（ffprobe 3s + cropdetect 4s，采样点共享预算）：
-  框合法且内容比例与布局差 ≤1% → 用高清坐标系的框裁；否则 `contain` 等比缩入补黑边，一像素不丢。
+- No significant bars on the scan copy (padX/padY ≤ 0.5%) → HD stays plain `cover`, **zero extra probing**;
+- With real bars → re-probe dimensions and net frame on the HD stream (ffprobe 3s + cropdetect 4s, sampling points sharing one budget): a valid box whose content
+   box valid and content aspect within ≤1% of the layout → crop with the HD-coordinate box; otherwise `contain` scales proportionally with pillarboxing — not one pixel lost.
 
-顺带修掉一条静默降级：`zoom.js:44` 的 `resolved.frameSource ?? await resolveDirectUrl(...)`
-两条来源字段名不同（`fetch.js` 给 `uri`，`resolveDirectUrl` 给 `url`），管线只读 `.uri` ——
-"重新解析成功"的直链被丢掉，高清 zoom 退回低清，清单却照样写着 reads 1080p。
-新增 `frameSourceFromDirect()` 归一。
+A silent degradation fixed along the way: `zoom.js:44`'s `resolved.frameSource ?? await resolveDirectUrl(...)`
+the two source fields have different names (`fetch.js` gives `uri`, `resolveDirectUrl` gives `url`) and the pipeline only reads `.uri` —
+"re-resolution succeeded" direct links were dropped, HD zoom fell back to low-res, while the manifest still claimed reads 1080p.
+New `frameSourceFromDirect()` normalizes this.
 
-新增 15 个用例（取帧层 4 / 管线层 6 / 探测层 2 / 直链归一 3）；旧代码上其中 2 条必红。
+New cases ×15 (frame layer 4 / pipeline layer 6 / probe layer 2 / direct-link normalization 3); on the old code, 2 of them fail for certain.
 
-### Fixed — `video_index` 对"index 比格子多一个"的片子直接失败（#101）
+### Fixed — `video_index` hard-failed on films where "index is one longer than the cells" (#101)
 
-`BV1kS8H6VERt` 是 `10×10×1 = 100` 格而接口给了 101 个时间点，`checkShape()` 判
-`101 > 100` 直接失败，整个 `video_index` 不可用。
+`BV1kS8H6VERt` is `10×10×1 = 100` cells yet the API returned 101 timestamps, and `checkShape()` ruled
+`101 > 100` an outright failure, taking the whole `video_index` down with it.
 
-多出来那个在**尾部**（944s 无对应画面），头部那两个 `0` 是真格子 —— 报告人实测第 0 格与
-第 1 格平均像素差 71.29，拿已知时刻比对也是 `格 k ↔ index[k]`（第 90 格差 1.56）。
-所以只截尾：`trimIndexToGrid()` 在 `index.length > 格数` 且多出 ≤3 个时截到格数，
-并在清单里写明"多给了几个、已截尾"。多出更多则不动（那是接口语义变了，不能猜），
-仍按原来的报错路径走。填满时清单里也不再谎报"从第 101 格起是空的"。
+The extra one is a **tail** entry (944 s with no matching picture), while the two leading `0`s are real cells — the reporter measured an average pixel delta of 71.29 between cell 0 and
+cell 1, and matching against known timestamps confirms `cell k ↔ index[k]` (delta 1.56 for cell 90).
+So only the tail is trimmed: `trimIndexToGrid()` trims back to the cell count when `index.length > cells` and the surplus is ≤3,
+and the manifest states "how many extras were given, tail trimmed". A larger surplus is left alone (the API's semantics changed — not something to guess),
+keeping the original error path. When filling, the manifest also no longer falsely claims "from cell 101 onward is empty".
 
-### Fixed — SSRF 判据展开 `::` 的组序（自查）
+### Fixed — SSRF criteria mis-ordered groups when expanding `::` (self-review)
 
-`expandV6()` 把点分尾（`::ffff:127.0.0.1`）放在 `::` 之前展开，得到 `0:0:0:0:0:7f00:1:ffff`，
-映射判据 `g[5] === 0xffff` 认不出 → `isPrivateAddress('::ffff:127.0.0.1')` 返回 false。
-走链接这条路不暴露（WHATWG URL 会归一成 `::ffff:7f00:1`），但 `dns.lookup()` 回来的
-AAAA 原文就是带点的 —— 而**解析层**正是要拦 AAAA 指向回环的地方。点分尾改到末尾两组，
-并补上 NAT64（`64:ff9b::/96`）与 6to4（`2002::/16`）里内嵌 v4 的判据（只在内嵌段是内网时拒，
-不误伤公网）。新增两组用例钉住。
+`expandV6()` expanded the dotted tail (`::ffff:127.0.0.1`) before `::`, yielding `0:0:0:0:0:7f00:1:ffff`,
+so the mapping criterion `g[5] === 0xffff` fails to recognize it → `isPrivateAddress('::ffff:127.0.0.1')` returned false.
+This does not surface on the link path (WHATWG URL normalizes to `::ffff:7f00:1`), but AAAA answers from `dns.lookup()`
+AAAA answers come back in exactly that dotted form — and the **resolution layer** is precisely where AAAA-to-loopback must be stopped. The dotted tail moves to the last two groups,
+and adds criteria for embedded v4 inside NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) (refusing only when the embedded segment is intranet, never touching
+public v4). Two new test groups pin this down.
 
 ## [0.8.3] - 2026-12-03
 
-### Fixed — `dsh.plugin.json` 的版本号忘了跟（0.8.2 发出去时就写着 0.8.1）
+### Fixed — `dsh.plugin.json`'s version number was forgotten (the 0.8.2 release shipped reading 0.8.1)
 
-0.8.2 修完 SSRF 之后只改了 `package.json`，`dsh.plugin.json` 里的 `version` 还停在 0.8.1 ——
-而**它在 `files` 里**，所以 npm 上那个 0.8.2 的包里，插件清单自称 0.8.1。装完看到的版本号是
-旧的，这会直接把人挡在"我已经装了新版"外面。
+0.8.2 fixed SSRF and touched only `package.json`; the `version` in `dsh.plugin.json` still read 0.8.1 —
+and **it is in `files`**, so inside the npm 0.8.2 package the plugin manifest calls itself 0.8.1. What users see after install is
+an older version, which blocks people right at "I already have the new one".
 
-`test/schema-audit` 本来就钉着这条（"dsh.plugin.json 的 version 落后会让人装到看起来是旧版的插件"），
-本地跑全量时是在改版本号**之前**跑的，于是没红 —— 这就是为什么发布前那次测试通过、`npm test`
-再跑一次却挂。以后改版本号要**两处一起改**，然后重跑。
+`test/schema-audit` already pins this ("a stale dsh.plugin.json version makes people install what looks like an old plugin"), but the full local run
+was run before the version bump, so it stayed green — which is why the pre-release test passed but a later `npm test`
+re-run failed. From now on, version bumps must be changed **in both places**, then tests re-run.
 
 ## [0.8.2] - 2026-12-03
 
-### Fixed — SSRF 守卫可被绕过，且字幕抓取**根本没过守卫**（AploSec 报告）
+### Fixed — the SSRF guard could be bypassed, and subtitle fetching **never went through it at all** (AploSec report)
 
-两封独立报告，同一块面：
+Two independent reports, one surface:
 
-**① `assertFetchableUrl` 只拿字面量主机名去撞正则，三种写法直接过去**
-（`url.js:41-47`，报告人 Zachariah Mithani / AploSec）：
+**① `assertFetchableUrl` matched regexes against the literal hostname only — three spellings sailed straight through**
+(`url.js:41-47`; reported by Zachariah Mithani / AploSec):
 
-| 写法 | 为什么过去 |
+| Form | Why it passed |
 |---|---|
-| `http://[::ffff:127.0.0.1]:PORT/` | 归一化后是 `[::ffff:7f00:1]`，看着就是个普通 v6 |
-| `http://[fe80::1]/` | 只挡了 `fc/fd`（ULA），没挡 `fe80::/10` 链路本地 |
-| `http://localhost.:PORT/` | **尾随点是合法写法**，`^localhost$` 匹配不上 |
+| `http://[::ffff:127.0.0.1]:PORT/` | normalizes to `[::ffff:7f00:1]`, which reads like an ordinary v6 |
+| `http://[fe80::1]/` | only `fc/fd` (ULA) was blocked, not the `fe80::/10` link-local range |
+| `http://localhost.:PORT/` | **the trailing dot is legal**, and `^localhost$` does not match it |
 
-现在改成分段判：主机名先归一化（去方括号、去尾随点、转小写），再按
-**v4 网段表**（0/8、10/8、100.64/10、127/8、169.254/16、172.16/12、192.168/16、
-198.18/15、224/4、240/4 …）和 **v6 展开判据**（`::` / `::1` / `fe80::/10` / `fc00::/7` /
-**IPv4 映射与兼容地址拆出后四位按 v4 再判**）来判；单标签主机名（`nas`、
-`printer.local`）也算内网 —— 公网没有这种名字。
+Now it judges in stages: normalize the hostname first (strip brackets and trailing dot, lowercase), then apply a
+**v4 network table** (0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16,
+**v6 expanded criteria** (`::` / `::1` / `fe80::/10` / `fc00::/7` /
+**IPv4-mapped and compatible addresses: extract the last four bytes and re-judge as v4**); single-label hostnames (`nas`,
+`printer.local`) also count as intranet — the public internet has no such names.
 
-**② `fetchRemoteSubtitles` 把 URL 直接丢给 yt-dlp，一次守卫都没过**
+**② `fetchRemoteSubtitles` handed URLs straight to yt-dlp without passing a single guard**
 
-它是导出函数，调用方不一定是 `resolveInput`。于是 `http://127.0.0.1:PORT/` 在这里变成
-一次**盲 SSRF** —— 哪怕 `assertFetchableUrl` 明明会拒。守卫必须放在**每个真正 spawn
-的地方**，不能只在编排层。修法：入口先 `await assertFetchableUrlResolved(url)`，
-被拒时返回新的 `reason: 'refused'`（→ 清单里说 `subtitle-failed`，不再掉进
-"没配 ASR"这个误导性结论）。
+it is an exported function, so its callers are not necessarily `resolveInput`. Thus `http://127.0.0.1:PORT/` became a
+**blind SSRF** — even though `assertFetchableUrl` would plainly have refused. Guards must sit at **every real spawn site**,
+The fix: entry points call `await assertFetchableUrlResolved(url)` first,
+when refused it returns the new `reason: 'refused'` (→ the manifest says `subtitle-failed`, no longer sliding into
+"ASR not configured" — a misleading conclusion).
 
-**③ 顺手补上"域名解析出来的地址也要判"**
+**③ Along the way: "the address a domain resolves to must be judged too"**
 
-字面量挡不住 `http://evil.example/`（A 记录指 127.0.0.1）。新增
-`assertFetchableUrlResolved()`：解析后逐个地址判一遍，`fetchMedia` / `probeUrl` /
-`resolveDirectUrl` / `fetchRemoteSubtitles` 四个入口全部换成它。
+Literals cannot catch `http://evil.example/` (an A record pointing at 127.0.0.1). New
+`assertFetchableUrlResolved()`: after resolution, every address is judged; `fetchMedia` / `probeUrl` /
+`resolveDirectUrl` / `fetchRemoteSubtitles` — all four entry points now use it.
 
-**残留风险（写在这里，不藏着）**：DNS rebinding（解析时公网、连接时内网）与 yt-dlp
-自己跟随的 30x 跳转，本层看不到 —— 要彻底堵必须在连接层过滤（自带解析器 / 中间代理），
-成本远大于收益，暂不做。
+**Residual risk (stated here, not hidden)**: DNS rebinding (public at resolution time, intranet at connect time) and redirects yt-dlp
+its own followed 30x redirects are invisible at this layer — sealing them fully means filtering at the connection layer (own resolver / intermediary proxy), whose
+cost far outweighs the benefit; deferred for now.
 
-新增 3 组单测（已知绕过全集 / 公网 v4+v6 不误伤 / 解析到内网要拒 + 解析失败不编假错）。
+New unit-test groups ×3 (the full known-bypass set / public v4+v6 untouched / resolves-to-intranet must be refused + resolution failure does not invent a fake error).
 
 ## [0.8.1] - 2026-11-25
 
-### Fixed — 站点字幕可能是**别的视频**的，却被静默采用（#99）
+### Fixed — site subtitles could belong to **a different video** and were silently adopted (#99)
 
-C 站的 `ai-zh` 轨有竞态：`x/player/wbi/v2` 说有一条，取回来却是别人的内容。报告人实拍：
-**137 秒**的片子拿到 **229 条、止于 421 秒**的手机评测字幕；另一次是 20 条 / 51 秒的完全无关内容。
-而清单里写着 `transcript-model="site-cc:ai-zh"` —— 看起来完全正常，模型于是照着**别人的台词**
-讲这条片子。
+The site's `ai-zh` track has a race: `x/player/wbi/v2` says there is one, but what comes back belongs to someone else. The reporter captured:
+**229 lines ending at 421 s** of phone-review subtitles on a **137-second** film; another time, 20 lines / 51 s of wholly unrelated content.
+and the manifest carried `transcript-model="site-cc:ai-zh"` — which looks completely normal, so the model narrated this film
+from **someone else's lines**.
 
-**静默的错误数据比"没有字幕"危险得多**：后者让人去配 ASR，前者只让人抄错。
+**Silent wrong data is far more dangerous than "no subtitles"**: the latter sends people off to configure ASR; the former makes them transcribe the wrong script.
 
-采用前用**时长**验一下（`siteSubtitlesBelong()`，纯函数）：最后一句的 `to` ÷ 本片时长 > 1.3
-就不采用 —— 137 秒的片子不可能有 421 秒的字幕。**不做内容/关键词匹配**：片名与台词本来
-可以毫无字面关系，误伤比漏判更糟。
+Before adopting, verify by **duration** (`siteSubtitlesBelong()`, a pure function): if the last line's `to` ÷ this film's duration > 1.3, it
+is not adopted — a 137-second film cannot carry 421-second subtitles. **No content/keyword matching**: titles and lines
+can share no literal words at all — false rejections hurt more than misses.
 
-- 判为不属于本片 → 退回内嵌字幕轨 → 没有内嵌轨就走 ASR → 两样都没有才报错；
-- 新增 `source: 'subtitle-mismatch'`（什么都没用上时）与 `siteSubtitleRejected`（用了别的来源时）。
-  两种结局都要说清"这几句不是这条片子的、已拒绝、**这不等于片子没有对白**"，并指向
-  `video_subtitles` / 本地 ASR；
-- 站点那份被拒、改用内嵌轨时，`transcript-model` 写 `embedded` 而不是 `site-cc` ——
-  否则又是一次静默说谎。
+- Verdict "not this film" → fall back to the embedded subtitle track → no embedded track goes to ASR → only then error;
+- New `source: 'subtitle-mismatch'` (nothing was used) and `siteSubtitleRejected` (another source was used). Both outcomes must say plainly ("these lines are
+not used, it was rejected, and **this does not mean the film has no dialogue**), pointing at
+`video_subtitles` / local ASR;
+- When the site copy is rejected and the embedded track used instead, `transcript-model` records `embedded`, not `site-cc` —
+otherwise that would be another silent lie.
 
-**已知边界**：只能抓"比本片长"的那一类。报告人第二次拿到的 20 条 / 51 秒内容短于本片，
-时长判据放行 —— 这是判据的上限，测试里有一条用例专门把它写下来，免得后来的人以为这闸是全的。
+**Known boundary**: it can only catch the "longer than this film" kind. The reporter's second batch was 20 lines / 51 s, shorter than the film, so the
+duration gate passes — that is the gate's limit; a test case writes it down so nobody later assumes this fence is complete.
 
-新增 `test/site-subtitles.test.mjs`（6 项：3.07x 拒 / 正常样本放 / 1.20x 与 1.31x 边界 /
-时长未知不判断 / 坏字段不算成 NaN / 已知边界）。
+New `test/site-subtitles.test.mjs` (6 items: 3.07x reject / normal sample pass / the 1.20x and 1.31x boundaries /
+unknown duration is not judged / bad fields do not become NaN / the known boundary).
 
 ## [0.8.0] - 2026-11-24
 
-### Added — `video_index`：B 站雪碧图索引（#95）
+### Added — `video_index`: Bilibili sprite-sheet index (#95)
 
-一个**不解码**的新工具。B 站已经把全片抽成每张 100 格的雪碧图并给了每格的秒数，所以
-18 分钟（1095 秒）的片子只要 2 张图 + 一张「第 k 格 = 第 s 秒」的表就能建索引 ——
-不下载、不解码、不拼宫格。
+**non-decoding** new tool. Bilibili has already cut whole films into 100-cell sprite sheets with per-cell seconds, so
+an 18-minute (1095 s) film needs just 2 sheets + one "cell k = second s" table to build the index — nothing
+downloaded, decoded or grid-assembled.
 
-分工是**索引归索引、取帧归取帧**：它只产出索引，要看清楚某一页请把时刻交给 `video_zoom`
-（或对直链 `ffmpeg -ss`）。所以它没有塞进 `video_storyboard` 的 `mode`，而是一个并列的工具 ——
-那条路一次解码都不需要，塞进去等于一个函数里两条资源路径。
+The division of labour is **indexing for indexing, frames for frames**: it only produces the index; to look closely at one page, hand the timestamp to `video_zoom`
+(or `ffmpeg -ss` against the direct link). Hence it is not folded into `video_storyboard`'s `mode` but ships as a peer tool —
+that path needs zero decoding; stuffing it in would mean two resource paths inside one function.
 
-实测（`BV1ris26hEa2`，1095s）：**665 ms** 拿到 2 张 480×270 的雪碧图 + 185 个时间点，
-采样典型 6 s、最坏 7 s。
+Measured (`BV1ris26hEa2`, 1095 s): **665 ms** for 2 sprite sheets of 480×270 plus 185 timestamps,
+sampling typically every 6 s, worst case 7 s.
 
-三条从实测里来的硬约束：
+Three hard constraints, straight from measurement:
 
-1. **`index` 的长度不等于「张数 × 格数」**。这条 185 / 200 —— 最后一张尾部是空的。
-   用等号校验会天天误报，所以规则是 `(张数-1)×格数 < len ≤ 张数×格数`。
-2. **秒数表按格号取，不能去重**：头两格都是 0 秒但画面不同，去重会让整张表偏移一格。
-3. **只有 `index=1` 给秒数数组**，且它间歇性返回空（8 次里 1 次）。空数组重试 2 次，
-   仍失败就**报出形状并建议退回 `video_storyboard`**：
-   `videoshot 索引不可用：code=0 index is empty 期望 200 格（10×10×2 张），实际 0（bvid=… cid=…）`。
+1. **The `index` length is not "sheets × cells"**. This one: 185 / 200 — the last sheet's tail is empty.
+Equality checks would false-alarm daily, so the rule is `(sheets-1)×cells < len ≤ sheets×cells`.
+2. **The seconds table is indexed by cell number and must not be deduplicated**: the first two cells both say 0 s but differ in picture; dedup would shift the whole table by one cell.
+3. **Only `index=1` returns the seconds array**, and it intermittently comes back empty (1 in 8). Empty arrays retry twice;
+still failing, it **reports the shape and suggests falling back to `video_storyboard`**:
+`videoshot index unavailable: code=0 index is empty, expected 200 cells (10×10×2 sheets), got 0 (bvid=… cid=…)`.
 
-`maxGapSec`（默认 10）控制间距告警，文案带**实际中位/平均/最坏间隔与最坏位置** ——
-13.7 s 一帧的老稿（一格 160×90）会自己说出来"关键页可能整段漏，建议走分镜"。
-多 P 默认只做第 1 集（`page` 指定，`allParts: true` 全做），**不悄悄只给第一集**。
+`maxGapSec` (default 10) governs spacing warnings, with copy carrying **actual median/mean/worst gaps and the worst position** —
+A 13.7 s-per-frame legacy draft (160×90 cells) will announce itself: "key pages may be missing wholesale; switch to the storyboard".
+Multi-P defaults to part 1 only (`page` selects, `allParts: true` takes all) and **never silently gives just the first part**.
 
-新增 `test/video-index.test.mjs`（9 项：形状三态、中位/最坏间隔与位置、空数组重试两次后报错带形状、
-第二次成功、多 P 默认与越界、文字表口径）。
+New `test/video-index.test.mjs` (9 items: the three shape states, median/worst gap and position, empty-array double retry then error with shape,
+retry-to-success, multi-P default and out-of-range, text-table basis).
 
-### Added — `video_danmaku`：弹幕整理（#98）
+### Added — `video_danmaku`: danmaku curation (#98)
 
-另一个**不解码**的工具：`comment.bilibili.com/<cid>.xml` 拿全弹幕，合并成一张表。
-它不是「只留出现 ≥2 次的」—— 那个默认在实测里只对一类片子成立：
+Another **non-decoding** tool: `comment.bilibili.com/<cid>.xml` yields all danmaku, merged into one table.
+It is not "keep only lines seen ≥2 times" — that default held in testing for exactly one class of film:
 
-| 片子 | 条数 | 组数 | Top10 组覆盖率 | ≥6 次组平均字数 |
+| Film class | Lines | Groups | Top10 group coverage | Mean chars of ≥6-times groups |
 |---|---|---|---|---|
-| 知识/评测 | 733 | 579 | **16%** | 3.7 字 |
-| 应援 PV | 1200 | 171 | **80%** | 9.9 字 |
-| 饭圈纪录片 | 9600 | 3561 | 16% | 61.2 字 |
+| Knowledge/review | 733 | 579 | **16%** | 3.7 chars |
+| Support PV | 1200 | 171 | **80%** | 9.9 chars |
+| Fandom documentary | 9600 | 3561 | 16% | 61.2 chars |
 
-知识区的 ≥2 次全是「？」「吓哭了」「借过一下」这种噪声，信息在长尾；应援区反过来，高频就是内容本体。
-所以先算 **Top10 组覆盖率**，>50% 判**集中型**（正文给高频表）、否则判**分散型**（正文给长句），
-两种形态正文顺序不同。参数 `topShort`（20）/ `minChars`（10）/ `maxLong`（60）/ `filterAds`（true）。
+For knowledge content the ≥2-times group is pure noise like "?" or "scared me"; for support PVs the high frequency IS the content.
+So it first computes **Top10 group coverage**: >50% means **concentrated** (body gives the high-frequency table), otherwise **dispersed** (body gives long lines) —
+Both forms order the body differently. Parameters: `topShort` (20) / `minChars` (10) / `maxLong` (60) / `filterAds` (true).
 
-三个实测教训都写进代码注释了：
+Three measured lessons are written into code comments:
 
-- **归一必须 `NFKC → 去空白 → 小写`**：不做 NFKC，`？`(17) 与 `?`(7) 是两个组，两个都进不了前排；
-- **「出现 2–5 次」这一层三种片子上都没有独立价值**（占 8%–18% 条数、4.5–47 字），所以不列、只报条数；
-- **引流过滤不能用单级判据**：裸匹配「主页」会把「重返未来1999的**主页**背景音乐」判成广告，
-  所以强特征（手机号 / 绿泡号码 / 直充代充）直接剔，弱特征（私信 / 主页 / 加我）必须同句有号码形状才算。
+- **Normalization must be `NFKC → strip whitespace → lowercase`**: without NFKC, `？`(17) and `?`(7) stay two groups, neither reaching the front rows;
+- **The "seen 2–5 times" tier has no independent value on any of the three film classes** (8–18% of lines, 4.5–47 chars), so it is not listed, only counted;
+- **Ad filtering cannot rest on a single-level criterion**: a bare match on "my page" would flag "the **homepage** BGM of Reverse: 1999" as an ad,
+so strong features (phone numbers / green-bubble IDs / top-up reselling) are cut outright, while weak ones (DM me / my page / add me) count only when the same sentence carries a number-like shape.
 
-另外两条边界写死在返回里：**接口给的不是全量**（站上 132,349 条只取到 9,600 条 = 7.3%），
-比例 <98% 就提示"这是抽样，别做『多少人在说 X』"；长句**必须封顶**（一条饭圈片有 1176 条长句，
-全列是 5.2 万字），超出按时间均匀抽并说明抽了多少。
+Two more edges are hard-coded into the return: **the API does not give everything** (132,349 on site, only 9,600 retrieved = 7.3%);
+the proportion <98% triggers the note "this is a sample; do not read it as 'how many people are saying X'"; long lines **must be capped** (one fandom documentary had 1,176 long lines;
+list would be 52k characters); beyond that it samples evenly over time and states how many were sampled.
 
-新增 `test/video-danmaku.test.mjs`（9 项：p 字段与实体、NFKC 合并全角半角、两种判型各自的正文顺序、
-中间层报数、广告强/弱两级、抽样比例、多 P 与越界）。
+New `test/video-danmaku.test.mjs` (9 items: the p field and entities, NFKC merging full/half width, each type's body order,
+middle-tier counting, ad filtering strong/weak tiers, sampling ratio, multi-P and out-of-range).
 
-### Added — `sceneDetector: "shadow" | "liquid"`：CfC 的 `cut` 头并排跑，或者真的接管
+### Added — `sceneDetector: "shadow" | "liquid"`: run CfC's `cut` head alongside, or really take over
+Bringing in a trained cut model: first measure how much it diverges from the existing HSV verdicts
+(`shadow`), then once confirmed, let it take over boundaries (`liquid`). A three-way switch
+(a top-level field in `~/.dsh/video.json`, not a tool argument):
 
-把一个训好的切点模型接进来：先看它和现有 HSV 判据差多少（`shadow`），确认了再让它出边界
-（`liquid`）。三档开关（`~/.dsh/video.json` 的顶层字段，不走工具参数）：
-
-| 值 | 行为 |
+| Value | Behavior |
 |---|---|
-| `hsv` | 现有行为，一行不变（**默认**，也是唯一已上线的路径） |
-| `shadow` | 两条都跑，只追加一行 JSONL；**边界仍然来自 hsv** |
-| `liquid` | 边界改用模型出，**带兜底闸**：跑挂 / 0 刀 / 刀数不到 hsv 的 40% 就退回 `hsv` |
+| `hsv` | current behaviour, unchanged line by line (**default**, and the only shipped path) |
+| `shadow` | both run, one extra JSONL line appended; **boundaries still come from hsv** |
+| `liquid` | the model supplies boundaries, **with a fallback gate**: on crash / 0 cuts / fewer than 40% of hsv's count, it reverts to `hsv` |
 
 ```json
 { "sceneDetector": "liquid", "liquidModel": "D:/models/model-bbc-fold1.json" }
 ```
 
-CLI 对应 `--scene shadow|liquid --model <path> [--shadow-stride N] [--shadow-log <path>]`。
-日志默认写到 `cacheDir()/shadow-cuts.jsonl`（和 `seen.jsonl` 同目录，`pruneCache` 只清 `*.json`）。
-清单里两个档位都会写明 `sceneDetector: { requested, applied, note }` ——"我明明开了 liquid"
-和"其实一直在跑 hsv"必须能对上。
+The CLI counterpart is `--scene shadow|liquid --model <path> [--shadow-stride N] [--shadow-log <path>]`.
+Logs default to `cacheDir()/shadow-cuts.jsonl` (same directory as `seen.jsonl`; `pruneCache` only clears `*.json`).
+The manifest writes `sceneDetector: { requested, applied, note }` for both tiers —
+"I clearly enabled liquid" and "it has been running hsv all along" must reconcile.
 
-**不碰 hsv 路径的办法是"再解一遍码"，不是挂在 `scanShots` 上。** 多花一次全量解码，换来三件事：
-扫描命中缓存时也有帧可用、降采样只发生在这一层、回滚只需要把配置改回 `hsv`
-（不需要回滚代码）。回归测试直接比对"同一段素材开/关 shadow 的 PNG 是否逐字节相同"。
+**The way to leave the hsv path untouched is "decode once more", not hanging off `scanShots`.** One extra full decode buys three things:
+downsampling happens only at this layer, and rollback is just flipping config back to `hsv`
+(no code rollback needed). The regression test compares directly whether "shadow on/off yields byte-identical PNGs" for the same material.
 
-`liquid` 只换"怎么找刀"：**不动**"把刀装进一屏"（`capToOneSheet`，与 hsv 共用）与类型标签，
-也不跑极静补刀/爆点细扫 —— 那两个是 hsv 的补丁，跑一遍等于把结果又改回去。
+`liquid` swaps only "how cuts are found": it does **not** touch "fitting the cuts into one sheet" (`capToOneSheet`, shared with hsv) or type labels,
+nor run the ultra-quiet padding / spike fine-scan — those two are hsv's patches; running them would mutate the result right back.
 
-兜底闸的 40% 不是调出来的阈值，是"域不对"的吹哨：模型只在 BBC/SHOT 这类有硬切的真人剪辑上
-验过，拿它切录屏/动效素材会几乎不出点（实测一支 29 分钟解析片：hsv 213 刀、模型 4 刀）。
-没有这道闸，`liquid` 会把整片压成几帧 —— 那不是"效果差一点"，是输出直接不可用。
+the fallback's 40% is not a tuned threshold, it is an out-of-domain alarm: the model was only ever
+verified, and on screen-recording / motion-graphics material it nearly never fires (measured: a 29-minute analysis video — hsv 213 cuts, model 4).
+Without this gate, `liquid` would compress a whole film into a few frames — not "slightly worse", but unusable output.
 
-分歧率口径：`divergenceRate = 1 - 2·agreed/(cutsHsv + cutsLiquid)`，一致 = 时间差 **≤ 2 帧**
-（与评测的 `TOL_FRAMES` 同一把尺子），一对一贪心配对；两边都是 0 个切点时兜底成 **0**（不是 NaN）。
-判据：3%~8% 正常，>15% 说明模型在这类素材上不适用 —— 那时要看 `onlyHsv` 里的样本是不是假切点。
+Divergence basis: `divergenceRate = 1 - 2·agreed/(cutsHsv + cutsLiquid)`, agreement = time delta **≤ 2 frames**
+(the same ruler as the eval's `TOL_FRAMES`), paired one-to-one greedily; when both sides have 0 cuts it bottoms out at **0** (not NaN).
+3–8% is normal; >15% means the model does not apply to this material class — then check whether `onlyHsv` samples are pseudo cuts.
 
-同时把 **CfC 前向搬进 `src/storyboard/cfc.js`**（`bench/eval/train/cfc.mjs` 改成 re-export，
-`decodeCuts` 从 `bench/eval/probe/lr.mjs` 搬过去）—— `bench/` 不进 npm 包，而线上要用同一份前向。
-训练与推理各写一份必然漂，这类漂在评测上看不出来。
+Meanwhile the **CfC forward moves into `src/storyboard/cfc.js`** (`bench/eval/train/cfc.mjs` becomes a re-export,
+`decodeCuts` moved over from `bench/eval/probe/lr.mjs`) — `bench/` does not ship in the npm package, but production needs the same forward pass.
+training and inference each keeping a copy is guaranteed drift, the kind an eval never surfaces.
 
-### Added — `dsh-shadow-report`：把 shadow 日志读成一张表 + 一句结论
 
-```bash
+
+
 node bin/shadow-report.mjs [--log <path>] [--json] [--montage <dir>]
-```
 
-一次跑一段的读数单看没有意义（"这一段差 12%"是好是坏要看素材），要判断"要不要切 liquid"
-必须跨素材看。工具只做**陈述**：
 
-- 每条一行；`ok:false`、两边都是 0 刀、截断、降采样、旧口径的行**标出来且不计入**；
-- 加权分歧率 `1 - 2Σagreed/Σ(hsv+liquid)`（按刀数加权 —— 刀多的段更可信，不是几个百分比取平均）；
-- 分布（<3% / 3~8% / 8~15% / >15%）与一句结论（有效读数不足 20 条时只给"还不够"）。
 
-`--montage <dir>` 给每条有分歧的记录抽 `onlyHsv` 点、导出"切点前/后"对照图 ——
-"分歧 >15% 是不是 hsv 的假切点"这件事，看一张图比读十个数字快。
-日志行加了 `v`（口径版本）与 `path`；**旧行没有 `v`，会被标成"旧口径"** ——
-时间基准改过一次（窗口相对 vs 绝对），不标出来两种基准会混在一起算。
+one segment at a time says nothing ("this one differs by 12%" — good or bad depends on the material); judging "should we cut to liquid" requires
 
-实测（本机，6 段素材）：BBC 窗口 6.7%、鱼眼教程 11.1%、两条 SHOT 短视频 4.0% / 14.3%、
-三条自家发布视频 0%（0/0，两边都没出点，录屏没有硬切）、一支 motion-graphics 解析片 96.3%
-（hsv 213 刀里混着大量"同一镜头里元素进场"，模型对这类素材基本不出点）。
+- One line each; rows with `ok:false`, zero cuts on both sides, truncated, downsampled or old-basis are **marked and excluded**;
+- Weighted divergence `1 - 2Σagreed/Σ(hsv+liquid)` (weighted by cut count — segments with more cuts are more trustworthy, not an average of percentages);
+- Distribution (<3% / 3–8% / 8–15% / >15%) and a one-line verdict (with fewer than 20 valid readings it only says "not enough yet").
 
-### Fixed — `--text` 每次都报"未识别的参数"，doctor 把 `manage.start` 的 ASR 报成连不上（#96）
+`--montage <dir>` samples `onlyHsv` points for each divergent record and exports before/after-cut comparison images —
+"is a >15% divergence just hsv's pseudo cuts" reads faster from one picture than from ten numbers.
+Log lines gain `v` (basis version) and `path`; **old lines lack `v` and get marked "old basis"** —
+the time basis changed once (window-relative vs absolute); unlabelled, both bases would get mixed into one calculation.
 
-两个都是"命令说错了话"，不影响出图，但会把人（和 agent）带去修错的东西：
+Measured (local, 6 materials): BBC window 6.7%, fisheye tutorial 11.1%, two SHOT shorts at 4.0% / 14.3%,
+three in-house release videos at 0% (0/0, neither side fires — screen recordings have no hard cuts), and one motion-graphics analysis piece at 96.3%
+(a motion-graphics analysis video where hsv's 213 cuts are full of "elements entering within the same shot" — the model barely fires on such material).
 
-- `bin/storyboard.mjs` 的默认值表补 `text: false`。解析器对表外的键**照收值**、但会进 `$unknown`
-  并打一条"未识别的参数（已忽略）"—— 值是对的、话是错的，README / SKILL.md 里每条 `--text`
-  命令都自带一条假警告。只消除警告，语义不变（`--text` 出图+清单，`--text-only` 不出图）。
-- `bin/doctor.mjs`：`manage.start` 的语义是"用到才起、闲下来就关"，体检时端点正关着是常态。
-  原来只探测一次就报 ⚠️，等于每次让用户手动启动一个本该由工具拉起的进程。现在探测失败且配了
-  `manage.start` 时先 `ensureAsr()` 拉一次再探：起来报 ✅（说明会自动关），起不来才 ⚠️。
+### Fixed — `--text` flagged "unrecognized argument" every time, and doctor reported the ASR of `manage.start` as unreachable (#96)
 
-两个已知边界（下个版本再收）：`ensureAsr` 的等待上限取用户 `waitMs`（默认 120s），start 命令
-写错时 doctor 会静默卡两分钟，体检场景应封 30s；`baseUrl` 走环境变量、`manage` 只从文件读，
-两条来源不一致时会拉起文件里那个、去探环境变量那个。
+Neither affects picture output, but both steer people (and agents) into fixing the wrong thing:
 
-### Fixed — 设置页改「档位策略」不保存：自动保存的依赖数组漏了 strategy / tierMap（#97）
+- The defaults table of `bin/storyboard.mjs` gains `text: false`. The parser **accepts values for keys outside the table** but files them into `$unknown`
+and prints an "unrecognized argument (ignored)" line — the value was right and the words wrong, so every `--text` command in README / SKILL.md carried a bogus warning. This change
+only silences the warning, semantics unchanged (`--text` produces sheets + manifest, `--text-only` no sheets).
+- `bin/doctor.mjs`: `manage.start`'s semantics are "start on use, close when idle" — during a health check
+the endpoint being closed is the norm. Previously one failed probe printed ⚠️, effectively making users hand-start a process the tool should bring up itself. Now, when probing fails with
+`manage.start` configured, it runs `ensureAsr()` once and probes again: up means ✅ (noting it will shut itself down), still down means ⚠️.
 
-设置页切「档位策略」或调「自定义」的八个逐档下拉，离开再回来就变回「不指定」；
-同一页改 `browserPort`/`cookies` 却立刻写盘。`~/.dsh/video.json` 的 `mtime` 停在安装那天。
+Two known edges (to tighten next version): `ensureAsr`'s wait cap takes the user's `waitMs` (default 120 s), so a mistyped start command makes doctor stall silently for two minutes — health checks should
+cap a check at 30 s; `baseUrl` flows through the environment while `manage`
+reads from the file — when the two sources disagree it starts the file's one and probes the env one.
 
-`save()` 和后端本来就是对的（`lib/client.js` 里 `strategy`/`tierMap` 组装完整、
-`src/settings/config.js::writeVideoSettings` 往返正确），断的是**触发器**：
-自动保存的 `useEffect` 依赖数组是手抄的 10 项清单，漏了 `form.strategy` 与
-`form.tierMap`，而下拉框 handler 只 `setForm` 不调 `save()` —— 依赖没变，
-effect 不重跑，`save()` 永远不被调用。
+### Fixed — changing "tier strategy" in the settings page did not save: the autosave dependency array missed strategy / tierMap (#97)
+`~/.dsh/video.json`'s `mtime` still sat at install day.
+Switching the settings page's "tier strategy"
+or tuned the eight per-tier "Custom" dropdowns, left and came back to find it reset to "unset"; yet `browserPort`/`cookies` on the same page wrote to disk instantly.
 
-补这两项；`tierMap` 是对象，每次渲染都是新引用、直接进依赖数组会无限触发自动保存，
-所以比 `JSON.stringify(form.tierMap)`。
+`save()` and the backend were correct all along (`strategy`/`tierMap` are assembled fully in `lib/client.js`,
+`src/settings/config.js::writeVideoSettings` round-trips correctly); what broke was the **trigger**:
+The autosave `useEffect` dependency array was a hand-copied list of 10 items missing `form.strategy` and
+`form.tierMap`, while the dropdown handlers only `setForm` without calling `save()` — dependencies unchanged,
+effect never re-ran, `save()` was never called.
 
-同一笔加了 `test/settings.test.mjs` 里一条结构性不变量：**`save()` 读到的每个表单字段
-都必须在依赖数组里出现**（`key`/`clearKey` 走 ref 提交，在白名单里）。以后往 `save()` 里
-加字段忘了加依赖，测试直接红 —— 这类"加了字段静默丢保存"的坑不该靠肉眼守。
+gaining both entries; since `tierMap` is an object, every render hands back a fresh reference that would trigger autosave endlessly if put straight into the deps array —
+so it is compared via `JSON.stringify(form.tierMap)`.
 
-### Added — 设置里单独一栏「视频分镜」（和 see-now「看你看的东西」并排）
+The same commit adds a structural invariant to `test/settings.test.mjs`: **every form field `save()` reads
+must appear in the dependency array" (`key`/`clearKey` submit via ref and are whitelisted). From now on,
+adding a field and forgetting its dependency goes red immediately — this class of "field added, silently unsaved" trap should not be guarded by eyeballs.
 
-以前只有 `plugins.bundle.config`，入口在"插件 → 组合包配置"里 —— 用户按名字翻不到，
-社区反馈就是"我是不是没装这个插件"。现在照 see-now 的接法注册 `settings.section`
-（`id: 'video-storyboard'`，`order: 44`，紧挨着 see-now 的 43），渲染的是同一套表单
-（`SettingsTab`），数据源不变：`webserver/index-inject` 已经把带 token 的 URL 注成
-全局 `__DSH_VIDEO_STORYBOARD_SETTINGS__`，所以这一栏里 `apiConfig()` 照样能用。
+### Added — a dedicated "Video storyboard" section in settings (alongside see-now's "watch what you watch")
 
-`test/settings.test.mjs` 那条从"**不**注册设置 tab"改成"组合包页 + `settings.section`
-都要有"（`settings.plugins.tab` 仍然不许占——那是"插件"自己的 tab，语义不同）。
+before, there was only `plugins.bundle.config`, buried under "Plugins → bundle config" — users could not find it by name, and
+community feedback literally read "did I even install this plugin". It now registers a `settings.section` following see-now's pattern
+(the `settings.section` hookup like see-now's)
+(id: `video-storyboard`, order: 44, right next to see-now's 43), rendering the same form
+`SettingsTab`), with the data source unchanged: `webserver/index-inject` has already injected the tokenized URL as
+
+`test/settings.test.mjs` flips from "**does not** register a settings tab" to "the bundle page + `settings.section`
+both must exist" (`settings.plugins.tab` still may not be claimed — that is the "plugins" section's own tab, a different semantics).
 
 ## [0.7.6] - 2026-11-16
 
-### Fixed — `video_locate` 永远报 no transcript：`pipeline.js` 只 import 从不调用（#94）
+### Fixed — `video_locate` always reported no transcript: `pipeline.js` imported but never called (#94)
 
-`locate.js` 的进程内缓存（`rememberSegments` / `recallSegments`）写得好好的，但
-`pipeline.js` **只有那一行 import，全文件一次都没调用** —— 于是刚跑完 `video_storyboard`
-立刻调 `video_locate`，仍然是 `no transcript available for this file`。
-0.7.2 / 0.7.4 / 0.7.5 三个版本都是这个状态，社区每次 install 后要手工重打一遍补丁。
+The in-process cache of `locate.js` (`rememberSegments` / `recallSegments`) was written fine, but
+`pipeline.js` **carried only that one import line and never called it anywhere** — so calling `video_locate` right after a `video_storyboard` run
+still returned `no transcript available for this file`.
+0.7.2 / 0.7.4 / 0.7.5 all shipped in this state; the community had to re-apply a manual patch after every install.
 
-- 写入点放在 `relSegments` / `transcriptChars` 之后：那是所有出图路径的必经之处，
-  `textOnly` 的补跑（`tools/locate.js` 的第二条路）也走这里。
-- key 用 `input`（`resolveInput()` 的绝对路径），对端是 `recallSegments(resolved.path)`。
-- 值用 `transcriptInfo.segments`（**绝对时间轴**）。`relSegments` 已经减过 `winStart`，
-  喂过去会让命中时间整体提前一个窗口。
-- 回归测试守的是**调用点存在**，不是缓存本身 —— 往返测试一直是绿的，坏的就是"没人调用"。
+- The write site sits after `relSegments` / `transcriptChars`: every picture-producing path passes there,
+and the `textOnly` catch-up run (the second path in `tools/locate.js`) goes through it too.
+- The key is `input` (the absolute path from `resolveInput()`), matching `recallSegments(resolved.path)` on the read side.
+- The value is `transcriptInfo.segments` (**absolute timeline**). `relSegments` has already had `winStart` subtracted;
+feeding that in would shift every hit one window early.
+- The regression test guards **that the call site exists**, not the cache itself — round-trip tests were always green; what broke was "nobody called it".
 
-### Fixed — ubuntu CI 上 2 条 win32 用例红：真实文件系统的路径不能按目标平台拼
+### Fixed — 2 win32 cases red on ubuntu CI: real-filesystem paths must not be joined per target platform
 
-上一条跨平台隔离改得过头了：`pythonInstallDirs()` 里 `LOCALAPPDATA` / `ProgramFiles` / `C:\`
-这些 **要拿去 `readdirSync` 的真实路径**也跟着 `pathFor('win32')` 拼。在 Linux/macOS 上跑
-`platform:'win32'` 的用例时，`win32.join('/tmp/x', …)` 会拧成 `\tmp\x`，扫出空数组
-（Actions #317 / #318 的 406、409 两条）。
+The previous cross-platform isolation overreached: in `pythonInstallDirs()`, the `LOCALAPPDATA` / `ProgramFiles` / `C:\`
+**real paths about to be fed to `readdirSync`** were also joined via `pathFor('win32')`. Running the
+`platform:'win32'` case on Linux/macOS, `win32.join('/tmp/x', …)` twists into `\tmp\x` and the scan returns an empty array
+(the 406 and 409 cases of Actions #317 / #318).
 
-- 分界：**要去读文件系统的按真实平台拼**，纯字符串的"惯例目录"（Homebrew / pyenv / snap）
-  仍按目标平台拼 —— 后者在 Windows 上跑 darwin 用例时反过来也需要 win32 的反斜杠。
-- 真 Windows 上 `join === win32.join`，行为一字不变；CI 从红转绿（#319）。
+- The line: **paths that will touch the filesystem join per the real platform**, while purely conventional string directories (Homebrew / pyenv / snap)
+still join per the target platform — conversely, darwin cases running on Windows need win32 backslashes there.
+- On real Windows `join === win32.join`, so behaviour is unchanged to the letter; CI goes green again (#319).
 
-### Fixed — yt-dlp 读用户的全局 config：`--embed-subs` 让第一次下载必挂，缓存又把失败盖住（#91）
+### Fixed — yt-dlp reading the user's global config: `--embed-subs` broke every first download, and the cache papered over the failure (#91)
 
-用户 `yt-dlp` 全局配置里一句 `--embed-subs`，在 C站 上就会去取"字幕"（实为 danmaku XML），
-ffmpeg 封不进 mp4 → 后处理阶段失败、退出码 1。而**视频其实已经合好了**，原样再调一次还成功（走缓存）。
+One `--embed-subs` line in the user's global yt-dlp config made it fetch "subtitles" on C站 (actually danmaku XML),
+which ffmpeg cannot mux into mp4 → the post-processing stage failed with exit code 1. Yet **the video was actually already merged** — an identical retry succeeded (cache hit).
 
-- **四处 yt-dlp 调用统一加 `--ignore-config`**（下载 + 两处 `-J` 探测 + 直链探测）：插件只认自己
-  传的参数，不继承用户机器上的偏好。
-- **退出码非 0 不再直接判死**：先把产物收拢出来，能 probe 出视频流就降级成"成功 + 一条 warning"
-  （清单里记 `downloadWarning`）；真 probe 不出来才抛原始错误。
-- 清掉旁路产物（`video.danmaku.xml` / `video.jpg` 等），免得下次判"哪个才是片子"时被带偏。
-- 缓存命中但缺 `meta.json` 时回写一份最小的；footer 的 `auth=undefined` 改成 `auth=unknown`。
+- **All four yt-dlp invocations now pass `--ignore-config`** (download + two `-J` probes + direct-link probe): the plugin honours only
+the arguments it passes itself, not the user machine's preferences.
+- **A non-zero exit code no longer means instant death**: the artifacts are gathered first; if a video stream can be probed it degrades to "success + one warning"
+(`downloadWarning` recorded in the manifest); only when nothing can be probed does the original error surface.
+- Side-artifacts are cleaned up (`video.danmaku.xml` / `video.jpg` etc.) so the next run's "which one is the film" decision is not misled.
+- A cache hit missing `meta.json` writes back a minimal one; the footer's `auth=undefined` becomes `auth=unknown`.
 
-### Added — 清单头报「最大空档」：预算和覆盖是两笔账（#93）
+### Added — the manifest header reports the "largest gap": budget and coverage are two separate ledgers (#93)
 
-`plan:` 只报 token 不报"最长有多久没人看"，读的人（尤其是模型）会自动把"便宜"读成"够用"；
-而 `cell 1 = 00:00.00-00:12.08` 这种区间会被当成"这 12 秒我看过"，实际只有 `frame@00:04.31` 那一瞬。
+`plan:` reported tokens but never "the longest stretch nobody looked at", so readers (especially models) auto-translate "cheap" into "sufficient";
+and a range like `cell 1 = 00:00.00-00:12.08` reads as "I have seen these 12 seconds", when in fact only the instant of `frame@00:04.31` exists.
 
-紧跟 `plan:` 新增一行：
+A new line follows right after `plan:`:
 
 ```text
 coverage: 9 frames over 108.7s · largest gap 12.1s at 00:48.3–01:00.4 (no frame inside that gap — it does not mean nothing happened there)
 ```
 
-- 按**实际发出的帧**（`t_frame`）算，不按格子算 —— `frames-merged:29->9` 时格子间距会小于真实采样间距，
-  按格子算会系统性少报。
-- 两端也算：片头到第一帧、最后一帧到片尾。
-- 措辞刻意不含 `≤`：只报实际值，撞上限就照实写（与 #89 的 `longest` 同一口径）。
-- 行尾那句是**边界声明**：`largest gap` 只界定「有没有人看过」，不界定「有没有漏掉事件」——
-  0.3 秒的手可以藏在 1.2 秒的空档里，它不能替代切点密度。
+- Computed from the **frames actually emitted** (`t_frame`), not cells — after `frames-merged:29->9`, cell spacing is smaller than true sampling spacing,
+and computing per cell would systematically under-report.
+- Both ends count: film start to first frame, last frame to end.
+- The wording deliberately avoids `≤`: actual values only; if the cap is hit, it says so (same basis as #89's `longest`).
+- The trailing sentence is a **boundary statement**: `largest gap` bounds "was anything ever looked at", not "was any event missed" —
+a 0.3-second hand can hide inside a 1.2-second gap; it cannot substitute for cut density.
 
-### Fixed — #92 带的 python 测试在 Windows 上红 4 条（跨平台隔离）
+### Fixed — #92's python tests went red in 4 cases on Windows (cross-platform isolation)
 
-`pythonInstallDirs()` 接受可注入的 `platform`，但拼路径用的是 `path.join`（永远跟真实平台走）——
-在 Windows 上跑 `platform:'darwin'` 的用例会拼出 `\Users\me\.pyenv\shims`。
-改成按目标平台选 `path.win32` / `path.posix`；另有一条测试没钉 `DSH_HOME`，读到开发机真实的
-`~/.dsh/asr.json`，凭空多一个候选。现在全平台都是绿的（610 tests / 608 pass / 2 skipped）。
+`pythonInstallDirs()` accepts an injectable `platform`, but joined paths with `path.join` (which always follows the real platform) —
+on Windows, a `platform:'darwin'` case produced `\Users\me\.pyenv\shims`.
+Now `path.win32` / `path.posix` is chosen per the target platform; a second test never pinned `DSH_HOME`, so it read the developer machine's real
+`~/.dsh/asr.json`, conjuring an extra candidate. All platforms are green now (610 tests / 608 pass / 2 skipped).
 
-### Fixed — macOS 上装了 Homebrew Python 却报"没装"，设置页让你再下一遍
+### Fixed — macOS with Homebrew Python installed yet reported "not installed", and the settings page told you to download it again
 
-从 Finder / 程序坞启动的 DSH 拿不到登录 shell 的 PATH（实测宿主进程里只有
-`/usr/bin:/bin:/usr/sbin:/sbin`），于是 `brew install python` 装好的 `/opt/homebrew/bin/python3`
-既不在 PATH 上、也没人去找它：
+DSH launched from Finder / the Dock never sees a login shell's PATH (measured: the host process carries only
+`/usr/bin:/bin:/usr/sbin:/sbin`), so a Homebrew-installed `/opt/homebrew/bin/python3`
+was neither on PATH nor sought out by anyone:
 
-- 设置页的 Python 那一行只试 `python` / `py` 两个名字 —— macOS 上 Homebrew 的命令叫 `python3`，
-  所以永远"未找到"，页面跟着给出 python.org 的下载按钮（用户：我明明装了）；
-- 跑 OCR 时的候选链只有 PATH 上的 `python3` / `python`，GUI 启动时解析到 `/usr/bin/python3`
-  （3.9.6，没有 rapidocr），字幕校正静默跳过。
+- The settings page's Python row tried only the names `python` / `py` — on macOS Homebrew's binary is called `python3`,
+so it read "not found" forever, and the page offered a python.org download button (user: I did install it);
+- The OCR candidate chain held only PATH's `python3` / `python`; at GUI launch that resolved to `/usr/bin/python3`
+(3.9.6, no rapidocr), so subtitle correction silently skipped.
 
-修法和 ffmpeg / yt-dlp 那两处一致 —— **"装在哪"和"能不能找到"解耦**：
+The fix matches the ffmpeg / yt-dlp pattern — **decouple "where it is installed" from "can we find it"**:
 
-- 新增 `pythonInstallDirs()`：macOS 列 `/opt/homebrew/bin`、`/usr/local/bin`、`/opt/local/bin`、
-  python.org 的 framework 目录、`~/miniconda3`、`~/anaconda3`、pyenv / asdf 的 shims、`~/.local/bin`，
-  `/usr/bin` 兜底；Linux 列 `/usr/local/bin`、`/usr/bin`、`~/.local/bin`、conda、pyenv / asdf、`/snap/bin`；
-  Windows 扫 `%LOCALAPPDATA%\Programs\Python\Python3xx`（按**版本号**从新到旧，不是按字符串）以及
-  `C:\` / `%ProgramFiles%`。
-- `pythonCandidates()` 顺序：显式配置 → 环境变量 → `asr.json` → **常见安装目录（只收真实存在的文件）** →
-  PATH 上的名字。常见目录排在 PATH 前面：GUI 的 PATH 里那个 `python3` 恰恰是最不可能装了 rapidocr 的。
-- 设置页的 Python 行复用同一条候选链（`pythonStatus()`），显示 `3.12.4 · /opt/homebrew/bin/python3`；
-  Python 2 不算"装好了"（rapidocr 只支持 3.8+）。
-- 顺手修掉 `findPython()` 的调试开关读的是 `process.env` 而不是传入的 `env`；补上文件末尾
-  只有注释、没有实现的 `resetPythonCache()`。
-- 文档：README / `docs/INSTALL.zh.md` 的查找顺序补上常见目录并说明为什么必须扫目录；
-  设置页的 Python 帮助从"只有 Windows"改成三平台（`brew install python` / 发行版 `python3` / python.org）。
+- New `pythonInstallDirs()`: on macOS lists `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`,
+python.org's framework directories, `~/miniconda3`, `~/anaconda3`, pyenv / asdf shims, `~/.local/bin`,
+with `/usr/bin` last; on Linux lists `/usr/local/bin`, `/usr/bin`, `~/.local/bin`, conda, pyenv / asdf, `/snap/bin`;
+on Windows scans `%LOCALAPPDATA%\Programs\Python\Python3xx` (ordered by **version number**, newest first — not string sort) plus
+`C:\` and `%ProgramFiles%`.
+- `pythonCandidates()` order: explicit config → environment variables → `asr.json` → **common install directories (only files that really exist)** →
+names on PATH. Common directories rank ahead of PATH: the `python3` inside a GUI's PATH is precisely the least likely to have rapidocr.
+- The settings page's Python row reuses the same candidate chain (`pythonStatus()`), displaying `3.12.4 · /opt/homebrew/bin/python3`;
+Python 2 does not count as "installed" (rapidocr supports only 3.8+).
+- Also fixed `findPython()`'s debug switch reading `process.env` instead of the passed-in `env`; and implemented the
+`resetPythonCache()` that existed as a comment with no code.
+- Docs: README / `docs/INSTALL.zh.md` lookup order gains the common directories and why scanning them is necessary;
+the settings page's Python help moves from "Windows only" to all three platforms (`brew install python` / distro `python3` / python.org).
 
-测试：新增 `test/python-candidates.test.mjs` 9 条（目录清单、候选顺序、Windows 版本目录排序、`pythonStatus`）。
-全量 607 pass / 1 fail / 2 skipped —— 失败的是 `test/ytdlp-discovery.test.mjs:19`，**与本改动无关**：
-它假定"目录不存在就返回 null"，但 macOS 上 `findPipScript()` 还会扫真实的 `/opt/homebrew/bin`，
-机器上装了 yt-dlp 就会扫到（CI 是 ubuntu，所以一直是绿的）。
+Tests: new `test/python-candidates.test.mjs`, 9 cases (directory lists, candidate order, Windows version-directory ordering, `pythonStatus`).
+Full run 607 pass / 1 fail / 2 skipped — the failure is `test/ytdlp-discovery.test.mjs:19`, **unrelated to this change**:
+it assumes "directory missing → return null", but on macOS `findPipScript()` also scans the real `/opt/homebrew/bin`,
+so any machine with yt-dlp installed gets a hit (CI runs ubuntu, which is why it was always green).
 
 ## [0.7.5] - 2026-11-14
 
-### Added — CLI 补上 `probe`（`dsh-video-probe`）
+### Added — CLI gains `probe` (`dsh-video-probe`)
 
-工具层的 5 个入口里，CLI 一直只有 `storyboard`（外加 scan / doctor / asr-check 三个辅助 bin）。
-`probe` 是**最便宜的一步**（本地几毫秒、链接只解析不下载），没有它，脚本化流程只能直接跳去
-全片扫描 —— 一次扫描 + 几张图的 vision token（实测一张 ≈222，索引另算）就白付了。
+Of the tool layer's 5 entry points, the CLI had only `storyboard` (plus three helper bins: scan / doctor / asr-check).
+`probe` is **the cheapest step** (local: milliseconds; links resolved, never downloaded). Without it, scripted flows had to jump straight to a
+   full-film scan — one scan plus a few sheets of vision tokens (measured ≈222 per sheet, index billed separately) would be paid for nothing.
 
-- 新增 `bin/probe.mjs`，注册为 `dsh-video-probe`；逻辑直接调 `probeVideo()` / `probeUrl()`，
-  与工具层同一批函数（`src/tools/probe.js` 是薄壳，这里也是薄壳，不复制逻辑）。
-- `--json` 输出字段与工具层返回一致，方便和 `video_probe` 对拍；不认识的开关照样当场喊出来
-  （与 0.6 起的约定一致）。
-- 与 `storyboard --dry-run` 的分工：`--dry-run` 会跑全片扫描（拿切点密度定档位），
-  `probe` 连扫描都不做 —— 只想问"多长、有没有音轨、什么分辨率"时用这个。
+- New `bin/probe.mjs`, registered as `dsh-video-probe`; the logic calls `probeVideo()` / `probeUrl()` directly,
+   the same functions as the tool layer (`src/tools/probe.js` is a thin shell; so is this one — no logic copied).
+- `--json` output fields match the tool-layer return, for cross-checking against `video_probe`; unknown flags still get called out on the spot
+   (matching the convention since 0.6).
+- Division of labour with `storyboard --dry-run`: `--dry-run` runs the full scan (cut density sets tiers),
+   `probe` does not even scan — use it when all you want is "how long, audio track or not, what resolution".
 
 ## [0.7.4] - 2026-11-11
 
-> 这一版只做一件事：**不拿真画面换省钱**。以前为了凑行高会把格子拉成 1.3:1 再 cover 裁掉
-> 溢出一维（16 帧混合档位序列实测 13 格被裁、左右各少 23%）；而画面**自带**的黑边反倒一直
-> 没裁，白付 token。现在反过来：一格都不裁真内容，黑边一律裁掉，画布比例跟着内容走。
-> 附带把竖屏画布的长边也对齐到 42px 计费行（9:16 每张少 5.2% token）。
+> This release does exactly one thing: **stop trading real picture for savings**. Row-height fitting used to stretch cells to 1.3:1 and let `cover` crop
+> the overflowing dimension (measured on a 16-frame mixed-tier sequence: 13 cells cropped, 23% missing each side); while the picture's **own** black bars went
+> never cropped, tokens paid for black. Now the reverse: not one cell loses real content; black bars are always cropped; canvas aspect follows content.
+> Also aligns the portrait canvas' long edge to 42px billing rows (9:16 saves 5.2% tokens per sheet).
 
-### Changed — **不再为了凑行高裁画面**；黑边改成真裁掉（#92）
+### Changed — **no more cropping pictures to fit row heights**; black bars become genuinely cropped (#92)
 
-以前一格可以比画面宽/窄 30%（`DEFAULT_STRETCH`），靠 `cover` 把溢出那一维裁掉 —— 那是
-**拿真画面换张数**：实测一条 16 帧的混合档位序列，13 格被裁、最扁 1.3:1，即左右各少了 23%。
-现在规则反过来：
+Cells could previously be 30% wider/narrower than the picture (`DEFAULT_STRETCH`), with `cover` cropping the overflowing dimension — that is
+**trading real picture for sheet count**: measured on a 16-frame mixed-tier sequence, 13 cells got cropped at up to 1.3:1 — 23% missing on each side.
+Now the rule inverts:
 
-- **格子比例必须等于画面比例**，一格都不裁。混合档位靠 `bounds()` 把相邻档缩/放到同一尺寸
-  来填满一行（1/2 和 1/3 正好在 1/3 会合），不再靠拉伸硬凑；
-- 拉伸机制没有删，但**必须由调用方给出"这里有多少黑边可以吃"的预算**（`pack.solve` 的
-  `crop.cropX/cropY`，默认 0）。没预算 = 不许裁。
+- **Cell aspect must equal picture aspect**, not one cell cropped. Mixed tiers rely on `bounds()` shrinking/scaling adjacent tiers to a shared size
+   to fill a row (1/2 and 1/3 meet exactly at 1/3) instead of stretching to force a fit;
+- The stretch mechanism survives, but **the caller must now provide a budget of "how much black bar may be eaten here"** (`pack.solve`'s
+   `crop.cropX/cropY`, default 0). No budget = no cropping allowed.
 
-同时补上"该裁的没裁"那一半 —— **画面自带黑边现在真的会被裁掉**：
-
-```
-[probe] 1280×720 → 内容 404×720（左右各 34% 是黑的）
-以前：画布 798×443（16:9），每格里 68% 宽的横条是黑边，222 token 里约 150 token 买的是黑
-现在：画布 420×738（9:16），格子 = 内容，200 token 全是画面
-```
-
-- 检测：`probe.detectContentBox()`，抽 1/3、2/3 两处各看 0.6 秒 `cropdetect`，取**并集**
-  （宁可少裁不可多裁）+ 理智检查（面积 <20% 或宽/高 <20% 一律当检测失败）；
-- 取帧：`crop=w:h:x:y` 放在 `scale` 之前（批量、逐帧、`thumb` 三条路径都走）；
-- 画布比例跟着**内容**走；清单多一行 `trimmed=404x720 (bars cut, was 1280x720)`；
-- 远程 URL 不探（抓 URL 要带 UA/Referer，那里没有这套上下文），失败一律当"没有黑边"。
-
-副作用（如实记）：没有黑边的素材，混合档位不再能"拉伸凑一张"，可能多开一张图或
-少取几帧 —— 这是"不裁画面"的代价。已发布的行为对比：同一段"竖屏塞横屏"素材，
-以前 8 帧/1 张（每格只有 32% 是画面），现在 4 帧/1 张（每格 100% 是画面），
-和**原生竖屏素材**的处理完全一致。
-
-### Fixed — 竖屏画布的长边也要压在计费行上（#91）
-
-`fitCanvas` 的高度对齐闸门原来**写死 8px** —— 那个数是在 443px 高的横屏画布上标出来的（1.8%）。
-竖屏的长边是**高**，747px 时溢出 9px 就被判成"不值得压"，于是每张白付一整行：
+Meanwhile the "should-crop-but-didn't" half got fixed — **the picture's own black bars are now genuinely cropped**:
 
 ```
-420×747 + 页眉 18 = 765 → 19 行 → 211 token
-420×738 + 页眉 18 = 756 → 18 行 → 200 token   ← 格子区只矮 1.2%
+[probe] 1280×720 → content 404×720 (34% black on each side)
+before: canvas 798×443 (16:9), a bar of black 68% wide sat in every cell — about 150 of the 222 tokens bought black
+now: canvas 420×738 (9:16), cell = content, all 200 tokens are picture
 ```
 
-- 闸门改成按高度取 1.8%：443px 上仍是 8px（**横屏一个数都不变**），747px 上给到 13px；
-- 9:16 素材每张 **211 → 200 token（-5.2%）**，面积代价 -1.2%；16:9 仍是 798×443 / 222。
+- Detection: `probe.detectContentBox()`, sampling at 1/3 and 2/3 with a 0.6 s `cropdetect` each, taking the **union**
+   (rather crop too little than too much) plus a sanity check (area <20% or width/height <20% always counts as detection failure);
+- Frame grabs: `crop=w:h:x:y` placed before `scale` (all three paths — batch, per-frame, `thumb` — go through it);
+- Canvas aspect follows **content**; the manifest gains a line `trimmed=404x720 (bars cut, was 1280x720)`;
+- Remote URLs are not probed (fetching a URL needs UA/Referer, and that path has no such context); failures always read as "no black bars".
 
-### Docs — 排布本身与画布比例无关，写清楚为什么（#91）
+Side effects, recorded honestly: material without black bars can no longer "stretch its way into one sheet" in mixed tiers — it may open an extra sheet or grab fewer frames. That is the
+cost of "never cropping the picture". Published behaviour comparison, same "portrait squeezed into landscape" material:
+before 8 frames/1 sheet (each cell only 32% picture), now 4 frames/1 sheet (100% picture per cell) —
+handled **exactly like native portrait material**.
 
-同一档位序列在两种比例下 bins / 占用率 / 格数**完全一致**（64 秒 8 帧合成素材：
-16:9 → 798×443、1 张、97.4%；9:16 → 420×738、1 张、97.4%），因为 DP 在归一化方形里
-排方块、最后整体映射到画布，格子比例恒等于画布比例。顺带说明"m 列 × n 行排 9:16 格子
-只有 m=n 才不裁画面"，所以"行流式 + 方形格"是唯一不变的解，不是偷懒。
+### Fixed — the portrait canvas' long edge must also land on a billing row (#91)
+
+`fitCanvas`'s height-alignment gate was **hard-coded at 8px** — a number calibrated on a 443px-tall landscape canvas (1.8%). But
+the portrait long edge is **height**: at 747px a 9px overflow read as "not worth pressing", so every sheet paid for a full extra row:
+
+```
+420×747 + header 18 = 765 → 19 rows → 211 tokens
+420×738 + header 18 = 756 → 18 rows → 200 tokens   ← cell area only 1.2% shorter
+```
+
+- The gate becomes 1.8% of height: still 8px at 443px (**landscape untouched, not one number moved**), giving 13px at 747px;
+- 9:16 material drops **211 → 200 tokens per sheet (−5.2%)** at a −1.2% area cost; 16:9 stays 798×443 / 222.
+
+### Docs — layout is aspect-independent in itself; why, written out (#91)
+
+The same tier sequence under both aspects yields **identical** bins / occupancy / cell counts (64 s, 8-frame synthetic material:
+16:9 → 798×443, 1 sheet, 97.4%; 9:16 → 420×738, 1 sheet, 97.4%), because the DP
+tiles squares then maps them wholesale onto the canvas, so cell aspect always equals canvas aspect. It also notes that "m columns × n rows of 9:16
+square cells survive uncropped only when m=n", so "row-flow + square cells" is the one invariant solution, not laziness.
 
 ## [0.7.3] - 2026-11-11
 
-> #89 的三条，共同点是**清单说了但没做到**。前两条是清单在说假话：
-> 写死 `≤30s each`（撞了帧数封顶其实有 39.6 秒的格子）、写死 `.evidence.json`
-> （插件路径根本不落盘，模型照着去 temp 翻）。第三条是短句重复的账算不过来。
+> The three #89 entries share one trait: **the manifest said it but did not do it**. The first two were the manifest lying:
+> hard-coded `≤30s each` (cells up to 39.6 s once the frame cap bit) and hard-coded `.evidence.json`
+> (the plugin path never writes them to disk; the model went digging through temp accordingly). The third is the arithmetic on repeated short lines.
 >
-> **发布后补记（#90）**：这个版本还带进了 `cbb74cd`（档位与积分按帧率归一，**默认开**），
-> 发布时漏写了。它不是文案修正，是判定口径变更 —— 非 30fps 素材的结果与 0.7.2 不可比，
-> 补在下面第一段。
+> **Post-release note (#90)**: this version also carried `cbb74cd` (tiers and integral sampling normalize by fps, **on by default**), omitted
+> at release. It is not a copy fix but a change of measurement basis — 0.7.2 results for non-30fps material are not comparable;
+> added below the first paragraph.
 
-### Changed — 档位与积分按帧率归一（`timeNormalize`，默认开）（#90）
+### Changed — tiers and integral sampling normalize by frame rate (`timeNormalize`, default on) (#90)
 
-原来的窗宽、平滑窗和七道阈值都是按 **30fps** 标定的（`0.0085 ≈ 3.3 秒一刀` 就是 30fps 下算的）。
-帧越密，单帧的切点概率越低，于是同一段画面 60fps 会被判成 2 档、30fps 是 4 档 ——
-"镜头越密格子越小"在高帧率素材上直接失效（游戏录屏、运动视频、手机高帧率拍摄都很常见）。
+The old window widths, smoothing window and seven thresholds were all calibrated at **30fps** (`0.0085 ≈ one cut per 3.3 s` is a 30fps figure).
+denser frames mean lower per-frame cut probability, so the same footage reads tier 2 at 60fps but tier 4 at 30fps —
+"denser shots, smaller cells" simply stops working on high-fps material (game captures, sports footage and phone high-fps recording are all common).
 
-- `INTEGRAL_FRAMES`(100) / `SMOOTH_FRAMES`(50) 两个窗宽乘 `fps / 30`，七道阈值除 `fps / 30`；
-- 积分采样点的阈值改用 `INTEGRAL_BASE_FPS`（**基准帧率 30**）而不是实际 fps：
-  逐帧分与 fps 成反比、Σscore 与 fps 无关，乘实际 fps 会让高帧率素材的采样点直接消失；
-- **30fps 逐位不变**；要回到旧口径：`~/.dsh/video.json` 写
-  `{"storyboard": {"timeNormalize": false}}`；
-- 用户能感知的主要是**积分采样帧数**（#90 实测，60 秒 60fps 连续运动素材：
-  15 帧 → 17 帧，积分点 8 → 16）与个别格子的档位。页数常因 `squeezeTiers`
-  按张数预算把档位整体加粗而看不出变化 —— 照 release 页预期"图会变少"会落空；
-- **非 30fps 素材的 0.7.3 与 0.7.2 结果不可比**，这是修正本身，不是回归。
+- `INTEGRAL_FRAMES`(100) / `SMOOTH_FRAMES`(50), both window widths, multiply by `fps / 30`; the seven thresholds divide by `fps / 30`;
+- The integral sample-point threshold uses `INTEGRAL_BASE_FPS` (**base fps 30**) instead of the actual fps:
+   per-frame scores scale inversely with fps while Σscore is fps-independent, so multiplying by actual fps would make high-fps material's sample points vanish outright;
+- **30fps is bit-for-bit unchanged**; to return to the old basis, write in `~/.dsh/video.json`
+   `{"storyboard": {"timeNormalize": false}}`;
+- What users mainly feel is the **integral sample-frame count** (#90 measured, 60 s of 60fps continuous motion:
+   15 → 17 frames, integral points 8 → 16) and the tier of isolated cells. Sheet counts often look unchanged because `squeezeTiers`
+   tiers are coarsened as a whole under the sheet budget, so expecting "fewer images" from the release notes will come up empty;
+- **0.7.3 results for non-30fps material are not comparable with 0.7.2's** — that is the correction itself, not a regression.
 
-### Fixed — 撞上帧数封顶时，清单不再谎称 `≤30s each`（#89）
+### Fixed — when the frame cap bites, the manifest no longer claims `≤30s each` (#89)
 
-`splitStaticShots()` 原来是「每次都切最长那一段的两半」，切到都 ≤ 30 秒**或**帧数到上限就停 ——
-后半句才是问题：撞上限时会留下超标的格子，而清单一直写 `≤${maxSec}s each`。
+`splitStaticShots()` used to "halve the longest segment every pass", stopping when all are ≤30 s **or** the frame cap is hit —
+the second half is the problem: hitting the cap leaves oversized cells while the manifest kept claiming `≤${maxSec}s each`.
 
-- 切法改成**按需要等分**：一段 90 秒要 ≤30 秒就是 3 片，不是先 45/45 再各来一刀（4 片）。
-  同样达标，但少吃一个额度，cap 更不容易撞；
-- 真撞上了也不撒谎：清单改报**实际最长那一格**
-  （`longest 39s — 30s each does not fit inside 8 frames`），只有做到时才写 `≤30s each`。
+- Splitting becomes **equal division by need**: a 90-second segment needing ≤30 s becomes 3 pieces, not 45/45 then one more cut each (4).
+   same compliance, one fewer slice of quota consumed, so the cap bites less often;
+- When the cap truly bites, no more lying: the manifest reports **the actual longest cell**
+   (`longest 39s — 30s each does not fit inside 8 frames`); `≤30s each` prints only when it is true.
 
-### Fixed — `evidence.json` 只在真写出来时才提（#89）
+### Fixed — `evidence.json` is mentioned only when actually written (#89)
 
-清单末尾那句 `per-cell times for verification: <name>.evidence.json` 是写死的，但只有 CLI 的
-`saveStoryboards()` 会落盘；插件走附件服务，压根不写文件 —— 模型照着去找，翻遍 temp 也没有。
-现在只有 `result.evidencePath` 存在时才打，且**只报文件名**：本机绝对路径不该进模型上下文。
+The manifest's closing line `per-cell times for verification: <name>.evidence.json` was hard-coded, but only the CLI's
+`saveStoryboards()` writes files; the plugin path goes through the attachments service and never touches disk — the model hunted through temp for nothing.
+now it prints only when `result.evidencePath` exists, and **reports just the file name**: absolute local paths do not belong in model context.
 
-### Fixed — 同一句台词只落在两格时，第二格给指针（#89）
+### Fixed — when one line lands on exactly two cells, the second gets a pointer (#89)
 
-不是"按段去重"漏了：抽 legend 的成本是表头一行 + 每格一个 `→ L1`，一句 30 字重复两格净亏，
-所以以前两格各印一遍（用户看到的是同一句话占两遍 token）。现在 24 字以上的重复落指针
-`→ same as cell 4`；更短的句子指针比正文还长，仍然照印。
+Not a missed dedup: lifting the legend costs one header line plus a `→ L1` per cell, so a 30-char line repeated over two cells nets a loss —
+so both cells used to print it (the user saw one sentence paying twice). Repeats of 24+ characters now fall to a pointer
+`→ same as cell 4`; shorter lines would cost more as a pointer than the text itself, so they still print in full.
 
-### Fixed — 三份 README 的协议声明统一到 Apache-2.0（docs）
+### Fixed — all three READMEs' licence statements unified on Apache-2.0 (docs)
 
-v0.5.0 从 MIT 换到 Apache-2.0 时改了六处、漏了两处，于是同一份 `README.en.md` 里
-第 9 行写着"已改为 Apache-2.0"、第 494 行还写着 `MIT — see LICENSE`；`README.zh.md` 的
-许可段则整段照旧写 MIT。`LICENSE` / `NOTICE` / `package.json` / npm 元数据四处都是
-Apache-2.0，属于声明自相矛盾。
+When v0.5.0 switched MIT → Apache-2.0, six spots were changed and two missed, so inside the same `README.en.md`
+line 9 declared "changed to Apache-2.0" while line 494 still said `MIT — see LICENSE`; `README.zh.md`'s
+licence section still read MIT wholesale, while `LICENSE` / `NOTICE` / `package.json` / npm metadata all said
+Apache-2.0 — declarations contradicting themselves.
 
-- `README.en.md`、`README.zh.md`、`README.md` 的许可段统一为 **Apache-2.0**，并指向
-  `NOTICE` 与 `CREDITS.md`；`README.zh.md` 补上"v0.5.0 起由 MIT 变更"的交代；
-- 历史版本仍是 MIT 那句话保留，不删 —— 已发布的 MIT 版本不会因为这次改动变协议。
+- The licence sections of `README.en.md`, `README.zh.md` and `README.md` are unified to **Apache-2.0**, pointing at
+   `NOTICE` and `CREDITS.md`; `README.zh.md` gains the note "changed from MIT as of v0.5.0";
+- The historical "these versions remain MIT" sentence is preserved, not deleted — released MIT versions do not change licence because of this edit.
 
-### Fixed — 清单里给模型的"下一步"用了已删除的参数名（#89 同类）
+### Fixed — the manifest's "next step" for the model used deleted parameter names (#89-adjacent)
 
-`formatManifest()` 报快剪爆发时提示 `video_zoom({ from, to, cells: 6, minGap: 0.4 })` ——
-`cells` 0.6.0 就删了、`minGap` 后来改名 `scanGap`。模型照着这句话调，两个参数都会被宿主
-按 schema 静默丢弃，然后奇怪"为什么没生效"。现在改成 `maxFrames: 6, scanGap: 0.4`，
-并在 `manifest.test.mjs` 里加了两条 `doesNotMatch`，以后再改参数名忘了改这句提示，测试先红。
+`formatManifest()`'s fast-cut-burst hint said `video_zoom({ from, to, cells: 6, minGap: 0.4 })` —
+`cells` was deleted in 0.6.0 and `minGap` later became `scanGap`. Following that line, the host would
+silently dropped by schema filtering — and the model would wonder "why did nothing change". It now says `maxFrames: 6, scanGap: 0.4`,
+and two `doesNotMatch` assertions were added to `manifest.test.mjs`, so the next time a parameter is renamed and this hint forgotten, tests go red first.
 
-同一处的 `strategy` 提示还把旧名 `"saver"/"frugal"` 当现役名教给模型，改成 `compact`/`skim`。
+The same spot's `strategy` hint also taught the retired names `"saver"/"frugal"` as current; now `compact`/`skim`.
 
-### Fixed — 测量口径漂移：一张图 384 token → 222（46 处）
+### Fixed — measurement drift: one sheet went 384 → 222 tokens (46 spots)
 
-384 是 800² 时代的旧口径。现在默认画布是 **798×450**（宽度按 42 向下对齐，800×450 未对齐是 233），
-`rows×(cols+1)+2` = **222**。三份 README 里的 384 及其派生数字一起校正：
+384 was the old basis from the 800² era. The default canvas is now **798×450** (width floored to 42; unaligned 800×450 is 233),
+`rows×(cols+1)+2` = **222**. The 384s and their derivatives in all three READMEs were corrected together:
 
-| 场景 | 旧 | 新 |
+| Scenario | Old | New |
 |---|---|---|
-| 单图 | 384 | **222** |
-| 2 张 | 768 | 444 |
-| 3 张 | 1152 | 666 |
-| 4 张 | 1536 | 888 |
-| 10 张 | 3840 | 2220 |
-| 18 张 | 6912 | 3996 |
-| 19 张 | 7296 | 4218 |
-| 24 张 | 9216 | 5328 |
+| Single sheet | 384 | **222** |
+| 2 sheets | 768 | 444 |
+| 3 sheets | 1152 | 666 |
+| 4 sheets | 1536 | 888 |
+| 10 sheets | 3840 | 2220 |
+| 18 sheets | 6912 | 3996 |
+| 19 sheets | 7296 | 4218 |
+| 24 sheets | 9216 | 5328 |
 
-`npm run verify-tokens` 与宿主 23 组尺寸逐一对拍，数字以它为准。
+`npm run verify-tokens` cross-checks all 23 host sizes one by one; that figure is authoritative.
 
-### Fixed — 英文版 README 还停在 0.5.x 的 API（doc）
+### Fixed — the English README was still stuck at the 0.5.x API (doc)
 
-`README.en.md` 正文里留着 `video_storyboard({ input, cells: 16, sheets: 4 })` 这种**照抄就会失败**
-的示例，而文件开头自己写着 "the body of this file still reflects 0.5.x"、"examples below that still
-mention `cells` are 0.5.x" —— 用一句免责声明顶替了修改。
+`README.en.md`'s body kept examples like `video_storyboard({ input, cells: 16, sheets: 4 })` that **fail if copied verbatim**,
+of examples, while the file's own head says "the body of this file still reflects 0.5.x" and "examples below that still
+mention `cells` are 0.5.x" — a disclaimer substituted for the fix.
 
-- `cells` / `sheets` → `maxFrames` / `maxSheets`（表格 1 处 + 代码示例 3 行）；
-- `drops adaptive` / `adaptive gives …` → 实际的 `uniformTier: 'auto'`、`strategy: 'full'`；
-- `--badge 0.22` 整段重写：**这个开关不存在**，编号是 `badgeScale(w) = clamp(round(w/280), 3, 5)`
-  的 5×7 点阵，scale 2 会把 86 读成 88；
-- 开头那句"still reflects 0.5.x"删掉，换成"API 按 0.7 校正、实测数字来自 0.5–0.6"的如实说明。
+- `cells` / `sheets` → `maxFrames` / `maxSheets` (1 table spot + 3 code-example lines);
+- `drops adaptive` / `adaptive gives …` → the real `uniformTier: 'auto'`, `strategy: 'full'`;
+- The `--badge 0.22` passage was rewritten: **that flag does not exist**; numbering is `badgeScale(w) = clamp(round(w/280), 3, 5)`
+  of 5×7 dot-matrix glyphs; at scale 2 an 86 would read as 88;
+- The opening "still reflects 0.5.x" sentence is gone, replaced by an honest note: "API corrected to 0.7; measured figures come from 0.5–0.6".
 
-### Fixed — `minGap` 的校验是死代码
+### Fixed — `minGap` validation was dead code
 
-`validateZoomArgs` 里还留着 `args.minGap` 的范围校验，但 schema 里只有 `scanGap` —— 宿主按 schema
-过滤参数，这个分支永远进不来。删掉；`scanGap` 自己的校验（0..30）在 `validateArgs` 里，覆盖更严。
+`validateZoomArgs` still carried a range check for `args.minGap`, but the schema only knows `scanGap` — with arguments
+filtered by schema, this branch was unreachable. Removed; `scanGap`'s own validation (0..30) lives in `validateArgs`, which is stricter anyway.
 
-### Fixed — 测试夹具还在用 0.6 之前的策略名（test）
+### Fixed — test fixtures still using pre-0.6 strategy names (test)
 
-`makeResult()` 里写 `strategy: 'balanced'`，而 `resolveStrategy()` 会把它换成 `standard` ——
-真实输出永远不会是 `balanced`。夹具改成 `standard`，断言同步。
+`makeResult()` wrote `strategy: 'balanced'`, but `resolveStrategy()` maps it to `standard` —
+real output can never be `balanced`. The fixture becomes `standard`, assertions updated to match.
 
 ## [0.7.2] - 2026-11-10
 
-> 两个都是 #87 报出来的：**`maxFrames` 反而把帧数压少**（真 bug，装了这个参数就中招），
-> 以及 PPT / 单机位讲座这类零切点长片**一格 41 秒**（调阈值救不了，只能按时间兜底）。
+> Both came out of #87: **`maxFrames` actually reducing the frame count** (a real bug; passing it triggered the trap),
+> and zero-cut long films like PPTs / single-camera lectures getting **41 seconds per cell** (threshold tuning cannot save that; only a time floor can).
 
-### Fixed — `maxFrames` 反而把帧数压少（#87，PR #88）
+### Fixed — `maxFrames` actually reduced the frame count (#87, PR #88)
 
-`fillGaps()` 原来只在 `maxFrames` 不限时才跑，于是一刀长片：默认补到 4 帧，
-而 `maxFrames: 12` 反而只剩 2 帧。现在 `maxFrames` 只是**上限**，补位照跑、不越过上限；
-压张数那条路（`tidy()`）的同一个门也补上了。
-清单里"要了 N 格给了 M 格"那段不再把这种情况说成"窗口里只有这么多镜头"。
+`fillGaps()` used to run only when `maxFrames` was unset — a one-cut long film: gap-filled to 4 frames by default,
+Now `maxFrames` is only an **upper bound**: gap-filling still runs and never crosses the cap;
+The same gate on the sheet-squeezing path (`tidy()`) was patched too.
+The manifest's "asked N cells, got M" passage no longer describes this case as "the window simply holds that many shots".
 
-### Added — 静态长镜头的密度按时间兜底（#87）
+### Added — a time-based floor for static long takes (#87)
 
-PPT / 课件 / 单机位讲座全片可能只有 1 个切点，密度算不出来 → 一格 41 秒、中间翻过的页面全看不见。
-现在「窗口 ≥60 秒 + ≤1 个真切点 + 有段超过 30 秒」时按时间切开（每段 ≤30 秒，封顶 8 帧），
-并在清单里写一段 `density: static-longshot fallback …`，附两条改法（`video_zoom` / `from`+`segment`）。
-实测 164.5 秒零切点：4 格 × 41 秒 → **8 格 × 20.6 秒，张数不变**。
+PPTs / slide decks / single-camera lectures may hold a single cut across the whole film, so density computes nothing → one cell of 41 seconds, every turned-over page invisible.
+Now when "window ≥60 s + ≤1 real cut + some segment over 30 s" it splits by time (≤30 s per segment, capped at 8 frames)
+and the manifest gains a `density: static-longshot fallback …` note with two remedies (`video_zoom` / `from`+`segment`).
+Measured on a 164.5-second zero-cut film: 4 cells × 41 s → **8 cells × 20.6 s, sheet count unchanged**.
 
 ## [0.7.1] - 2026-11-08
 
-> 这一版全是社区反馈的修复，没有新参数。三件事：**字幕抓取失败不再冒充「没配 ASR」**、
-> 设置页的 token 不再一重启就失效、`tierMap` 不再把 `NaN` 写进配置。
+> This release is all community-feedback fixes, no new parameters. Three of them: **subtitle fetch failure no longer poses as "ASR not configured"**,
+> the settings-page token no longer dies on restart, and `tierMap` no longer writes `NaN` into config.
 
-### Fixed — 站点字幕抓取失败被静默降级成 `transcript="no-key"`（#86，PR #84 之后的实报）
+### Fixed — site-subtitle fetch failures silently degraded to `transcript="no-key"` (#86, reported after PR #84)
 
-`no-key` 的含义是「**没尝试**转写」（没配 ASR）；而 `no-ytdlp` / `failed` 是「尝试了、但抓字幕
-这一步坏了」。两者以前在清单里长得一模一样，用户看到 `no-key` 就去配 ASR，实际该修的是 yt-dlp。
+`no-key` means "transcription **never attempted**" (ASR not configured), while `no-ytdlp` / `failed` means "attempted, but the subtitle
+this step broke". The two used to look identical in the manifest; users saw `no-key` and went configuring ASR when what needed fixing was yt-dlp.
 
-- 新增 `transcript="subtitle-failed"`，带 `reason`（`no-ytdlp` / `failed`）和 `detail`；
-  只在「抓字幕自己坏了 + 没有内嵌字幕 + 又不会跑 ASR」时出现。`no-subs` 仍是 `no-key`
-  —— 那确实是「这条片子没有站点字幕」；
-- 清单里对应一段 `site subtitles FAILED (…)`，按 reason 给动作（装 yt-dlp / 读 detail 原文）；
-- 字幕 memo **只缓存成功和 `no-subs`**：`no-ytdlp` / `failed` / `needs-login` 不再缓存，
-  否则用户装好 yt-dlp 之后同一 URL 在本进程里永远不重试（「改了也没用」）；
-- 清单新增 `transcript-model="site-cc:ai-zh"` / `"embedded"`，站点 CC 和容器内嵌分得开。
+- New `transcript="subtitle-failed"`, carrying a `reason` (`no-ytdlp` / `failed`) and a `detail`;
+  It appears only when "subtitle fetching itself broke + no embedded subtitles + ASR would not run anyway". `no-subs` remains `no-key`
+  — that one genuinely means "this film has no site subtitles";
+- The manifest gains a matching `site subtitles FAILED (…)` block, with actions keyed to the reason (install yt-dlp / read the detail verbatim);
+- The subtitle memo **caches only successes and `no-subs`**: `no-ytdlp` / `failed` / `needs-login` are no longer cached,
+  otherwise after installing yt-dlp the same URL would never retry within this process ("changed it, nothing happened");
+- Manifest gains `transcript-model="site-cc:ai-zh"` / `"embedded"`, separating site CC from container-embedded text.
 
-### Fixed — `tierMap` 接受非整数键值，把 `NaN` 写进 video.json（#83，PR #84）
+### Fixed — `tierMap` accepted non-integer keys/values and wrote `NaN` into video.json (#83, PR #84)
 
-旧代码 `Math.round(Number(k))`：`foo` 变 `NaN`、`3.4` 悄悄四舍五入成 3。`NaN` 键写进去之后
-档位映射整段失效，而且没有任何提示。现在只收 1–8 的整数，非法值直接抛错、由设置页回显。
+The old code did `Math.round(Number(k))`: `foo` became `NaN`, and `3.4` silently rounded to 3. Once a `NaN` key landed in the file,
+the whole tier mapping silently broke with no hint whatsoever. Now only integers 1–8 are accepted; invalid values throw immediately and echo back in the settings page.
 
-### Fixed — 设置页 token 一重启就失效（PR #85）
+### Fixed — settings-page token went stale on every restart (PR #85)
 
-token 以前每次 `createSettingsPage()` 都新生成。宿主一重启，浏览器里已经打开的那个设置页
-就带着旧 token，保存全部报「token 无效」。现在落到 `$DSH_HOME/video-settings-token`
-（0600），跨进程稳定。
+The token used to be regenerated on every `createSettingsPage()`. Once the host restarted, a settings page already open in the browser
+and carried the old token, so every save failed with "invalid token". It now persists at `$DSH_HOME/video-settings-token`
+(mode 0600), stable across processes.
 
-### Added — 插件市场的本地化元数据与详情页（PR #85）
+### Added — plugin marketplace localization metadata and detail page (PR #85)
 
-`locale/{zh,en}.json` + `docs/plugin*.md`：详情页不再直接把 README 铺出来。
-`exports` 补 `./package.json` 与 `./locale/*.json`，`files` 加 `locale`。
+`locale/{zh,en}.json` + `docs/plugin*.md`: the detail page no longer dumps the README outright.
+`exports` gains `./package.json` and `./locale/*.json`, and `files` adds `locale`.
 
 ## [0.7.0] - 2026-11-07
 
-> 这一版只有一件「新功能」，其余全是补课：**七道阈值多了一套按人眼感知定标的表**；
-> 另外修了长片 720p 副本下完就被自己删掉的问题，以及 Windows 上子进程闪黑框。
+> This release has exactly one "new feature"; everything else is catching up: **the seven thresholds gain a second table calibrated to human perception**;
+> plus a fix for long films whose just-downloaded 720p copy deleted itself, and the flashing console windows from child processes on Windows.
 
-### Added — 第二套档位阈值 `tierCurve: 'perceptual'`（可选，默认不变）
+### Added — a second tier-threshold curve `tierCurve: 'perceptual'` (optional, default unchanged)
 
-档位阈值原来只有一套 —— 照抄 docx 的七道「每帧切点概率」。这次把 see-now 0.2.0 里按
-**人眼瞬时记忆**重标的那套同步过来，做成可选项：
+Tier thresholds used to be a single set — the docx's seven "per-frame cut probabilities". This release syncs over the set re-calibrated in see-now 0.2.0 by
+**human instantaneous memory**, made available as an option:
 
-| 曲线 | 七道阈值（每帧概率） | 一格代表 |
+| Curve | Seven thresholds (per-frame probability) | One cell stands for |
 |---|---|---|
-| `docx`（默认） | 0.0085 / 0.02 / 0.03 / 0.04 / 0.06 / 0.08 / 0.1 | 3.9 → 0.33 s |
+| `docx` (default) | 0.0085 / 0.02 / 0.03 / 0.04 / 0.06 / 0.08 / 0.1 | 3.9 → 0.33 s |
 | `perceptual` | 0.0111 / 0.0163 / 0.0239 / 0.0351 / 0.0516 / 0.0757 / 0.1111 | 3.0 → 0.30 s |
 
-**单位换算是关键**：see-now 那边用「刀/秒」，这边用「每帧概率」，差一个 fps。
-新表 = see-now 的表 ÷ 30，和 docx 那套的换算关系完全一致（0.26/30 ≈ 0.0085、3.0/30 = 0.1）——
-形状没变，只是端点内收。
+**Unit conversion is the crux**: see-now uses "cuts/s", this side uses "per-frame probability" — a factor of fps apart.
+New table = see-now's table ÷ 30, matching the docx conversion exactly (0.26/30 ≈ 0.0085, 3.0/30 = 0.1) —
+the shape is unchanged, only the endpoints pulled inward.
 
-两个端点有实验依据：**下界 3 s**（Pöppel 的「主观现在」2~3 s、电影镜头时长本身就有 ~3 s 的偏好）、
-**上界 0.3 s**（注意眨眼 200~500 ms、图标记忆的部分报告优势在 250~500 ms 内消失）。中间六道等比
-（公比 1.4678，时长辨别服从 Weber 律）。
+**lower bound 3 s** (Pöppel's "subjective present" at 2–3 s, and film shot lengths themselves prefer ~3 s),
+**upper bound 0.3 s** (attentional blink at 200–500 ms; partial-report advantage for iconic memory vanishes within 250–500 ms). The middle six thresholds are geometric
+(ratio 1.4678; duration discrimination obeys Weber's law).
 
-配置走 `~/.dsh/video.json` 的 `storyboard.tierCurve`，认不出来的名字一律退回 `docx`（不抛）。
-**默认仍是 `docx`** —— 这边没有做端到端 A/B（要真跑 SHOT/BBC 才知道），所以先只作为可选项。
+Configuration goes through `~/.dsh/video.json`'s `storyboard.tierCurve`; unrecognized names always fall back to `docx` (no throw).
+**The default stays `docx`** — no end-to-end A/B was run on this side (that takes real SHOT/BBC runs), so it ships as an option only.
 
 
-### Fixed — 长片的 720p 副本下完就被自己的清理逻辑删掉（#81）
+### Fixed — a long film's 720p copy was deleted by its own cleanup right after download (#81)
 
-`pruneMedia()` 按 mtime 从旧到新删整个 `<key>/`，而刚下好的那个目录同时是"最旧的"
-也是"最新的"。缓存里只有它、且它本身超过上限时（实测 72 分钟的片 720p 副本 544 MB >
-300 MB），下载完成的下一行就把自己删掉，后面 `ffprobe/ffmpeg` 报 `No such file`。
+`pruneMedia()` deleted whole `<key>/` directories oldest-mtime-first, and the just-downloaded directory is simultaneously "the oldest" and
+it alone in the cache and over the cap (measured: a 72-minute film's 720p copy at 544 MB >
+300 MB), the line right after download completion deleted itself, and `ffprobe/ffmpeg` then reported `No such file`.
 
-- `fetch.js` 把刚下载的目录作为 `exclude` 传进去；
-- `pruneMedia()` 没拿到 `exclude` 时也保"最新的那个"（`pipeline.js` 的
-  `pruneStorage()` 走这条，同样安全）；
-- 测试 +2：单目录超限不自删、exclude 的目录连统计都不算。
+- `fetch.js` passes the just-downloaded directory in as `exclude`;
+- When `pruneMedia()` gets no `exclude`, it still protects "the newest one" (the
+   `pruneStorage()` in `pipeline.js` takes this path, equally safe);
+- Tests +2: a single over-limit directory does not self-delete, and excluded directories are not even counted.
 
-### Changed — 子进程统一 `windowsHide`（#37）
+### Changed — child processes uniformly set `windowsHide` (#37)
 
-`spawn` 控制台程序在 Windows 上会新建一个黑框，看视频时每隔几秒闪一下。
-`audio.js` / `scan.js` / `sheet.js` / `subtitle-strip.js` / `ytdlp.js` 全部补上
-`windowsHide: true`（非 Windows 平台该键被忽略）。
+`spawn` of console programs on Windows opens a black box, flashing every few seconds while watching video. All of
+`audio.js` / `scan.js` / `sheet.js` / `subtitle-strip.js` / `ytdlp.js` all gain
+`windowsHide: true` (the key is ignored on non-Windows platforms).
 
-### Docs — 原理图解（合 PR #82）
+### Docs — illustrated how-it-works (merges PR #82)
 
-用一支 MV 把链路拆成 7 步，每步配真实中间图。图不在仓库里（`NOTICE` 不放第三方画面），
-文档外链引用。顺手修掉两处和源码对不上的说明：README 的"格子尺寸全都一样"（0.6 起按
-切点密度分档）、注释里的"假切点 +2 档"（常量是 `MARK_BOOST = 3`）。
+Seven-step walkthrough of the chain using one MV, each step with real intermediate images. The images are not in the repo (`NOTICE` excludes third-party footage), so
+docs link them in externally. Two doc/source mismatches fixed along the way: README's "cell sizes are all identical" (tiered by
+cut-point density), and the "pseudo cuts +2 tiers" comment (the constant is `MARK_BOOST = 3`).
 
 ## [0.6.9] - 2026-11-06
 
-### Fixed — 有些机器上装完一个工具都不出现（社区实报）
+### Fixed — on some machines not a single tool appeared after install (community-reported)
 
-`import('@deepseek-ai/dsh-tools')` 拿 `defineTool`，而宿主的这份**被打进 `app.asar`**，
-插件从自己的 `node_modules` 往上解析不到 → 抛 → `apply()` 的 catch 吞掉 →
-**整个插件静默不注册任何工具**（日志里只留一行 `failed to load`）。
+`import('@deepseek-ai/dsh-tools')` fetches `defineTool`, and the host's copy **is bundled inside `app.asar`**,
+unreachable from the plugin's own `node_modules` → throws → swallowed by `apply()`'s catch →
+**the whole plugin silently registers no tools** (one `failed to load` line in the log is all that remains).
 
-- 新增 `src/define-tool.js`：内置一份 `defineTool` 兼容实现（author spec → JSON Schema，
-  规则照抄宿主 `runSchemaCompiler` 的语义；只少了运行时参数校验）。
-- `loadDefineTool()` 改成三跳：`import` → `DSH_TOOLS_PATH`（包了 try，路径写错也不会崩）→ 内置兜底。
-- 走兜底的情况下工具照常注册，`schema-audit` 那套静态审计仍然是第一道防线。
-- 测试 +6：`type:'json'` 退化成注解、`required:true` 提升到父级、真实 spec 全部能编译出来。
+- New `src/define-tool.js`: a built-in compatible `defineTool` implementation (author spec → JSON Schema,
+  rules copied from the host's `runSchemaCompiler` semantics; only runtime argument validation is absent).
+- `loadDefineTool()` becomes a three-hop: `import` → `DSH_TOOLS_PATH` (wrapped in try, so a wrong path cannot crash) → built-in fallback.
+- On the fallback path tools register as usual, and the `schema-audit` static checks remain the first line of defence.
+- Tests +6: `type:'json'` degrades to an annotation, `required:true` lifts to the parent, and every real spec still compiles.
 
-### Added — 会话里的分镜图不再无限累积
+### Added — storyboard images no longer accumulate forever in a session
 
-一张图进了会话历史就跟着每一轮请求走、宿主也不回收。现在涨到 `imageTrigger`（默认 300 张）
-就把更早的一次性省到 `imageKeep`（默认 100 张）：走宿主的 `image/offload`，
-那些图从此不进请求，磁盘上那份也能删（`tools/attachments-gc.mjs`）。
-两个数都能在设置页或 `~/.dsh/video.json` 里改，`0` = 关掉。
+One image, once in conversation history, rides along with every round's request and the host never reclaims it. Now at `imageTrigger` (default 300 sheets)
+down to `imageKeep` (default 100): via the host's `image/offload`,
+so those images stop entering requests, and the disk copy can be deleted too (`tools/attachments-gc.mjs`).
+Both numbers are editable in the settings page or `~/.dsh/video.json`; `0` = off.
 
-**注意它们不是"一到就省"**：涨到触发线才动手，一次省到留底 —— 否则每出一张图都要改一次历史，
-前缀缓存每轮全废，比不省还贵。
+**Note they are not "offload as soon as one arrives"**: action happens
+only when the trigger line is crossed, then one sweep down to the keep level — otherwise every produced image would rewrite history once
 
 ## [0.6.8] - 2026-11-06
 
-### Changed — 工具契约瘦身：长说明搬进 `video_help`
+### Changed — tool contract slimming: long explanations move into `video_help`
 
-五个工具的 description 和参数说明是**每一轮请求都要重发**的常驻文案。这次把"为什么 /
-多少 token / 实测数字"搬进新工具 `video_help`（零图片 token、不需要有片子），契约里只留
-"什么时候调、默认值是多少、价钱警告"。
+The five tools' description and parameter docs are **resident copy resent with every request**. This release moves the "why /
+how many tokens / measured numbers" move into a new tool `video_help` (zero image tokens, needs no film); the contract keeps only
+"when to call it, what the defaults are, the price warning".
 
-- 常驻 JSON（`defineTool` 编译出来的那份）11069 → 10527 字符，**已含新增的 `video_help`**；
-- 干跑印的说明书改成读 `src/storyboard/help.js` —— 以前这里另抄了一份，改档位只改一处就会
-  开始说不同的话；顺手补上它本来就缺的 tiers / tierMap 两节；
-- `tierMap` 不再声明 8 个子属性（两个工具省 ~480 字符）：键和值的 1..8 仍由 `validateToolArgs`
-  兜，报错反而更具体（会说哪个键错）；
-- 设置页「档位策略」下拉补上 `native`（原样）—— 它一直是「自定义」的底座，但之前选不到。
+- The resident JSON (compiled from `defineTool`) goes 11069 → 10527 characters, **already including the new `video_help`**;
+- The manual printed on dry-run now reads `src/storyboard/help.js` — a separate copy used to live there, so changing tiers in one place
+  started saying different things; it also gains the tiers / tierMap sections it was always missing;
+- `tierMap` no longer declares 8 sub-properties (~480 chars saved across two tools): keys and values as 1..8 are
+  still guarded by `validateToolArgs`, with more specific errors (naming which key is wrong);
+- The settings page's "tier strategy" dropdown gains `native` (as-computed) — it has always been the base under "Custom", but could not be selected before.
 
-### Fixed — CI 的 ffmpeg 安装不再一次超时整步失败
+### Fixed — CI's ffmpeg install no longer fails the whole step on one timeout
 
-2026-11-05 那次 node20 的 job 在 `apt-get install ffmpeg` 上下 62.8MB 包超时，整步
-`exit 124`，同一份代码的 node22 是绿的。现在改成**短超时多次重试**（apt 会复用已下好的
-`.deb`），job 预算从 12 分钟提到 15 分钟。
+2026-11-05's node20 job timed out pulling a 62.8MB package during `apt-get install ffmpeg`, failing the whole step with
+`exit 124`, while node22 on the same code stayed green. Now it uses **short timeouts with several retries** (apt reuses already-downloaded
+`.deb`), and the job budget rose from 12 minutes to 15.
 
-### Added — 档位策略与逐档映射进设置页
+### Added — tier strategy and per-tier mapping enter the settings page
 
-`video.json` 的 `storyboard` 段多了两项，设置页「视频与浏览器」里能改：
+`video.json`'s `storyboard` section gains two entries, editable in the settings page's "Video & browser" area:
 
-- **档位策略**：不指定（默认，自动选档）/ 全尺寸 / 标准 / 紧凑 / 速览 / 一图 / **自定义**；
-- **逐档映射**：选「自定义」才展开，八行"算出来的 i 档 → 落到哪一档"。
+- **Tier strategy**: unset (default, auto-picks a tier) / full-size / standard / compact / skim / one-image / **custom**;
+- **Per-tier map**: expands only when "Custom" is chosen — eight rows of "computed tier i → lands on which tier".
 
-三层优先序和 `cutFloor` 一致：**本次调用显式传的 > `video.json` 里的 > 内核默认**。
-所以设置页设的是默认值，某一次调用显式传 `strategy` 仍然优先。
+The three-layer precedence matches `cutFloor`: **explicit on this call > in `video.json` > kernel default**.
+So the settings page sets defaults, while an explicit `strategy` on a given call still wins.
 
-几个实现上的取舍：
+A few implementation trade-offs:
 
-- 新增 `native` 策略（bump 0、无 floor）。它只给「自定义」当底座 ——
-  映射表接在策略**之后**，底座必须是"按密度原样"，否则用户设的 `1→3` 是在一个
-  已经被 bump 过的档位上再挪。`standard` 不能用：它把 1 档压成 1/2。
-- 恒等项（`3: 3`）**不写进文件**。写了没用，只会让下次打开看不懂上次改了什么。
-- 空值（`strategy: ''` / `tierMap: {}`）是**真的删掉那一项**，不留空壳。
-- 越界档位直接报错（400），不默默吞掉 —— 用户以为设上了、结果没生效最难查。
-- 自定义下面有「一键填满」：八项一起改成同一个档。**这就是"每帧固定多大"的做法** ——
-  整表吃掉切点密度算出来的档位，`cutFloor` 怎么调都不影响尺寸。没做成独立的"锁定"选项：
-  它在数学上和全映射到同一档逐字节相同，多一个概念只会让人以为还有别的东西。
+- New `native` strategy (bump 0, no floor). It exists only as the base for "Custom" —
+  the map attaches **after** the strategy, so the base must be "as-computed by density", otherwise a user's `1→3` nudges
+  already bumped by a strategy. `standard` cannot serve: it presses tier 1 down to 1/2.
+- Identity entries (`3: 3`) are **not written to the file**. Writing them is useless and only makes the next read incomprehensible about what changed.
+- Empty values (`strategy: ''` / `tierMap: {}`) **truly delete the entry**, leaving no empty shell.
+- Out-of-range tiers error out (400) instead of being swallowed — "thought it was set, nothing happened" is the hardest kind of bug to trace.
+- Under Custom there is a "fill all" button: eight entries flip to the same tier at once. **This is exactly how "fixed size per frame" works** —
+  the whole table eats whatever tiers cut density computed, and no `cutFloor` tuning changes sizes. It was not built as a separate "lock" option:
+   It is byte-for-byte mathematically identical to mapping everything onto one tier; another concept would only suggest there was something else.
 
 ## [0.6.7] - 2026-11-04
 
 ### Fixed
 
-- **auto 在"大格子多"的片子上会开出一帧一张图**。BBC《Mountains》49 分钟、316 刀，
-  其中 305 帧是 1 档（一帧占满整张画布），不封顶要 **344 张图 ≈ 8 万 token**。
-  旧逻辑遇到"压进预算就认不出镜头"时会退回不封顶，于是把 344 张原样交出去。
-  现在超过 `max(64, 8×时长预算)` 就认定为失控，强制兑现压到 4× 预算的那一版
-  （同片 39 张、114×74 的格子），并在清单里写明 `uncapped … 344 images … capped to 39`。
-  阈值收在 `tiers.shouldForceSheetCap()`（纯函数，带单测）；正常片子（5 分钟 PV 要
-  60 张那种）不受影响。
+- **auto could emit one image per frame on films with many big cells**. BBC's *Mountains*, 49 minutes, 316 cuts,
+  of which 305 frames were tier 1 (one frame owning the whole canvas); uncapped that is **344 sheets ≈ 80k tokens**.
+  The old logic fell back to uncapped whenever "squeezing into the budget made shots unreadable", so it handed over all 344.
+  Now anything above `max(64, 8×duration budget)` is declared runaway and forced to take the version squeezed to 4× budget
+  (39 sheets on this film, cells of 114×74), with the manifest spelling out `uncapped … 344 images … capped to 39`.
+  The threshold lives in `tiers.shouldForceSheetCap()` (a pure function with unit tests); normal films (the 5-minute PV kind
+  that wants 60 sheets) are unaffected.
 
-- **`ffmpeg` 明明在、却报"不存在"**：`binaries.js` 用 `existsSync`，把权限错误一起吞成 `false`，
-  沙箱里文件就在那儿也报 not found。改用 `statSync` 保留 errno，报错区分 `ENOENT` / `EACCES`，
-  候选里补上会话工作区的 `tools/ffmpeg/bin`（#76）。
-  顺手把 ASR 免费路线的说法统一了：`INSTALL.zh.md` 第 3 步写清两条路（sherpa-onnx 体积小、
-  FunASR 生态成熟）和 cookie 读 CC 字幕的完整步骤（#77），设置页依赖区也给免费路线入口，
-  不再只显示"未配置"。
+- **`ffmpeg` clearly present, yet reported "not found"**: `binaries.js` used `existsSync`, swallowing permission errors as `false`,
+  so inside a sandbox the file sits right there and still reads not found. Switched to `statSync` keeping errno, with errors distinguishing `ENOENT` / `EACCES`,
+  and the session workspace's `tools/ffmpeg/bin` added to the candidates (#76).
+  Along the way, the ASR free-route story got unified: `INSTALL.zh.md` step 3 now states both routes (sherpa-onnx smaller,
+  FunASR ecosystem more mature) and the full cookie steps for reading CC subtitles (#77); the settings page's dependency area also gains an entry to the free route,
+  instead of showing only "not configured".
 
-- **dry-run 在"失控被压过"时仍推荐 `full`**：344 张被护栏压到 39 张之后，dry-run 还按
-  "最省的可读档"推荐 full —— 用户照着调一次又回到 344 张。现在只要发生过 `overBudget`
-  就推荐 `auto`，并在推荐行里写明"别传 full，那就是不封顶的那一版"。
+- **dry-run still recommended `full` after a runaway had been capped**: with 344 sheets guard-capped to 39, dry-run kept recommending `full` as
+  "the cheapest readable tier" — one obedient retry and the user was back at 344. Now any `overBudget` event
+  makes it recommend `auto`, with the recommendation line saying "do not pass full; that is the uncapped version".
 
-- **清单把"没有台词"说清楚**：交付文案前置「画面正常，只是没有台词」，
-  cookie 落到 `video.json`，不再让人以为整次提取失败了（#77）。
+- **The manifest now says "no dialogue" clearly**: the delivery copy leads with "picture fine, just no dialogue",
+  and cookies land in `video.json`, so it no longer reads as if the whole extraction failed (#77).
 
 ## [0.6.6] - 2026-11-04
 
 ### Added
 
-- **`cutFloor` 参数**（`video_storyboard` / `video_zoom`）：切点判定下限，0–255，不传沿用口径默认
-  （mc: 80 / abs: 12）。这是"这段素材该怎么切"的入口——80 适合纪录片/电影（长镜头、剪辑稀疏），
-  60 适合短视频/快剪（中位镜头 < 3 秒）。
-  实测 SHOT 27 段：60 比 80 召回 **+10 个点**、刀数 +13%；BBC 11 集反过来，60 比 80 掉 3.2 个点。
-  **没有一个常数能两头讨好**，所以交给调用方按素材类型选，而不是继续在算法里猜
-  （按分数分位数、按高分帧占比两个自适应判据都实测无效）。
-  `cutFloor` 已进 `cacheKey` —— 漏了就会出现"改了参数却拿到上一次结果的缓存"，`minGap` 踩过同一个坑。
+- **The `cutFloor` parameter** (`video_storyboard` / `video_zoom`): the cut-verdict floor, 0–255; when omitted the basis default holds
+  (mc: 80 / abs: 12). This is the entry point for "how should this material be cut" — 80 suits documentaries/film (long takes, sparse editing),
+  60 suits short-video/fast-cut material (median shot < 3 s).
+  Measured on SHOT's 27 segments: 60 beats 80 by **+10 points** recall with +13% cuts; BBC's 11 episodes go the other way, 60 loses 3.2 points to 80.
+  **No single constant satisfies both**, so the choice moves to the caller by material type instead of more guessing inside the algorithm
+  (two adaptive criteria — score percentiles and high-score-frame ratio — were both measured ineffective).
+  `cutFloor` is now part of the `cacheKey` — omitting it yields "changed a parameter, received last run's cache", the same trap `minGap` stepped in.
 
-- **逐格部分拉伸**。同一行里宽度不等的格子，每格拉高到 `min(行高, s×(1+τ))`，拉不满的部分
-  才留空。以前只有"整行拉平 / 整行不拉"两档，宽度比超过 (1+τ)² 的行一点空隙都收不回来 ——
-  混合档位里那种行才是空隙的大头。纯后处理，不改行划分和箱数，fill +1.8pt。
-- 三条排布测试（`test/pack.test.mjs`）。**做变异测试时发现的**：把上面三处逐个改回旧行为，
-  原 517 条测试一条都不红。补完再验，三个改坏各红一条。
+- **Per-cell partial stretch**. In a row of unequal widths, each cell stretches to `min(rowHeight, s×(1+τ))`, leaving empty only what cannot fill.
+  Before there were just two modes — stretch the whole row flat or not at all — so rows with width ratio beyond (1+τ)² could never recover their gaps;
+  those mixed-tier rows are exactly where most of the gaps lived. Pure post-processing; row partitioning and bin count unchanged, fill +1.8pt.
+- Three layout tests (`test/pack.test.mjs`). **Found while mutation-testing**: reverting each of the three changes above to old behaviour
+  left all 517 existing tests green. After adding them, each reverted change turned exactly one test red.
 
 ### Changed
 
-- **切点链路的编排收口到新文件 `src/storyboard/cuts.js`**。原先 5 个阶段平铺在 `runStoryboard` 里，
-  每步都读 `cuts.length` 做准入判断，顺序是隐式的：
-  极静素材补刀（`perSec < 0.1`）→ 爆点细扫（`fine > coarse`）→ 丐中丐合并（`+1 > 56`）→ 打标签。
-  现在阶段表写在文件头，并明确"新增加刀/删刀的阶段只能排在 3 之后、4 之前"。
-  `shouldTakeSpikes` 一起搬过去，`pipeline.js` 原路径 re-export，外部 import 不变。
-  **行为零改变**：6 段真实素材重构前后 cuts 逐刀一致（含 type 标签）。
+- **The cut-chain orchestration is consolidated into the new file `src/storyboard/cuts.js`**. The five stages used to lie flat inside `runStoryboard`,
+  each reading `cuts.length` for its admission test, the order implicit:
+  ultra-quiet material padding (`perSec < 0.1`) → spike fine-scan (`fine > coarse`) → `brief` merge (`+1 > 56`) → labelling.
+  The stage table now lives at the top of the file, stating plainly that "new stages adding/removing cuts must slot between 3 and 4".
+  `shouldTakeSpikes` moved over too; `pipeline.js` re-exports the old path so external imports are unchanged.
+  **Zero behaviour change**: on 6 real materials, cuts are identical cut-by-cut before and after (type labels included).
 
-- **画布宽高都对齐到 42px 计费格，高度把页眉也算进去**。
-  宽度：800×450 会被算成 812（20 列），798 只要 19 列，每行少 1 个分隔 token。
-  高度：出图时顶上要叠一条 19px 的时间抬头，449+19 = 468 正好越过 462（11 行的上界），
-  白多一整行 —— 所以把格子区压到 443，总高 462。
-  **实际出图 800×469 = 254 → 798×462 = 222（-12.6%）**，格子区面积少 1.5%。
-  两条对齐都只在"真降价"时生效（地板区原样返回），页眉高度的公式收口到 `tiers.headerHeight`
-  —— 以前 `fitCanvas` 看不到它，只对齐格子区，等于把页眉的成本漏算了。
-- **`DEFAULT_STRETCH` 0.2 → 0.3**。一行里最宽的格压到 1/1.3、最窄格拉到 1.3，更多行能
-  "拉平填满"。150 组混合档位（5025 帧）实测：张数 578 → 550（-4.7%），fill 81.2% → 88.8%。
-  配合画布对齐，**同素材总 token -9.3%**。
-- `pipeline.js` 里散着的 8 处 `stretch: 0.2` 收敛成一个 `PACK_STRETCH`。
+- **Both canvas dimensions now align to the 42px billing cell, with the header counted into the height**.
+  Width: 800×450 computed as 812 (20 columns) while 798 needs only 19 — one separator token less per row.
+  Height: output needs a 19px time header stacked on top, and 449+19 = 468 just crosses 462 (the 11-row bound),
+  buying an entire wasted row — so the cell area is pressed to 443, total height 462.
+  **Actual output 800×469 = 254 → 798×462 = 222 tokens (−12.6%)**, cell-area down 1.5%.
+  Both alignments engage only when they truly drop the price (the floor band returns as-is), and the header-height formula is consolidated into `tiers.headerHeight`
+  — previously `fitCanvas` could not see it and aligned only the cell area, silently mispricing the header.
+- **`DEFAULT_STRETCH` 0.2 → 0.3**. The widest cell in a row compresses to 1/1.3 and the narrowest stretches to 1.3, letting more rows
+  "flatten and fill". Measured on 150 mixed-tier groups (5025 frames): sheets 578 → 550 (−4.7%), fill 81.2% → 88.8%.
+  Combined with canvas alignment, **total tokens for the same material −9.3%**.
+- The 8 scattered `stretch: 0.2` occurrences in `pipeline.js` converge into one `PACK_STRETCH`.
 
 ### Fixed
 
-- **`flat` 的可行性判据比它自己宣称的松**。原来写 `(1+τ)/(1−τ)`，τ=0.3 时最窄格实际会被
-  拉到 1.43（+43%），而文档说的是"最多 30%"。改成 `(1+τ)²`。400 组随机档位压测（1362 张图）
-  量到旧判据的最大宽高比偏差 33.6%，改完理论值正好 30%。
+- **`flat`'s feasibility criterion was looser than it claimed**. It was written `(1+τ)/(1−τ)`; at τ=0.3 the narrowest cell actually stretched to
+  1.43 (+43%) while the docs said "at most 30%". Now `(1+τ)²`. Measured across 400 random-tier stress groups (1362 sheets):
+  the old criterion's worst aspect-ratio deviation was 33.6%; after the fix theory lands exactly at 30%.
 
 ## [0.6.5] - 2026-11-03
 
-> 主题：**三个社区报的坑，加一条从来没通过的路**。`toRects` 最后一行会越界 1px、
-> 媒体目录换到别的盘后空间检查还盯着 C 盘、以及 `~/.dsh/video.json` 里写 `mediaDir`
-> 从来没生效过 —— 桌面版读不到 `setx` 设的环境变量，所谓"换盘"其实是个死开关。
+> Theme: **three community-reported traps plus one path that never passed**. The last `toRects` row could overflow by 1px,
+> media directory moved to another drive while the space check kept watching C:, and `mediaDir` in `~/.dsh/video.json`
+   desktop hosts cannot read variables set via `setx`, so the "drive swap" was a dead switch all along.
 
 ### Added
 
-- **设置页补 `cookies` 与 `storyboard.auto`**（@ggfgfgf-on，PR #73）。cookies 只写路径、
-  不读文件内容；`storyboard.auto` 关掉只影响自动生成分镜，显式调用工具照常。
-  对应环境变量存在时，页面明说"环境变量优先"。
-- **设置页改自动保存**（同 PR）。600ms debounce、保存串行化（不会两次并发写）、
-  首渲染不触发、密钥框走 `onBlur` 而不是逐字存；端口不在 1-65535 就不落盘。
-- **`mediaDir` / `cacheDir` / `mediaMaxBytes` 改读 `~/.dsh/video.json`**，优先序
-  `env > video.json > 默认`。桌面版读不到 `setx` 环境变量，配置只能走 json ——
-  补上之后"把媒体目录换到 D 盘"才真的能换。新增 `user-config.js`：只读路径类字段，
-  坏文件/非对象按空配置处理，核心不因为一个配置文件坏了就拒绝干活。
+- **Settings page gains `cookies` and `storyboard.auto`** (@ggfgfgf-on, PR #73). Cookies store the path only,
+   file contents are never read; turning off `storyboard.auto` affects only auto-generated storyboards, explicit tool calls are unaffected.
+   When the corresponding environment variable exists, the page says plainly "environment variable wins".
+- **The settings page switches to autosave** (same PR): 600ms debounce, serialized saves (never two concurrent writes),
+   no write on first render, the key box saves via `onBlur` instead of per keystroke; ports outside 1-65535 are not persisted.
+- **`mediaDir` / `cacheDir` / `mediaMaxBytes` now read from `~/.dsh/video.json`**, precedence
+   `env > video.json` > default. Desktop hosts cannot read variables set via `setx`, so config can only travel through json —
+   this fills it in, so "move the media directory to D:" finally moves. New `user-config.js`: reads path-class fields only;
+   a broken file or non-object is treated as empty config, so the core never refuses to work because one config file went bad.
 
 ### Fixed
 
-- **`toRects()` 最后一行可能越过画布 1px**（#71，@ggfgfgf-on，PR #72）。行高/水平取整
-  修正后统一把矩形钳回画布、保留至少 1px 宽高；水平修正处补 `Math.max(1, ...)`，
-  避免宽度变 0 或负数。**3000 组随机档位 × 画布 × gutter 双跑：越界 802 例 / 4691 px → 0，
-  而原本不越界的 2198 例输出逐字节一致**（没有误伤），相邻格重叠数与修前完全相同。
-- **媒体目录换到别的盘后，下载前的空间检查仍看系统临时盘**（#74，@ggfgfgf-on，PR #75）。
-  `freeBytes(dir)` 改为按目标目录所在卷 `statfs`，目录还没建时沿父目录找最近的已存在祖先。
-  实测本机 C: 13.8G / D: 98.2G：`freeBytes('D:/videos')` → 98.2G、
-  `freeBytes('D:/videos/不存在的/x')` → 98.2G（退到已存在祖先，没掉回 C:）。
-- **空环境变量提示不占位**（PR #73）：`DSH_*` 设成空串时不再显示成"环境变量优先"。
+- **The last row of `toRects()` could cross the canvas by 1px** (#71, @ggfgfgf-on, PR #72). After the row-height/horizontal rounding
+   corrected, rectangles are clamped back into the canvas with at least 1px kept in width/height; the horizontal fix gains `Math.max(1, ...)` to avoid zero or negative widths.
+   while the originally in-bounds 2198 cases are byte-for-byte identical (no collateral damage)
+   and the adjacent-cell overlap count is exactly the same as before.
+- **After moving the media directory to another drive, the pre-download space check still looked at the system temp drive** (#74, @ggfgfgf-on, PR #75).
+   `freeBytes(dir)` now `statfs` the volume that hosts the target directory, walking up to the nearest existing ancestor when the directory does not exist yet.
+   Measured locally with C: at 13.8G / D: at 98.2G: `freeBytes('D:/videos')` → 98.2G and
+   `freeBytes('D:/videos/nonexistent/x')` → 98.2G (retreating to the existing ancestor, not falling back to C:).
+- **Empty environment-variable hints no longer occupy the slot** (PR #73): a `DSH_*` set to an empty string no longer displays as "environment variable wins".
 
-### 说明
+### Notes
 
-- 设置页**没有**加 `cacheDir` / `mediaDir` / `mediaMaxMb` 的输入框。路径填错（不存在的盘、
-  没权限的目录）最后表现成"下载失败"或"缓存不知道跑哪去了"，用户读不出因果。核心层已经
-  能读 json，能手改配置的人现在就能用；等想清楚怎么提示再加 UI。
+- The settings page deliberately does **not** add input boxes for `cacheDir` / `mediaDir` / `mediaMaxMb`. A wrong path (missing drive,
+   without-permission directories) ultimately surface as "download failed" or "the cache vanished somewhere", and users cannot read the causality. The core layer
+   can already read json; anyone comfortable hand-editing config can use it today. The UI waits until we decide how to present errors.
 
 ## [0.6.4] - 2026-11-02
 
-> 主题：**再把"每轮重发"的钱刮一遍**。0.6.1 把 schema 从 22.8k 压到 11.8k，
-> 但还有三处漏网：清单头部每次调用都重印的散文、设置页工具（它也是 schema，
-> 守门却只称五个工具）、以及"六工具合计"从来没被断言过。
+> Theme: **scraping the "resent every round" money once more**. 0.6.1 squeezed the schema from 22.8k to 11.8k,
+> but three spots slipped through: the manifest-header prose reprinted on every call, the settings-page tool (it is also a schema,
+> whose gate only ever weighed five tools), and the "six-tool total" that was never asserted.
 
 ### Changed
 
-- **清单头部的说明性散文压短**（4 段，句子结构不动、事实一个不删）：
-  `badges:` 从三句变一句（仍是"为什么跳号 / 它们是真帧 / 按格号引用"），
-  多张图那条改成 `${n} sheets = n separate windows, not one strip`，
-  `footer strip shares the timeline:` → `footer:`（图例含义不变），
-  档位对照从 `same window under the other policies:` 改 `other policies:`，
-  并保留 `**"full" is the expensive one, not the fuller one**` —— 这句是防"选 full"的唯一提示。
-  实测（沧野 5 分钟窗 / 18 格 / 2 张 / 真字幕）：**5,592 → 5,275 字符**，头部 2,080 → 1,763。
-  剩下的 33% 头部全是事实（路径、档位分布、最小格、fill、单价），不再动。
-- **设置页工具的描述**删掉"Web GUI 里也有一份同样的设置页"这类**给人看**的话，
-  648 → **456 字符**。契约抽成 `settingsToolSpec()`（`src/settings/server.js` 导出），
-  只为让测试称得出它 —— 建工具对象要 webServer，测试里造不出来。
+- **The explanatory prose atop the manifest is shortened** (4 paragraphs; sentence structure untouched, not one fact dropped):
+   `badges:` goes from three sentences to one (still "why numbers skip / they are real frames / reference by cell number"),
+   the multi-sheet line becomes `${n} sheets = n separate windows, not one strip`,
+   `footer strip shares the timeline:` → `footer:` (legend meaning unchanged),
+   the tier comparison changes from `same window under the other policies:` to `other policies:`,
+   and keeps `**"full" is the expensive one, not the fuller one**` — that line is the only guard against "picking full".
+   Measured (Cangye (沧野) 5-minute window / 18 cells / 2 sheets / real subtitles): **5,592 → 5,275 characters**, header 2,080 → 1,763.
+   The remaining 33% of the header is all fact (paths, tier distribution, minimum cell, fill, unit price) and will not be touched again.
+- **The settings-page tool's description** drops text meant for humans, like "an identical settings page also exists in the Web GUI":
+   The contract is extracted into `settingsToolSpec()` (exported from `src/settings/server.js`),
+   just so a test can weigh it — building the tool object requires webServer, which tests cannot construct.
 
 ### Fixed
 
-- **体积守门漏了第六个工具**：断言只加五个视频工具（<13,500），
-  而桌面版（有 webServer）每轮实际发六个。现在五工具 <12,500、**六工具 <13,000** 都锁住，
-  当前实测 **11,777 / 12,233**。
+- **The size gate missed the sixth tool**: assertions only covered the five video tools (<13,500),
+   while the desktop build (with webServer) actually sends six every round. Now both five-tool <12,500 and **six-tool <13,000** are locked in,
+   Current measured figures **11,777 / 12,233**.
 
 ## [0.6.3] - 2026-11-02
 
-> 主题：**把"能用但用不了"的三处修掉** —— 宿主 ASR 拒收音频、zoom 不接宿主 ASR、zoom 为一个
-> 兜底文件重下整片。顺手把 0.6.2 之后只落在 main 上的 CLI 与文档改动一起发出去。
-> **基线一处没动**：`strategy:"auto"` 的默认代价、`pack.solve` 的排布口径、图片 token 换算
-> 都还是 0.6.2 的，接着提的 PR 可以照旧直接落。
+> Theme: **fix three "works but unusable" spots** — the host ASR rejecting our audio, zoom not using host ASR, and zoom re-downloading a whole film for one
+> fallback file. Also ships the CLI and doc changes that had only landed on main since 0.6.2.
+> **Not one baseline moved**: the default cost of `strategy:"auto"`, `pack.solve`'s layout basis, and image token conversion
+> are all still 0.6.2's — follow-up PRs can keep landing as before.
 
 ### Fixed
 
-- **宿主 `speechToText` 交出去的音频不是宿主认的 WAV**（@大肥鱼 2026-11-02 实报，macOS 26 / Apple
-  Silicon）—— 启用 Voice Input（SenseVoice）后，任何带人声的视频都得到
-  `transcript="asr-failed"`，理由只有一句 `ASR call failed`。真因是 `-f wav -` 走管道：
-  `RIFF size` / `data size` 回填不了（`0xFFFFFFFF`），ffmpeg 还默认塞一个 `LIST/INFO` 把 `data`
-  从偏移 36 顶到 70。宿主的 `validateWave()` 逐字节认死「`RIFF size === len-8`、`data` 在
-  **36**、`data size === len-44`」，三条全灭。
-  **不是 macOS 专有**：同一份代码也在 Windows 包里，只是用 asr.json/HTTP 端点时走不到这条路。
-  修法是在内存里重写头（`canonicalizeWav()`：按 chunk 走一遍、只留 `fmt ` + `data`、重算长度），
-  **不写临时文件**——管道拿不到的长度我们自己会算，win/mac 同一套、零额外 I/O。
-  结构认不出来就明确抛错，不再静默跳过一整段台词。
-  `test/host-asr.test.mjs` 把宿主的 `validateWave()` 逐条复刻成断言，这个坑不会再回来。
-- **`video_zoom` 不接宿主 ASR** —— 它自己直调 `runStoryboard()`，绕过了 `shared.js` 的
-  `runWithHost()`，于是同一个文件「分镜能转写、放大变 `no-key`」。两个入口现在共用
-  `runWithHost()`，以后再有第三个入口也接同一个口子。
-- **`video_zoom` 读链接时会为一个"只用来兜底"的本地文件重新下载** —— 缓存键是
-  `mediaKey(url, height)`，而分镜落盘用 720/480、zoom 和陪看用 360，于是「先分镜再 zoom」
-  必然 miss 一次：整片就在隔壁目录里，却要重新解析（2.4 s）+ 重新下载，而这条重下对匿名高清源
-  就是 `HTTP Error 503`（同一位用户实报，从 macOS 跟到 Windows 都会）。现在 `fetchMedia` 支持
-  `reuseCached`：键 miss 时找同一链接**已经落过盘的别的清晰度副本**（优先"不比要的更低"里最矮的
-  那份），直接当本地副本用，**根本不去碰网络**。只给 zoom / 陪看开——分镜的本地副本就是产出源，
-  清晰度必须严格照参数走，**不许被复用悄悄换掉**。清单照实报 `scanned at 720p`。
-  另外 `explainYtdlpError` 补了 `HTTP Error 503` 的结论（签名直链过期 / 匿名高清被限流），
-  以前它只落到"最后三行原文"。
-  高清直链取帧失败回落本地副本本来就有一套（`frames.js` 的 `local-fallback`，
-  清单里有 "N cell(s) fell back to the low-resolution copy"），这次没动它。
+- **The audio handed to the host's `speechToText` was not a WAV the host accepts** (reported by @大肥鱼 on 2026-11-02, macOS 26 / Apple
+  Silicon) — with Voice Input (SenseVoice) enabled, any video containing speech got
+  `transcript="asr-failed"` with the single reason `ASR call failed`. The real cause is `-f wav -` over a pipe:
+  `RIFF size` / `data size` cannot be backfilled (`0xFFFFFFFF`), and ffmpeg by default also stuffs in a `LIST/INFO` chunk that pushes `data`
+  from offset 36 to 70. The host's `validateWave()` insists byte-for-byte on "`RIFF size === len-8`, `data` at
+  **36**, and `data size === len-44`" — all three checks failed.
+  **Not macOS-specific**: the same code ships in the Windows package too; it just never reaches this path when using asr.json/HTTP endpoints.
+  The fix rewrites the header in memory (`canonicalizeWav()`: walk it chunk by chunk, keep only `fmt ` + `data`, recompute lengths),
+  **no temp files** — we can compute the length a pipe cannot provide; one code path for Windows/macOS, zero extra I/O.
+  If the structure cannot be recognized it throws explicitly instead of silently skipping a whole stretch of dialogue.
+  `test/host-asr.test.mjs` replicates the host's `validateWave()` rule by rule as assertions, so this trap cannot come back.
+- **`video_zoom` did not use host ASR** — it called `runStoryboard()` directly, bypassing `shared.js`'s
+  `runWithHost()`, so for the same file "the storyboard transcribed while zoom said `no-key`". Both entry points now share
+  `runWithHost()`, and any future third entry point will go through the same gate.
+- **When reading a link, `video_zoom` re-downloaded for a "fallback-only" local file** — the cache key is
+  `mediaKey(url, height)`, but the storyboard persists at 720/480 while zoom and watch-along use 360, so "storyboard first, then zoom"
+  always missed once: the whole film sat in the neighbouring directory, yet it re-resolved (2.4 s) + re-downloaded — and for anonymous HD sources that re-download
+  meant `HTTP Error 503` (reported by the same user, reproducible on both macOS and Windows). Now `fetchMedia` supports
+  `reuseCached`: on a key miss it looks for **another already-on-disk copy of the same link at a different quality** (preferring the shortest one that is "not lower than requested"),
+  and uses it directly as the local copy, **never touching the network**. Enabled only for zoom / watch-along — the storyboard's local copy is the output source,
+  so its quality must follow the parameters strictly — **no silent substitution via reuse**. The manifest reports honestly, e.g. `scanned at 720p`.
+  Also, `explainYtdlpError` gained a verdict for `HTTP Error 503` (signed direct link expired / anonymous HD throttled),
+  where before it only reached "the last three lines verbatim".
+  The existing fallback from HD direct-link frames to the local copy was untouched (`local-fallback` in `frames.js`,
+  already surfaced in the manifest as "N cell(s) fell back to the low-resolution copy"); nothing changed there.
 
 ### Added
 
-- **CLI 遇到不认识的开关会当场说出来**（0.6 删了 `--cells` / `--sheets` / `--need`，外面的教程和
-  脚本还是老写法）。以前静默忽略，用户以为"参数生效了、只是效果不明显"；现在 stderr 会点名
-  `--cells`，并直接给出新写法（`--frames N` / `--strategy …` / 先 `--dry-run` 看代价）。
-  `bin/_args.mjs` 把未知项收进 `$unknown`，`bin/storyboard.mjs` 负责打印；`test/cli-args.test.mjs` 守着。
+- **The CLI now calls out unknown flags on the spot** (0.6 removed `--cells` / `--sheets` / `--need`, but outside tutorials and
+  scripts still use the old spellings). Previously they were silently ignored and users assumed "the flag worked, its effect was just subtle"; now stderr names
+  `--cells` and hands over the new spelling (`--frames N` / `--strategy …` / run `--dry-run` first to see the cost).
+  `bin/_args.mjs` collects unknowns into `$unknown`, `bin/storyboard.mjs` prints them; guarded by `test/cli-args.test.mjs`.
 
 ### Changed
 
-- **安装文档规范化**（closes #68）：以 `dsh plugin --profile web add` 为主路径，桌面版单独说明
-  `install-dev`；`README` / `README.en` / `docs/INSTALL.zh.md` / `docs/USAGE*` 里 0.6 已删掉的
-  `--cells` 写法一并清掉，不再让新用户照着老命令试。
-- **清单措辞两处**（@大肥鱼 提，纯文本、无逻辑变化）：`→ L2` 这个标记现在写明「**这格有台词**，
-  就是上面列出的那句」，只有引号里空着才是真没声音——原来 legend 只说「读一次」，用户会以为
-  这些格子静音；格子太小时不再鼓励硬看，改成「**别从这种尺寸的格子描述人脸/道具/画面文字，
-  这个尺寸你是在猜**」，并按代价给出修法顺序（zoom → compact/standard → full）。
+- **Install docs normalized** (closes #68): `dsh plugin --profile web add` is the primary path, with desktop separately documented via
+  `install-dev`; the removed-in-0.6 `--cells` spellings are purged from `README` / `README.en` / `docs/INSTALL.zh.md` / `docs/USAGE*`,
+  so new users no longer try commands that no longer exist.
+- **Two manifest wording changes** (proposed by @大肥鱼; text only, no logic change): the `→ L2` marker now spells out "**this cell has dialogue**,
+  namely the line quoted above; only empty quotes really mean no sound" — the old legend said just "read once", leaving users to think
+  such cells were muted. Tiny cells no longer encourage squinting; the message becomes "**do not describe faces/props/on-screen text from a cell this size —
+  at this size you are guessing", with fixes ordered by cost (zoom → compact/standard → full).
 
 ### Docs
 
-- **FAQ 记下一条已知限制**（#70）：字幕轨本身可能是错的（平台 ASR 自动生成的经常错到离谱），
-  我们**不会**把它和画面硬字幕做交叉校验。`detail:"high"` 的 OCR 只校正命中的那一句、不并列两版；
-  真要核对就自己看一眼画面。交叉校验缺"什么算不一致"的判据与样本集，先不做。
+- **The FAQ records a known limitation** (#70): the subtitle track itself may be wrong (platform ASR auto-captions are often spectacularly wrong),
+  and we **do not** cross-check it against burned-in subtitles. The `detail:"high"` OCR corrects only the matched line and does not show both versions;
+  if you need to verify, look at the picture yourself. Cross-checking lacks both a criterion for "what counts as inconsistent" and a sample set, so it stays unbuilt.
 
 ## [0.6.2] - 2026-11-01
 
-> 主题：**把社区提的 6 个 PR 收进来**（4 修 bug + 2 加功能），每个都先单独 rebase 到 0.6.1
-> 跑一遍、再合到一个集成分支上跑全量 494 条测试，最后才落到 main。
-> **基线一处没动**：`strategy:"auto"` 的默认代价、`pack.solve` 的排布口径、图片 token 换算
-> 都还是 0.6.1 的，接着提的 PR 可以照旧直接落。
+> Theme: **six community PRs merged** (4 bug fixes + 2 features); each was rebased individually onto 0.6.1 and run first,
+> then combined on an integration branch for the full 494-test run before landing on main.
+> **Not one baseline moved**: the default cost of `strategy:"auto"`, `pack.solve`'s layout basis, and image token conversion
+> are all still 0.6.1's — follow-up PRs can keep landing as before.
 
 ### Added
 
-- **插件设置页**（#60 / closes #59）—— DSH 设置页里直接渲染 ASR（baseUrl / model / language /
-  key / 开关）、浏览器端口与启动开关、依赖自检；同一套 API 也支撑一份独立 HTML 页
-  （`src/settings/server.js` 注册在宿主 `webServer` 上，页面 URL 带 32 字节随机 token）。
-  **key 只写不读**：`GET /state` 只回 `hasKey`，写入时空串表示保持原值。没有 `webServer` 的
-  CLI 宿主 `createSettingsPage()` 返回 `null`，工具数仍是 5 个、行为不变。
-  顺带把 `DSH_ASR_ENABLED=0` / `asr.json {"enabled":false}` 接进 `canTranscribe()` —— 以前这个
-  开关只影响解析、不影响实际门，关掉 ASR 得靠"没配 key"。
-- **宿主 `speechToText` 优先**（#58 / closes #57）—— 桌面版自带 SenseVoice 时，按窗口切 16k
-  单声道 WAV 直接交给宿主，不再要求 `asr.json` / 云端 key。宿主 provider 没有词级时间戳，
-  所以一块音频一条台词（`from`/`to` = 窗口边界）。缓存身份写 `asr2|host:speechToText|…`，
-  和云端 HTTP 的不串用。CLI / 其他宿主没有这个服务时**原样走旧路径**。
-- **`scripts/reference-server-sherpa.py`**（#62）—— 本机 ASR 服务端的最小参考实现（sherpa-onnx 2.x +
-  paraformer / ct-transformer / silero VAD，只依赖标准库 + numpy）。补上 `docs/CONFIG.zh.md` §7.1
-  「自己写」那条路缺的那份可对照代码：`--models` 目录内按已知文件名自动发现，也可逐个覆盖路径，
-  `--check` 只验模型能否加载。两条降级边界按文档口径实现 —— 标点加载或调用失败照常 200 + 不带标点的
-  文本，VAD 缺失或运行期出错退回整段一次识别。**`scripts/` 在 `files` 白名单里**，所以这个脚本
-  会跟着 npm 包一起发出（21 kB，实测 `npm pack` 里有它）—— 装完直接
-  `python scripts/reference-server-sherpa.py --check` 就能自检。
-  （初稿这里写成"不进 npm 包"，是照着 PR 描述抄的，@aizhimoran 核对后指正。）
+- **Plugin settings page** (#60 / closes #59) — the DSH settings UI renders ASR (baseUrl / model / language /
+  key / enable switch), the browser port and launch toggle, and a dependency self-check; the same API also backs a standalone HTML page
+  (`src/settings/server.js` registered on the host's `webServer`, the page URL carrying a 32-byte random token).
+  **Write-only key**: `GET /state` returns only `hasKey`, and an empty string on write means keep the current value. On hosts without a `webServer`,
+  `createSettingsPage()` returns `null` for CLI hosts; the tool count stays at 5 and behaviour is unchanged.
+  Along the way, `DSH_ASR_ENABLED=0` / `asr.json {"enabled":false}` are wired into `canTranscribe()` — previously that
+  switch affected only resolution, not the actual gate; turning ASR off relied on "not configuring a key".
+- **Host `speechToText` first** (#58 / closes #57) — when the desktop build ships with SenseVoice, per-window 16k
+  mono WAV chunks are handed straight to the host — no more `asr.json` / cloud key required. The host provider has no word-level timestamps,
+  so one audio chunk becomes one line (`from`/`to` = window boundaries). The cache identity records `asr2|host:speechToText|…`,
+  kept separate from cloud-HTTP entries. CLI / other hosts without the service **take the old path unchanged**.
+- **`scripts/reference-server-sherpa.py`** (#62) — a minimal reference implementation of the local ASR server (sherpa-onnx 2.x +
+  paraformer / ct-transformer / silero VAD, standard library + numpy only). It fills the missing reference code for the "write your own" path in `docs/CONFIG.zh.md` §7.1:
+  auto-discovery of models inside the `--models` directory by known file names, with per-path overrides,
+  and `--check` only verifies the models load. Both degradation boundaries follow the documented contract — punctuation load or call failure still returns 200 with unpunctuated
+  text, and a missing VAD or runtime error falls back to one recognition over the whole span. **`scripts/` is in the `files` whitelist**, so this script
+  ships with the npm package (21 kB, confirmed present in `npm pack`) — after installing, just run
+  `python scripts/reference-server-sherpa.py --check` to self-test.
+  (An earlier draft here said "not shipped in the npm package", copied from the PR description; @aizhimoran checked and corrected it.)
 
 ### Fixed
 
-- **混合档位同一行的 1px 重叠**（#67 / closes #66）—— `toRects()` 的水平取整修正按 `y + h`
-  给行分组，混合档位的一行里 0 档补位格和 1 档格高度不同会被拆成两组，左右边缘差 1px 就修不掉。
-  改成只按**取整后的上边缘**分组（和下面垂直那趟同一个口径），回归测试用 `[2,0,1,0,0,0]`。
-- **prefetch 不读内嵌字幕**（#56 / closes #55）—— `prefetchTranscript()` 在"没有站点 CC"之后
-  直接跳到 `canTranscribe()`，本地片明明带字幕轨、只要没配 ASR key 就报 `no-key`。
-  现在和 `resolveTranscript()` 同一级：站点 CC → **内嵌字幕** → 缓存 → ASR。
-  同时把 `cookies` 传给下载（以前只给站点 CC 用，登录片在 prefetch 里退成匿名请求）。
+- **1px overlap within one row of mixed tiers** (#67 / closes #66) — `toRects()`'s horizontal rounding correction grouped rows by `y + h`,
+  and in a mixed-tier row the tier-0 filler cells and tier-1 cells have different heights, so they split into two groups and a 1px edge difference became unfixable.
+  Now it groups only by the **rounded top edge** (the same basis as the vertical pass below); regression test uses `[2,0,1,0,0,0]`.
+- **prefetch skipped embedded subtitles** (#56 / closes #55) — after "no site CC", `prefetchTranscript()`
+  jumped straight to `canTranscribe()`, so a local file with an embedded subtitle track still reported `no-key` when no ASR key was configured.
+  It now matches `resolveTranscript()`'s ladder: site CC → **embedded subtitles** → cache → ASR.
+  `cookies` are also passed to the download (previously used only for site CC, so login-gated films degraded to anonymous requests inside prefetch).
 
 ### Closed without merge
 
-- **#54 / #63**（`saveImage` 丢 receiver）—— 0.6.0 已用 `saveImage.call(attachments, …)` 修好，
-  0.6.1 也在跑；两个 PR 的思路（`inject: { required, optional }`）等价，但会和 0.5.9 那次
-  "硬 inject 导致装插件卡死"的教训撞车，main 走的是 `ctx.get()` 探测 + `.call` 绑定。
-- **#65**（`rowOptions` 缓存键）—— 0.6.1 已经把键换成
-  `` `${tiers}|${grow}|${stretch}|${fillRows}` `` 字符串（#64），数值累乘会越界的问题一并解决。
+- **#54 / #63** (`saveImage` losing its receiver) — already fixed in 0.6.0 with `saveImage.call(attachments, …)`,
+  and running in 0.6.1; both PRs' approach (`inject: { required, optional }`) is equivalent but would collide with the 0.5.9 lesson of
+  "hard inject made plugin installs hang"; main instead uses `ctx.get()` probing + `.call` binding.
+- **#65** (`rowOptions` cache key) — 0.6.1 already switched the key to a
+  `` `${tiers}|${grow}|${stretch}|${fillRows}` `` string (#64), which also solves the numeric product overflow.
 
 ## [0.6.1] - 2026-11-01
 
-> 主题：**把"贵"这件事收回来**。起因是一次真实账单 —— 新会话看到一个 B 站视频，直接在
-> `strategy` 里选了 `full`（枚举第一个名字），90 秒的 PV 花了 6912 vision token，是 `compact` 的 6 倍；
-> 同一次会话里，`video_storyboard` 的**文字索引**还占掉了约四分之一，因为 21 个格子把同一句歌词
-> 各印了一遍。两处都不是模型犯傻，是工具没把代价说清楚。
+> Theme: **taking back the cost problem**. It started with a real bill — a new session saw a Bilibili video and picked
+> `full` straight from the `strategy` enum (the first name listed); a 90-second PV burned 6912 vision tokens, 6× `compact`;
+> in the same session, `video_storyboard`'s **text index** ate another quarter because 21 cells each printed
+> the same lyric line. Neither was the model being dumb — the tools simply failed to state their cost.
 
-### 图片按像素计价：`800²/384` 换成宿主的 patch 网格（真值 233，不是 384，也不是 218）
+### Images priced by pixels: `800²/384` replaced with the host's patch grid (true value 233 — not 384, nor 218)
 
-官方《图像理解 · Token 用量》改了口径：小于约 **544×544** 的图会被放大、更大的缩到总像素约相当于
-**1300×1300**、单张封顶 **1024**。我们一直用的 `800×800 = 640k = 384` 是**上一版**文档的数。
+The official "Image Understanding · Token Usage" doc changed its basis: images smaller than about **544×544** get upscaled, larger ones shrink until total pixels are roughly the equivalent of
+**1300×1300**, with **1024** as the per-image cap. The `800×800 = 640k = 384` we always used was the **previous** revision's figure.
 
-**换算公式不是字节级公开的**，所以直接抄了宿主的实现（`@deepseek-ai/dsh-llm-deepseek` 的
-image-tokens 模块，服务端 v41 配置）：
+**The conversion formula is not published to the byte**, so we copied the host's implementation directly (from `@deepseek-ai/dsh-llm-deepseek`'s
+`@deepseek-ai/dsh-llm-deepseek`, server config v41):
 
 ```
-14px patch 对齐（向上取整）→ 每轴 3:1 降采样 → 42px 一格
-tokens = rows × (cols + 1) + 2        # 每行一个分隔 token，外加 2 个框架 token
+align to 14px patches (round up) → 3:1 downsample per axis → one cell = 42px
+tokens = rows × (cols + 1) + 2        # one separator token per row, plus 2 framing tokens
 ```
 
-对出来的真值（`scripts/verify-image-tokens.mjs` 与宿主逐值对拍，23 组全一致）：
+Verified truth table (`scripts/verify-image-tokens.mjs` cross-checked value by value with the host, all 23 cases agree):
 
-| 尺寸 | 旧报数 | 「像素÷1650」估算 | **真值** |
+| Size | Old reported figure | "px÷1650" estimate | **True value** |
 |---|---|---|---|
-| 800×450（默认画布） | 384 | 218 | **233** |
-| 1066×600（640k） | 384 | 388 | **407** |
+| 800×450 (default canvas) | 384 | 218 | **233** |
+| 1066×600 (640k) | 384 | 388 | **407** |
 | 1280×720 | 384 | 559 | **578** |
-| 320×180…733×412（地板区间） | 384 | 179 | **192 一律** |
-| 1300×1300（上限） | 384 | 1024 | **994** |
+| 320×180…733×412 (floor band) | 384 | 179 | **192 across the board** |
+| 1300×1300 (cap) | 384 | 1024 | **994** |
 
-- 新增 `tiers.imageTokens(w, h)` —— **全仓库唯一一处**把尺寸换成钱的地方；清单的
-  `tokens=` / `cost:` / auto 对照 / `wide pass` / 预演 / `--plan` 全部改走它，按**每张图自己的尺寸**算。
-- 新增 `scripts/verify-image-tokens.mjs`：拿宿主的实现给我方打分（宿主升级后重跑就知道要不要跟）。
-- `MAX_CANVAS_SIDE` 800 → **1300**、`MAX_BUDGET` 640k → **1.69M**；`DEFAULT_BUDGET` 640k → **360k**
-  （16:9 仍是 800×450）。**默认输出与 0.6.0 逐像素相同**（同一素材 4 个策略对跑 PNG sha256 全 SAME），
-  变的只有账：以前"说要 640k、实际被单边 800 卡成 360k"，现在参数和结果对得上。
-- **地板抬升（P1）**：小于 544² 的预算一律抬到地板（16:9 → 725×408），因为计费按 544² 收 ——
-  画得更小一分钱不省、只会更糊。实测同一素材：`budget:120000` 出图从 462×274（182 tok）变成
-  725×419（192 tok），**+5% 的钱换 +140% 像素**；`budget:230000` 是 +5% 换 +28%。
-  抬过的预算会在清单里写明原值（`budget: you asked for 120000 px … ran at 295936 px`），不偷偷改。
-  地板档的抓帧高度也跟着给到 720p（否则抬了画布却拿 480p，等于白抬）。
-- `scanHeight` 阈值 400k → 300k，保证默认预算下仍是 720p 抓帧（否则换口径会把画质偷偷降到 480p）。
-- 分档算法（`levelCurve` 卷积）与升降档表（`STRATEGIES` / `applyStrategy`）**一行没动**。
+- Added `tiers.imageTokens(w, h)` — **the only place in the repo** that converts a size into money; the manifest's
+  `tokens=` / `cost:` / auto comparison / `wide pass` / preview / `--plan` all now route through it, computed from **each sheet's own dimensions**.
+- Added `scripts/verify-image-tokens.mjs`: scores our values against the host's implementation (re-run after a host upgrade to see whether we must follow).
+- `MAX_CANVAS_SIDE` 800 → **1300** and `MAX_BUDGET` 640k → **1.69M**; `DEFAULT_BUDGET` 640k → **360k**
+  (16:9 still 800×450). **Default output is pixel-identical to 0.6.0** (same material run through all 4 strategies, PNG sha256 all SAME);
+  only the bill changed: before, "asked for 640k but the 800-side cap silently clipped it to 360k"; now parameters and results match.
+- **Floor lift (P1)**: budgets below 544² are always lifted to the floor (16:9 → 725×408), because billing charges at 544² —
+  drawing smaller saves not a cent and only blurs. Measured on the same material: with `budget:120000` output went from 462×274 (182 tok)
+  to 725×419 (192 tok) — **+5% money for +140% pixels**; at `budget:230000` it is +5% for +28%.
+  Lifted budgets state the original value in the manifest (`budget: you asked for 120000 px … ran at 295936 px`) — never changed secretly.
+  The floor tier's frame-grab height also follows at 720p (otherwise the canvas lifts while frames stay 480p — a lift for nothing).
+- The `scanHeight` threshold moves 400k → 300k so the default budget still grabs frames at 720p (otherwise the new basis would silently downgrade quality to 480p).
+- The tier algorithm (`levelCurve` convolution) and the strategy tables (`STRATEGIES` / `applyStrategy`) did **not change by a single line**.
 
-### `strategy: 'auto'` 成为默认（可关）
+### `strategy: 'auto'` becomes the default (can be turned off)
 
-- 新增 `autoSheetCap(duration)`：**张数只按时长算**，默认 240 s/张（`DSH_STORYBOARD_SECONDS_PER_IMAGE`
-  可调）。5 分钟 → 1~2 张，30 分钟 → 8 张，2.5 小时 → 39 张。同一时长的片子，钱是可预期的，
-  切点密度（3 刀 vs 300 刀）不再能让账单差一个数量级。
-- 新增 `pickAutoStrategy(variants)`：在 `compact / standard / full` 里挑"最小格 ≥ `shot`、张数又最少"
-  的那档；全都认不出时取最小格最大的。压缩到色块就翻倍张数重试（最多三轮）—— 预算让位于可读性。
-- 清单新增 `size policy: auto chose …` + 同一批帧在另外两档的真实张数，模型下一轮才有依据覆盖。
-- 关掉：`DSH_STORYBOARD_AUTO=0` 或 `~/.dsh/video.json` 的 `{"storyboard": {"auto": false}}` → 退回 `compact`。
-- `zoom` / 陪看不受影响（它们的默认仍是 `full` / `compact`，窗口本来就短）。
+- Added `autoSheetCap(duration)`: **sheet count is computed from duration alone**, default 240 s per sheet (`DSH_STORYBOARD_SECONDS_PER_IMAGE`
+  tunable). 5 minutes → 1–2 sheets, 30 minutes → 8, 2.5 hours → 39. For a film of a given length the bill becomes predictable:
+  cut density (3 cuts vs 300) can no longer swing the bill by an order of magnitude.
+- Added `pickAutoStrategy(variants)`: picks from `compact / standard / full` the tier with "smallest cell ≥ `shot` and the fewest sheets";
+  if none qualify it takes the largest minimum cell. When compression collapses to colour patches, sheet count doubles and retries (up to three rounds) — readability outranks the budget.
+- The manifest gains `size policy: auto chose …` plus the real sheet counts for the same frames in the other two tiers, giving the model grounds to overrule next round.
+- To disable: `DSH_STORYBOARD_AUTO=0`, or `{"storyboard": {"auto": false}}` in `~/.dsh/video.json` → falls back to `compact`.
+- `zoom` / watch-along are unaffected (their defaults remain `full` / `compact`; their windows are short anyway).
 
-### `dryRun: true`：先给切点数，再让模型选档
+### `dryRun: true`: cut counts first, then let the model pick a tier
 
-只扫描（有缓存）+ 排布，**不出图、不取帧、不转写**，回报切点数、帧数、每个档位的张数与最小格
-尺寸，并给出推荐。这让"先看刀数再选档"变成一次几乎免费的文本调用，而不是靠猜。
+Scan only (cached) plus layout — **no sheets, no frames, no transcription** — and report cut count, frame count, per-tier sheet counts and minimum cell
+size, with a recommendation. "Look at the cut count before choosing a tier" becomes an almost-free text call instead of guesswork.
 
-### 文本索引瘦身（同一句话不再印第二遍）
+### Text index slimming (a repeated sentence is never printed twice again)
 
-- **跨格重复只印一次**：一句词横跨 21 格时，抽到 `shared speech` 段印一次，格子留 `→ L1` 引用。
-  实测同一份结果 5263 → 2010 字符（−62%，≈3680 → 1400 token）。
-- 一格内相邻重复的句子折叠成 `×n`（副歌循环不是三条信息）。
-- `lines` 路径原来**完全不受** `maxCellChars` 约束（一格 5 句就印 5 条完整台词），现在按整格预算收尾。
-- 整窗档位一致时用一行说明代替逐格的 `k=`（省 11 字符/格）。
-- 默认 `maxChars` 24k → 12k：64 格 `detail:"med"` 的完整清单正好装得下，超了才分页。
+- **Cross-cell repetition prints once**: when one line spans 21 cells it is lifted into a `shared speech` block printed once, with each cell keeping a `→ L1` reference.
+  Measured on the same result: 5263 → 2010 characters (−62%, ≈3680 → 1400 tokens).
+- Adjacent repeated sentences within one cell collapse to `×n` (a chorus loop is not three facts).
+- The `lines` path was **entirely free of** the `maxCellChars` cap (5 sentences printed as 5 full lines per cell); it now respects the whole-cell budget.
+- When the whole window shares one tier, a single explanatory line replaces per-cell `k=` (saves 11 chars/cell).
+- Default `maxChars` 24k → 12k: a full manifest for 64 cells at `detail:"med"` just fits, paging only beyond that.
 
-### 修掉文案与实现不一致（这是选错档的直接原因）
+### Fixed the wording-versus-implementation mismatches (the direct cause of wrong-tier picks)
 
-- `strategy` 的枚举是 `full/standard/compact/skim/brief`，描述却写着 `quality | balanced（默认）| saver |
-  frugal` —— 模型按描述找不到 `balanced`，就照着枚举第一个 `full` 填。现在描述与枚举一致，`auto` 排第一。
-- `maxSheets` 描述写"默认 8"，代码是 **0 = 不限**，已改正。
-- `validateZoomArgs` 只认旧名，**传 `full` 会被判非法参数**（schema 里给的正是新名），已修。
-- `probe` 文案里残留的 `cells:16` 改成 `maxFrames: 96`。
+- The `strategy` enum is `full/standard/compact/skim/brief`, while the description claimed `quality | balanced (default) | saver |
+  frugal` — the model, finding no `balanced`, filled in the enum's first name `full`. Description and enum now agree, with `auto` listed first.
+- The `maxSheets` description said "default 8" while the code means **0 = unlimited**; corrected.
+- `validateZoomArgs` accepted only the old names — **passing `full` was rejected as an invalid argument** (the schema itself offered the new names); fixed.
+- The leftover `cells:16` in the `probe` copy became `maxFrames: 96`.
 
-### 积分取帧的阈值改成**绝对值**（原来等于等间隔抽样）
+### The integral frame-picking threshold switches to an **absolute value** (it used to equal uniform sampling)
 
-`integralMarks` 的阈值原先是 `T = 全片平均每秒变化量 × equivSeconds`。画面动得越厉害，平均分越高，
-阈值跟着一起涨，两者抵消 —— 不管素材多快多慢，都是固定 `equivSeconds` 秒一个采样点。
-实测变化率从 2/s 到 64/s（差 32 倍），输出**恒为 19 个点、间隔恒为 6.0 秒**：
-积分就此退化成等间隔抽样，"动的快的地方多取帧"这个能力完全消失。段内的相对快慢当时是保留的
-（慢段 1 点 / 快段 18 点），丢的是**整段素材的快慢**。
+`integralMarks`' threshold used to be `T = film-wide mean change per second × equivSeconds`. The wilder the picture, the higher the mean score
+and the threshold rose with it, cancelling out — fast or slow, every material got one sample point per fixed `equivSeconds`.
+Measured across change rates from 2/s to 64/s (a 32× spread), the output **stayed at exactly 19 points, spacing pinned at 6.0 s**:
+the integral degenerated into uniform sampling and the "more frames where it moves faster" ability vanished entirely. Relative speed within a segment was preserved at the time
+(slow segment 1 point / fast segment 18), what was lost was **how fast the material is overall**.
 
-改成 `T = INTEGRAL_REF_SCORE(4) × fps × equivSeconds`，参考分标定自真实素材剔除真切点后的均分
-（慢动画 0.79 / 实拍 2.92 / 连续运动 3.37 / 快剪 4.75 / 缓慢渐变 7.33）：
+It becomes `T = INTEGRAL_REF_SCORE(4) × fps × equivSeconds`, the reference score calibrated from real material's clean mean (true cuts removed)
+(slow animation 0.79 / live action 2.92 / continuous motion 3.37 / fast cuts 4.75 / slow gradients 7.33):
 
-| 素材 | clean 均分 | 修复前 | 修复后 |
+| Material | clean mean score | before fix | after fix |
 |---|---|---|---|
-| demo（慢节奏动画） | 0.79 | 9 帧（假切点 4） | **8 帧（假切点 0）** |
-| hue40（缓慢渐变） | 7.33 | 4 帧（假切点 6） | **9 帧（假切点 12）** |
-| motion（连续运动） | 3.37 | 15 帧（假切点 3） | 14 帧（假切点 2） |
+| demo (slow-paced animation) | 0.79 | 9 frames (4 pseudo cuts) | **8 frames (0 pseudo cuts)** |
+| hue40 (slow gradient) | 7.33 | 4 frames (6 pseudo cuts) | **9 frames (12 pseudo cuts)** |
+| motion (continuous motion) | 3.37 | 15 frames (3 pseudo cuts) | 14 frames (2 pseudo cuts) |
 
-参照：参考强度画面仍是 `equivSeconds` 秒一个点（语义没变），慢素材攒得更久、快素材攒得更快；
-静止画面永远攒不出来（0 个点）。**缓存不用清** —— 存的是扫描结果，积分点每次重算。
+Reference: at the reference intensity, still one point per `equivSeconds` (semantics unchanged); slow material accumulates longer, fast material accumulates sooner;
+a static picture never accumulates one (0 points). **No cache clear needed** — the cache stores scan results; integral points are recomputed every time.
 
-同一条链路上其余阈值**已复核，没有这个问题**：`levelCurve` 用绝对密度阈值数组；
-`autoThreshold` 是分位数 + `floor 12` 兜底的预算制；`refineCutsByWindow` 的采纳门槛是绝对的 25；
-`spikeCuts` 用相对基线但**故意如此**（它找的就是"相对本片常态的尖峰"，另有 `minAbs` 兜底，
-且只在每秒不到 0.25 刀的极静素材上启用）。
+The remaining thresholds on the same chain **have been re-checked and do not have this problem**: `levelCurve` uses an absolute density threshold array;
+`autoThreshold` is percentile-based with a `floor 12` budget backstop; `refineCutsByWindow`'s acceptance gate is the absolute 25;
+`spikeCuts` uses a relative baseline **on purpose** (it hunts exactly "spikes relative to this film's norm", with a `minAbs` backstop,
+and only engages on very quiet material under 0.25 cuts/s).
 
-### 短视频不再比长片贵（`Math.max(2, …)` 拿掉）
+### Short videos no longer cost more than long films (`Math.max(2, …)` removed)
 
-auto 压张数时写了 `const limit = Math.max(2, autoTargetCap)`，于是 25 秒的素材被硬抬成 2 张，
-2 张塞不下就按 `×2 / ×4` 逐级放宽，最后出了 4 张 —— **比 5 分钟的片子还贵**。
-按时长算出来是几张就是几张。同时修掉清单里的假话：90 秒以内的窗口原来无条件写
-`duration budget: … → **1 image**`，即使实际给了 4 张；现在 `relaxed` 存在时如实说明原因。
+While auto squeezes sheet count it wrote `const limit = Math.max(2, autoTargetCap)`, so 25 seconds of material was force-lifted to 2 sheets,
+and when 2 sheets could not hold it, the `×2 / ×4` relaxation ladder kicked in and produced 4 sheets — **more expensive than a 5-minute film**.
+Now the count computed from duration is the count you get. The manifest's fib is fixed too: windows ≤90 s unconditionally claimed
+`duration budget: … → **1 image**` even when 4 were actually produced; when `relaxed` is present the reason is now stated honestly.
 
-### 假切点的格子再小一档（`MARK_BOOST` 2 → 3）
+### Pseudo-cut cells shrink one more tier (`MARK_BOOST` 2 → 3)
 
-假切点是"画面一直在变、攒够了才切"补出来的帧，没有硬边界，一帧代表不了多久。原来是 +2 档
-（1 档 → 1/3），按"尺寸再小一级"的要求提到 **+3**（1 档 → 1/4）。
+A pseudo-cut frame comes from "the picture keeps changing, cut when enough accumulates" — no hard boundary, one frame stands for little. It used to be +2 tiers
+(tier 1 → 1/3); per the "one size smaller again" requirement it is now **+3** (tier 1 → 1/4).
 
-实测（40 秒纯渐变、0 真切点、一张图）：格子 **267×150 → 200×113**，同一张图从 9 帧变 **16 帧**，
-**张数与价格都不变**；有真切点的素材只影响假切点那几格（motion：1/5 → 1/6，fill 97.2% → 93.4%）。
-注意 boost 放大后一张图能装更多格，`fillGaps` 会顺带切几刀补满 —— 这是同一笔钱多看到几个瞬间，
-不是多花了钱。
+Measured (40 s of pure gradient, 0 real cuts, one sheet): cells **267×150 → 200×113**, the same sheet goes from 9 to **16 frames**,
+**sheet count and price unchanged**; material with real cuts only affects the pseudo-cut cells (motion: 1/5 → 1/6, fill 97.2% → 93.4%).
+Note that with boost enlarging capacity, one sheet holds more cells and `fillGaps` slices a few extra cuts to fill it — the same money shows you more moments,
+not extra money spent.
 
-### 三个把画面吞掉的 bug（拿一条真实 36 分钟 B 站视频抓出来的）
+### Three bugs that swallowed the picture (caught on a real 36-minute Bilibili video)
 
-一条 5 分钟窗口、191 刀的素材，`--dry-run` 报"三档都是 1 张"，实跑只出 **1 帧**；
-而按不封顶真实代价是 full **59 张**。三个问题叠在一起：
+For a 5-minute window with 191 cuts, `--dry-run` reported "all three tiers = 1 sheet" while the real run produced **1 frame**;
+at uncapped true cost it should have been **59 sheets** of full. Three problems stacked:
 
-1. **`dryRun` 的代价全是假的**：`variants` 用 `built.raw` 算，而那份档位已经被张数预算压过，
-   于是 compact/standard/full 报同一个数（`1 image`）。模型拿它选档等于闭眼开车。
-   改成用**不封顶**的帧与档位重算：现在如实报 `compact 8 / standard 10 / full 57 / skim 3`。
-2. **auto 在"三档都认不出"时选了最贵的那档**：原来按"最小格面积最大"退，
-   等于永远选 full —— full 保留 1 档帧（一帧独占整张画布），格子在数字上最大，一张图却只装得下一帧。
-   改成**按张数退，再比格子**：59 张 → 8 张（省 86%），反正都要糊。
-3. **压张数只会减帧，不会压档位**：161 帧压进 1 张，一路二分减到 **1 帧**，等于什么都没看。
-   新增 `squeezeTiers`：先把全部帧逐档加粗（保留时间覆盖），实在装不下才动帧数。
-   实测同一条素材 `--max-sheets 1`：**1 帧 → 72 帧**（1/7×27 + 1/8×45，fill 97.9%）。
+1. **`dryRun`'s costs were all fake**: `variants` computed from `built.raw`, a tier already squeezed by the sheet budget,
+   so compact/standard/full all reported the same figure (`1 image`). Choosing a tier on that is driving with eyes closed.
+   It now recomputes from **uncapped** frames and tiers: honestly reporting `compact 8 / standard 10 / full 57 / skim 3`.
+2. **auto picked the most expensive tier when none of the three qualified**: the fallback keyed on "largest minimum-cell area",
+   which always means full — full keeps tier-1 frames (one frame owning the whole canvas), numerically the biggest cell, yet one sheet holds a single frame.
+   The fallback now keys on **sheet count first, cells second**: 59 → 8 sheets (86% saved), blurry either way.
+3. **Sheet squeezing only dropped frames, never tiers**: 161 frames squeezed into 1 sheet were bisected all the way down to **1 frame** — effectively seeing nothing.
+   New `squeezeTiers`: first coarsen all frames tier by tier (time coverage preserved), touching frame count only when nothing else fits.
+   Measured on the same material with `--max-sheets 1`: **1 → 72 frames** (27 at 1/7 + 45 at 1/8, fill 97.9%).
 
-顺带：`maxSheets` 在 auto 路径下被完全忽略（auto 只用 `autoSheetCap`）。现在显式给了就只试那个值、
-不放宽，并标 `forced`。**这里自己绊了一跤**：`capSheets` 在"没给"时兜底是 `Infinity`（不是 0），
-而判据写成了 `capSheets > 0` —— `Infinity > 0` 是 true，于是 `limit = Infinity`、整段压张数被跳过，
-"5 分钟 1 张"从来没生效过（显式传值时才生效）。改成 `Number.isFinite(capSheets)`。
+Along the way: `maxSheets` was completely ignored on the auto path (auto used only `autoSheetCap`). An explicit value is now tried alone, without relaxation,
+and marked `forced`. **A stumble here of our own**: when unset, `capSheets` fell back to `Infinity` (not 0),
+but the check was written `capSheets > 0` — and `Infinity > 0` is true, so `limit = Infinity` and the whole squeeze was skipped;
+"1 sheet per 5 minutes" never took effect (only with an explicit value). Now checks `Number.isFinite(capSheets)`.
 
-### 压不进预算时，把 skim 的价码摆出来
+### When the budget cannot hold, show skim's price tag
 
-`relaxed` 时清单多一句：`If you only need the gist, strategy:"skim" is ≤N image(s) (1/8 cells).`
-只报数、不替调用方决定要不要更糊。实测那条 5 分钟窗口：auto 目标 1 张、压到 4 张仍认不出 → 给 8 张，
-**skim 是 3 张**。skim 不进 `AUTO_CANDIDATES`：那个列表按"张数最少优先"排，加进去它会永远胜出。
+On `relaxed`, the manifest adds one line: `If you only need the gist, strategy:"skim" is ≤N image(s) (1/8 cells).`
+It reports the figure without deciding for the caller whether blurrier is acceptable. Measured on that 5-minute window: auto target 1 sheet, still unreadable squeezed to 4 → gives 8,
+**skim is 3 sheets**. skim stays out of `AUTO_CANDIDATES`: that list ranks by fewest sheets first, and adding it would let skim win every time.
 
-全片 36.9 分钟实测（844 刀）：`compact 56 / standard 79 / **full 441** / skim 13` 张 ——
-auto 选 compact，874 帧进 53 张、fill 95.1%。**full 是 441 张**，那是旧 fallback 会选中的档。
+Full film, 36.9 minutes measured (844 cuts): `compact 56 / standard 79 / **full 441** / skim 13` sheets —
+auto picks compact, 874 frames into 53 sheets, fill 95.1%. **full would have been 441 sheets** — the tier the old fallback would have chosen.
 
-### 工具 schema 瘦身（它每轮都要重发，不进对话历史也照样收费）
+### Tool schema slimming (resent every round, billed even though it never enters conversation history)
 
-五个工具序列化后 **22,855 字符 ≈ 14.9k token**，其中参数说明 12,647（是顶层描述的 3 倍）。
-这笔钱**跟看不看视频无关**：schema 不在对话历史里，但每次 API 请求都在，20 轮就是 30 万 token。
+The five tools serialize to **22,855 characters ≈ 14.9k tokens**, of which parameter descriptions are 12,647 (3× the top-level descriptions).
+That money is **independent of whether you ever watch a video**: the schema is absent from conversation history but present in every API request — 20 rounds = 300k tokens.
 
-**做法：把说明书从 schema 搬到干跑结果里。**
-schema 只留"调用前必须知道"的（类型、默认值、枚举），每条参数描述压到 ≤60 字符；
-完整手册（2,553 字符 ≈ 1.7k token）在 `dryRun` **且扫描新鲜时**印一次，之后不再重复。
+**Approach: move the manual out of the schema into dry-run results.**
+The schema keeps only what is "required to know before calling" (types, defaults, enums), and every parameter description is compressed to ≤60 characters;
+the full manual (2,553 chars ≈ 1.7k tokens) prints once on `dryRun` **when the scan is fresh**, and never repeats after that.
 
-| | 之前 | 现在 |
+| | Before | Now |
 |---|---|---|
-| 五工具合计 | 22,855 字符 ≈ 14.9k token/轮 | **11,777 字符 ≈ 7.7k token/轮** |
-| 参数说明 | 12,647 | **2,961** |
-| 一次性手册 | — | 2,553 字符（只在首次干跑） |
+| Five tools total | 22,855 chars ≈ 14.9k tokens/round | **11,777 chars ≈ 7.7k tokens/round** |
+| Parameter descriptions | 12,647 | **2,961** |
+| One-shot manual | — | 2,553 chars (first dry-run only) |
 
-按轮数算净收益：1 轮 -37%、5 轮 -46%、10 轮 -47%、**20 轮 -48%**（旧 297k token → 新 155k）。
+Net gain by round count: 1 round −37%, 5 rounds −46%, 10 rounds −47%, **20 rounds −48%** (old 297k tokens → new 155k).
 
-历史曲线（供对照，说明"新版本才贵"是错觉）：v0.5.0 就是 9,448/轮；**v0.5.4 的参数重设计
-（need/budget/maxPerSheet/segment）把它抬到 14,216**；0.6.0 只多 4.5%。
+Historical curve (for comparison — "it only got expensive recently" is an illusion): v0.5.0 already ran 9,448/round; **the 0.5.4 parameter redesign
+(need/budget/maxPerSheet/segment) lifted it to 14,216**; 0.6.0 added just 4.5%.
 
-两条新测试守着：schema 合计 < 13,500、storyboard < 6,000；说明书必须"首次出现、命中缓存不再印"。
+Two new tests guard this: schema total < 13,500 and storyboard < 6,000; the manual must be "printed on first appearance only, never again on a cache hit".
 
 ## [0.6.0] - 2026-11-01
 
-> **破坏性重构**：`cells` / `sheets` / `need` / `maxPerSheet` / `adaptive` / `tileFirst` /
-> `planThresholds` / `size` 全部删除；切点扫描之后的那一整条链路重写。
+> **Breaking refactor**: `cells` / `sheets` / `need` / `maxPerSheet` / `adaptive` / `tileFirst` /
+> `planThresholds` / `size` are all deleted; the entire chain after cut scanning was rewritten.
 
-### 新架构：档位 + 可变网格
+### New architecture: tiers + variable grid
 
-扫描出切点之后，旧版是：`suggest()` 猜格数 → `rodt` 按密度挪格 → 格内摊开 k×k 子帧 →
-`measure` 量帧数 → 按帧数切张 → 补满布局 → 裁暗场 → 并尾 → 音乐驱动判定。
-每一层都在给上一层的历史问题打补丁，最后"要 5 格给 6 格"这种事说不清。
+After cut scanning, the old flow was: `suggest()` guesses cell count → `rodt` shifts cells by density → each cell splits into k×k subframes →
+`measure` counts frames → sheets split by frame count → layout padding → dark-cell cropping → tail merging → music-driven verdict.
+Each layer patched the previous layer's historical problems, and in the end things like "asked for 5 cells, got 6" could not be explained.
 
-现在三步，一条直线：
+Now three steps, one straight line:
 
-1. **帧 = 镜头**。真切点切段；积分采样点在真切点之间补（画面变化率累够阈值就记一个假切点、
-   然后清零，往复）。一段一帧，时间轴永远被完整覆盖。
-2. **档位 = 切点密度**（`tiers.js`，照用户给的 `取帧分档算法.docx`）：100 帧卷积窗 →
-   "每帧切点概率" → 50 帧平滑 → 7 阈值 + 5% 滞回的 8 档状态机。档位 k 的格子边长 = **1/k**。
-3. **排布 = 按行打包**（`pack.js`）：档位序列喂进 DP，按行精确最优地填满方形画布，
-   装不下才开下一张。
+1. **Frame = shot**. Real cuts segment the film; integral sample points fill in between real cuts (once accumulated change rate crosses a threshold, one pseudo cut is recorded,
+   then the accumulator resets, and so on). One frame per segment; the timeline is always fully covered.
+2. **Tier = cut density** (`tiers.js`, following the user-supplied frame-tiering docx): a 100-frame convolution window →
+"per-frame cut probability" → 50-frame smoothing → an 8-tier state machine with 7 thresholds and 5% hysteresis. A tier-k cell's edge = **1/k**.
+3. **Layout = pack by rows** (`pack.js`): the tier sequence feeds a DP that fills the square canvas row-optimal-exactly,
+   opening the next sheet only when it cannot fit.
 
-删掉的模块：`layout.js`(310) / `measure.js`(279) / `density.js` 的密度分配（积分采样点搬进
-tiers.js）/ `plan.js` 的布局·suggest·音乐驱动（只剩窗口规划）；`frames.js` 砍掉
-`chooseSubGrid` / `subTileTimes` / `splitByWeight` / `extractSubTile`。净减约 1900 行。
+Deleted modules: `layout.js` (310) / `measure.js` (279) / the density allocation of `density.js` (integral sample points moved into
+tiers.js) / the layout·suggest·music-driven parts of `plan.js` (window planning remains); `frames.js` loses
+`chooseSubGrid` / `subTileTimes` / `splitByWeight` / `extractSubTile`. Net reduction about 1900 lines.
 
-### 参数：从"几格"改成"几帧 / 多大 / 几张"
+### Parameters: from "how many cells" to "how many frames / how big / how many sheets"
 
-| 删 | 加 |
+| Removed | Added |
 |---|---|
 | cells · sheets · need · maxPerSheet · adaptive · tileFirst · planThresholds · size | maxFrames · strategy · maxSheets |
 
-`strategy`：`quality` 每帧升一档（1 档不再升）/ `balanced`（默认，只把 1 档压成 1/2）/
-`saver` 降一档 / `frugal` 降三档。**张数不再是输入**，是排布的结果。
+`strategy`: `quality` raises every frame one tier (tier 1 no longer rises) / `balanced` (default, only presses tier 1 down to 1/2) /
+`saver` lowers one tier / `frugal` lowers three. **Sheet count is no longer an input** — it is an outcome of layout.
 
-### 画布 800×800 / 384 token
+### Canvas 800×800 / 384 tokens
 
-DS 的视觉上限就是 800×800（384 token）。旧版按 42px 网格算到 990 token 并允许 budget 1.2M ——
-清单里的 `cell=` 是假数（模型实际拿到的是被缩回 400×225 那一档）。现在：
+DS's vision ceiling is exactly 800×800 (384 tokens). The old version computed up to 990 tokens on the 42px grid and allowed budget 1.2M —
+the manifest's `cell=` was a fake number (what the model actually received was downscaled to the 400×225 tier). Now:
 
-- `budget` 夹在 64k..640k，`fitCanvas()` 保证任一边 ≤ 800
-- 清单与成本行一律按 **384/图**
-- 每档抓帧分辨率 = 该档格子像素（2 档 400×225、4 档 200×113、8 档 100×56）——
-  两档以上再抓 720p 已经没有意义
+- `budget` is clamped to 64k..640k, and `fitCanvas()` guarantees either side ≤ 800
+- Manifest and cost lines always use **384 per image**
+- Each tier's frame-grab resolution = that tier's cell pixels (tier 2 400×225, tier 4 200×113, tier 8 100×56) —
+  beyond tier 2, grabbing at 720p makes no sense any more
 
-### 排布细节
+### Layout details
 
-- `bounds(1) = [1/2, 1]`：1 档可缩到半格（四个 1 档正好 2×2 占满一张）
-- DP 目标加**箱子代价**（`tiers.BIN_COST`）：balanced 1.02 / quality 0.55 / saver 1.5 / frugal 2.5。
-  没有它 `[1,1]` 会被排成两张各 100%；没有分策略则 quality 也舍不得多开一张图
-- `toRects()` 补上垂直方向 1px 对齐（原来只修水平，相邻行会重叠 1px）
-- `composePacked()` 给排布留白（行内右侧 + 画布底部）铺灰条：纯黑会被读成"渲染失败"
-- **补位 fillGaps**：排布后某张图填充率 < 68% 时，把这张图里**最长的几段切开**（多取几帧）再重排。
-  关键是**帧数要凑成完全平方数**：正方形只能铺到 n/k²，6 个 1/3 格 = 2 行 × 3 个 = 67%，
-  补到 9 个才是 3×3 = 100%。切点取段起点的哈希（0.35~0.65），同一部片可复现。
-  判据是"欠满总量" `Σ max(0, 0.68 − 每张fill)` 下降（用 min / 平均值 / 欠满张数都看不出进展）。
-  **允许为此多开一张图**：半张灰条也是 384 token，满的图每 token 有效画面更高。
-  另外支持**自由尺寸帧**（`tier = 0`，边长由排布器按剩余空间定，下限 1/24）：平方数已凑齐但还有缝时用它填。
-  实测概念 PV 5 张 79.6%（最低 50%）→ 6 张 83.3%（最低 71%）。
-  显式传了 `maxFrames` 就不补位（说 4 帧就是 4 帧）。
-- **编号规则**：6 档及以上（1/6…1/8，格子只有 ~100px 宽）用 scale 2，不再占 1/3 格宽；
-  **积分假切点的格子不烧编号**（它不是"换镜头"），图上因此会跳号，清单里用 `[integral]` 标出来。
-- **画布裁到内容**（`composePacked` 之前先量内容的外接矩形）：底部/右侧的灰条不是"没内容"，
-  是"这张图就排到这"。裁掉之后每张图的高度由它自己的行数决定（800×450 / 800×343 / 800×275…），
-  内容一点不少、token 还更省，**抓帧尺寸完全不变**（rect 仍按理想画布算）。
-  正式 PV 5 张从「67/99/90/77/67% 铺在 800×450 里」变成「每张都贴合内容」。
-  清单头部列出各张真实尺寸（`image="800x343 / 800x489 / …"`），`fill=` 标注为"裁之前"。
-- `pack.solve({ fillRows: false })` 也实现了（格子按档位尺寸放、不强行凑满一行）：
-  填充率更高但**张数会涨**（正式 PV 5 → 7 张），舍本逐末，所以 pipeline 默认仍用 `true`。
+- `bounds(1) = [1/2, 1]`: tier 1 can shrink to half a cell (four tier-1 cells fill exactly one sheet as 2×2)
+- The DP objective gains a **bin cost** (`tiers.BIN_COST`): balanced 1.02 / quality 0.55 / saver 1.5 / frugal 2.5.
+  Without it, `[1,1]` would be laid out as two sheets at 100% each; without per-strategy values even quality would refuse to open another sheet
+- `toRects()` gains vertical 1px alignment (it only fixed horizontal before, so adjacent rows overlapped by 1px)
+- `composePacked()` fills layout whitespace (row right side + canvas bottom) with grey bars: pure black would be read as "render failed"
+- **Gap-filling fillGaps**: if a sheet's fill rate is < 68% after layout, its **longest segments are split** (grabbing extra frames) and it is re-laid.
+  The key is that **the frame count must form a perfect square**: squares can only tile n/k², 6 cells of 1/3 = 2 rows × 3 = 67%,
+  padded to 9 it becomes 3×3 = 100%. Segment starts hash from the cut point (0.35–0.65), so the same film is reproducible.
+  The acceptance criterion is the "total under-fill" `Σ max(0, 0.68 − perSheetFill)` decreasing (min / mean / count of under-filled sheets all show no progress).
+  **Opening an extra sheet for this is allowed**: a half-grey strip also costs 384 tokens, and a full sheet buys more effective picture per token.
+  It also supports **free-sized frames** (`tier = 0`, edge set by the packer from leftover space, floor 1/24): used to plug gaps when the square is complete but seams remain.
+  Measured on the concept PV: 5 sheets at 79.6% (lowest 50%) → 6 sheets at 83.3% (lowest 71%).
+  With an explicit `maxFrames`, no gap-filling happens (asked for 4 frames, get 4).
+- **Numbering rules**: tier 6 and up (1/6…1/8, cells only ~100px wide) use scale 2 and no longer occupy a 1/3-cell width;
+  **integral pseudo-cut cells do not burn a number** (they are not "shot changes"), so numbers skip on the sheet; the manifest marks them with `[integral]`.
+- **The canvas is cropped to content** (the bounding rect of the content is measured before `composePacked`): the grey bars at bottom/right do not mean "no content"
+  but "this sheet is laid out to here". After cropping, each sheet's height follows its own row count (800×450 / 800×343 / 800×275…),
+  content fully intact, tokens saved too — and **the frame-grab size is completely unchanged** (rects still computed on the ideal canvas).
+  The official PV's 5 sheets went from "67/99/90/77/67% spread over an 800×450 canvas" to "each sheet hugs its content".
+  The manifest header lists each sheet's real size (`image="800x343 / 800x489 / …"`), with `fill=` labelled "before cropping".
+- `pack.solve({ fillRows: false })` is implemented too (cells placed at their tier size, not forced to complete a row):
+  higher fill rate but **sheet count grows** (official PV 5 → 7 sheets) — penny wise, pound foolish, so the pipeline default stays `true`.
 
-### 档位改名（六个玩笑名 → 五个按尺寸排的词）
+### Tier renaming (six joke names → five size-ordered words)
 
-原来叫 `quality` / `balanced` / `saver` / `frugal` / `thrifty` / `ultra`，中文是"高性能 / 均衡 / 节省 /
-乞丐 / 恭喜发财 / 丐中丐"。一半是玩笑，跟"每帧多大"没有语义关系，模型看名字猜不出行为。
+They were `quality` / `balanced` / `saver` / `frugal` / `thrifty` / `ultra`; in Chinese the joke was "high performance / balanced / saver /
+beggar (乞丐) / gong-xi-fa-cai (恭喜发财) / beggar squared (丐中丐)". Half were jokes with no semantic link to "how big each frame is", so the model could not guess behaviour from a name.
 
-| 旧 | 新 | 行为 |
+| Old | New | Behavior |
 |---|---|---|
-| `quality` | **`full`** | 每帧升一档（1 档不再升） |
-| `balanced` | **`standard`** | 只把 1 档压成 1/2 |
-| `saver` / `frugal` | **`compact`** | 每帧降一档 |
-| `thrifty` | **`skim`** | 全 1/8、无假切点、切点按 0.35s 合并 |
-| `ultra` | **`brief`** | 全 1/8、切点间隔自适应到整段装进一张图 |
+| `quality` | **`full`** | raise every frame one tier (tier 1 no longer rises) |
+| `balanced` | **`standard`** | press tier 1 down to 1/2 only |
+| `saver` / `frugal` | **`compact`** | lower every frame one tier |
+| `thrifty` | **`skim`** | all 1/8, no pseudo cuts, cuts merged at 0.35 s |
+| `ultra` | **`brief`** | all 1/8, cut spacing auto-widens until the whole span fits one sheet |
 
-**默认从 `standard` 改成 `compact`**：同一份切点，概念 PV 从 5 张 79.3% 变成 **3 张 98.4%** ——
-少开两张图、填充率还更高（降一档之后格子更接近方形，铺得更满）。5 分钟素材 19 张 → 10 张。
+**The default moves from `standard` to `compact`**: on the same cuts, the concept PV goes from 5 sheets at 79.3% to **3 sheets at 98.4%** —
+two fewer sheets and a higher fill rate too (one tier down, cells are squarer and tile tighter). 5-minute material: 19 → 10 sheets.
 
-旧名全部保留为别名（`STRATEGY_ALIASES`，内部 `resolveStrategy()` 归一化），一年内不报错。
+All old names remain as aliases (`STRATEGY_ALIASES`, normalized internally by `resolveStrategy()`) — no errors for a year.
 
-### 三个调试旋钮也暴露给模型了
+### Three debug knobs are now exposed to the model too
 
-之前 `scanGap` / `integral` / `integralSeconds` 只存在于代码里，schema 没声明 —— 模型想调也调不到。
+Previously `scanGap` / `integral` / `integralSeconds` existed only in code, undeclared in the schema — the model could not touch them even if it wanted.
 
-| 参数 | 默认 | 作用 |
+| Parameter | Default | Effect |
 |---|---|---|
-| `scanGap` | `0` | 两个切点之间至少隔几秒（0 = 不合并）。调大能把连闪镜头并成一个边界 |
-| `integral` | `true` | 是否在长镜头里按画面变化积分补帧。关掉只留真切点 |
-| `integralSeconds` | `6` | 一个采样帧代表多少秒累积变化（1–30）。越小 = 长镜头里补得越密 |
+| `scanGap` | `0` | minimum seconds between two cuts (0 = no merging). Raising it merges strobe-shot bursts into one boundary |
+| `integral` | `true` | whether to integrate picture change into extra frames within long takes. Off leaves only real cuts |
+| `integralSeconds` | `6` | how many seconds of accumulated change one sampled frame stands for (1–30). Lower = denser padding in long takes |
 
-实测（概念 PV）：`integral:false` → 74 帧降到 61 帧、积分点 13 → 0；`scanGap:1` → 59 刀降到 51 刀。
+Measured (concept PV): `integral:false` → 74 frames drop to 61, integral points 13 → 0; `scanGap:1` → 59 cuts drop to 51.
 
-### 档位 ↔ 假切点 / 切点合并 一览
+### Tier ↔ pseudo cuts / cut merging at a glance
 
-| 档 | 档位 | 假切点 | 切点合并 | 概念 PV 实测 |
+| Strategy | Tiering | Pseudo cuts | Cut merging | Concept PV measured |
 |---|---|---|---|---|
-| `full` | 每帧升一档 | 保留 | — | 18 张 / 6912 token |
-| `standard` | 1 档压成 1/2 | 保留 | — | 5 张 / 1920 |
-| **`compact`（默认）** | 每帧降一档 | 保留 | — | **3 张 / 1152** |
-| `skim` | **全部 1/8** | **关** | **0.35s** | **1 张 / 384** |
-| `brief` | **全部 1/8** | **关** | **自适应到装进一张** | **1 张 / 384** |
+| `full` | raise every frame one tier | kept | — | 18 sheets / 6912 tokens |
+| `standard` | tier 1 pressed to 1/2 | kept | — | 5 sheets / 1920 |
+| **`compact` (default)** | lower every frame one tier | kept | — | **3 sheets / 1152** |
+| `skim` | **all 1/8** | **off** | **0.35 s** | **1 sheet / 384** |
+| `brief` | **all 1/8** | **off** | **auto-widens until one sheet fits all** | **1 sheet / 384** |
 
-`skim` 是新增的：不看原来算出来几档，全部压到 1/8；关掉积分假切点；扫描期按 0.35s
-合并近邻切点（59 刀 → 52 刀）。一支 90 秒 PV 用 **384 token 一张图看完 53 个镜头**，
-能认出「这是什么画面、换没换镜头」，认不出字幕和脸。
+`skim` is new: whatever tiers were computed, everything presses to 1/8; integral pseudo cuts off; during scanning, near-neighbour cuts merge at 0.35 s
+(59 cuts → 52). A 90-second PV reads **all 53 shots in one 384-token sheet** —
+enough to recognize "what the picture is and whether the shot changed", not subtitles or faces.
 
-`brief`：间隔**自适应加大**（×1.3 一轮）直到整段能装进一张 1/8 档图（≤56 格）。
-沧野 5 分钟：150 刀 → **50 刀（gap 3.6s）→ 51 帧 → 1 张 384 token**。
+`brief`: spacing **auto-widens** (×1.3 per round) until the whole span fits one 1/8-tier sheet (≤56 cells).
+The Cangye (沧野) clip, 5 minutes: 150 cuts → **50 cuts (gap 3.6 s) → 51 frames → one sheet, 384 tokens**.
 
-### 档位映射表 `tierMap`（给模型自己调）
+### The tier map `tierMap` (for the model to tune itself)
 
-`strategy` 是六个预设，`tierMap` 是**任意映射**：
+`strategy` is six presets; `tierMap` is an **arbitrary mapping**:
 
 ```js
 video_storyboard({ input, tierMap: { 5: 4, 6: 4, 7: 4, 8: 4 } })
 ```
 
-接在 `strategy` 之后（最后一道闸门），键和值都是档位 1..8：
+Applied after `strategy` (the last gate), keys and values are tiers 1..8:
 
-- **没写的档位原样保留**（不是"删掉"）
-- 多档映射到同一档 = 合并视觉尺寸（`{5:4,6:4,7:4,8:4}` 把快剪全部按 1/4 算）
-- 补位帧（`tier 0`）不参与映射；越界的键值直接忽略
-- 清单里会回显 `tierMap=1->1,2->1,...`，改没改生效一眼能看出来
+- **Untouched tiers pass through unchanged** (not "deleted")
+- Several tiers mapped to one = merged visual size (`{5:4,6:4,7:4,8:4}` treats all fast-cut tiers as 1/4)
+- Filler frames (`tier 0`) take no part in the mapping; out-of-range keys and values are ignored
+- The manifest echoes `tierMap=1->1,2->1,...`, so whether it took effect is visible at a glance
 
-概念 PV 实测同一份切点：默认 5 张 79.4%（档位 1/2~1/8）；映射成 1/1~1/4 后**还是 5 张，填充 99.7%**（每张 98-100%）。
+Measured on the concept PV with the same cuts: default 5 sheets at 79.4% (tiers 1/2–1/8); mapped to 1/1–1/4 it is **still 5 sheets with fill at 99.7%** (each sheet 98–100%).
 
-### zoom 也修了
+### zoom got fixed too
 
-`minFrames: 4` + `uniformTier: 'auto'`：一个 23 秒长镜头窗口里可能一个切点都没有，
-以前会只返回 1 张满格图；现在保证至少 4 帧，且档位统一成 `ceil(√n)`（n 帧铺 √n×√n 一张图）。
-实测：23 秒窗口 → 5 帧一张图，每格 267×150（shot 级能分辨镜头），填充 83%。
-- 编号**跨张连续**（`seq + 1`），每格清单写 `k=` 档位
+`minFrames: 4` + `uniformTier: 'auto'`: a 23-second long-take window may contain not a single cut,
+it used to return just one full-size sheet; now at least 4 frames are guaranteed, with tiers unified to `ceil(√n)` (n frames tile √n×√n into one sheet).
+Measured: a 23-second window → one sheet of 5 frames, each cell 267×150 (shot-level detail), fill 83%.
+- Numbering runs **continuously across sheets** (`seq + 1`), and each cell's manifest line carries its `k=` tier
 
-### 其它
+### Misc
 
-- **积分假切点的帧 +2 档**（`tiers.MARK_BOOST`）：真切点是"换镜头"，假切点是"一直在变、攒够了才切"，
-  后者没有硬边界，一帧代表不了多久，所以给更小的格子。加在 `applyStrategy` 之前。
-- **帧数 / 张数默认不封顶**：`maxFrames` 与 `maxSheets` 默认 0 = 不限。
-  一部长片几千刀就是几千帧、几十张图，代价（解码时间 + token）由调用方自己承担；
-  填空数才按"合并最短的段"收缩。实测 120 刀素材 → 121 帧 → 2 张图，不再被 96 截断。
-- `scanGap` 默认 **0**（关闭扫描期最短间隔）：快剪不该在扫描阶段就被合并
-- `pick` 默认 **`mid`**：每格只有 100~800 px，锐度三选一换不来可见收益
-- zoom 固定 `strategy:"quality"` + `maxSheets:1` —— 它就是"看清楚"的那个工具
-- 清单新增：最小格尺寸与可读性、档位直方图、占用率、积分采样点数
-- 测试 287 → 444，新增 `tiers.test.mjs`(17) 与 `pack.test.mjs`(10)
+- **Integral pseudo-cut frames drop +2 tiers** (`tiers.MARK_BOOST`): a real cut is "the shot changed", a pseudo cut is "it kept changing until enough accumulated" —
+  the latter has no hard boundary and one frame stands for little, so it gets smaller cells. Applied before `applyStrategy`.
+- **Frame / sheet counts uncapped by default**: `maxFrames` and `maxSheets` default to 0 = unlimited.
+  A long feature with thousands of cuts means thousands of frames and dozens of sheets; the cost (decode time + tokens) is the caller's to bear;
+  Only when a number is given does it shrink by "merging the shortest segments". Measured on 120-cut material → 121 frames → 2 sheets, no longer truncated at 96.
+- `scanGap` defaults to **0** (no scan-time minimum gap): fast cuts should not be merged at the scanning stage
+- `pick` defaults to **`mid`**: each cell is only 100–800 px, and a sharpness best-of-three buys no visible gain
+- zoom pins `strategy:"quality"` + `maxSheets:1` — it is the "see it clearly" tool
+- Manifest additions: minimum cell size and readability, tier histogram, occupancy, integral sample-point count
+- Tests 287 → 444, with new `tiers.test.mjs` (17) and `pack.test.mjs` (10)
 
 ## [0.5.11] - 2026-11-01
 
-> `0.5.10` 已废弃（deprecated）：它带着下面第一条那个崩溃，别装。内容全部并进本版。
+> `0.5.10` is deprecated: it carries the crash from the first entry below — do not install it. All of its content is merged into this version.
 
 ### Fixed — `cannot get property "attachments" without inject`
 
-用户实报（Win10 / DSH 0.2.1-rc.3 / Node 24.21）：0.5.9 之后分镜工具直接报这句，退回 0.5.3 才好。
+User-reported (Win10 / DSH 0.2.1-rc.3 / Node 24.21): from 0.5.9 on, the storyboard tools threw this immediately; rolling back to 0.5.3 made it go away.
 
-根因是 0.5.9 修"装插件卡死"时**只改了一半**：`inject` 里去掉了 `attachments`（cordis 的
-`inject` 是硬依赖，服务缺失会让 `apply` 永不执行），但访问点只是加了个 `?.`：
+The root cause is that the 0.5.9 fix for "installing the plugin hangs" **changed only half of it**: `attachments` was removed from `inject` (cordis's
+`inject` is a hard dependency — a missing service keeps `apply` from ever running), but the access sites merely gained a `?.`:
 
 ```js
-const saveImage = ctx?.attachments?.saveImage;   // 看着像运行期探测，其实照样炸
+const saveImage = ctx?.attachments?.saveImage;   // looks like a runtime probe, but still blows up
 ```
 
-cordis 的 `ctx` 是 Proxy：服务没在 `inject` 里声明时，`get` 陷阱**直接抛**
-`cannot get property "xxx" without inject`。`?.` 只挡 `null` / `undefined`，**挡不住异常**。
+cordis's `ctx` is a Proxy: when a service is not declared in `inject`, the `get` trap **throws outright** with
+`cannot get property "xxx" without inject`. `?.` only guards `null` / `undefined`, **it cannot guard against a throw**.
 
-现在统一走 `serviceOf(ctx, name)`：优先 `ctx.get(name)`（cordis 给可选依赖的正规取法，
-没注册返回 `undefined`），老宿主才退回属性访问且整段包在 `try` 里。
+Now everything goes through `serviceOf(ctx, name)`: it prefers `ctx.get(name)` (cordis's proper accessor for optional dependencies,
+  returning `undefined` when unregistered), and only on older hosts falls back to property access with the whole thing wrapped in `try`.
 
-- `src/tools/shared.js`、`src/tools/subtitles.js` 两处访问点改用 `serviceOf`
-- `test/service-optional.test.mjs` 用一个"像 cordis 那样抛"的 Proxy 钉住：`serviceOf` 收得住，
-  工具给的是可读错误（`no \`attachments\` service`）而不是宿主内部原话
+- The two access sites in `src/tools/shared.js` and `src/tools/subtitles.js` switch to `serviceOf`
+- `test/service-optional.test.mjs` pins it with a Proxy that "throws like cordis does": `serviceOf` contains the throw,
+  and the tool returns a readable error (`no \`attachments\` service`) instead of the host's internal wording
 
 ### Transcript as a separate pass (`./transcript-pass`)
 
@@ -1392,455 +1392,455 @@ It is now its own module and the pipeline calls into it — same judgement, one 
 
 ## [0.5.9] - 2026-11-01
 
-修一个**能让宿主卡死**的接线问题（用户反馈"装插件 / 装服务时 DSH 卡住"）。
+Fixes a wiring problem that **could hang the host** (user reports of "DSH freezing while installing the plugin / service").
 
 ### Fixed
 
-- **`inject` 不再声明 `attachments`**。cordis 的 `inject` 是**硬依赖**：服务没就绪，`apply` 根本不会被调用，
-  插件永远停在"加载中"——用户看到的就是装完插件后应用卡住，日志里什么都没有。
-  `attachments` 只在两处用（提交分镜图 / 字幕长图），现在改成**运行期探测**：有就出图，
-  没有就返回一句可读的说明，工具照常注册可用。
-- **`apply` 加 15 秒看门狗**。宿主启动时会等所有插件的 `apply`；只要里面有一条 await 永不 resolve
-  （典型：解析宿主包时撞上坏掉的路径/软链），整个应用就卡在启动屏。超时后放弃注册并交回空 disposer ——
-  最坏是插件不能用，不是应用起不来。
-- 陪看包（`dsh-watch-together`）是同一份接线，同步改了（未发版）。
+- **`inject` no longer declares `attachments`.** cordis's `inject` is a **hard dependency**: if the service is not ready, `apply` is never called and
+  the plugin stays stuck at "loading" forever — what users saw was the app hanging right after installing the plugin, with nothing in the logs.
+  `attachments` is used in only two places (submitting storyboard sheets / the subtitle long image); it now becomes a **runtime probe**: with it, images go out;
+  without it, a readable message is returned instead — the tools still register and stay usable.
+- **`apply` gains a 15-second watchdog.** The host waits for every plugin's `apply` at startup; if one await inside never resolves
+  (typically resolving a host package path hitting a broken link), the whole app sticks on the startup screen. On timeout it gives up registering and hands back an empty disposer —
+  worst case is a plugin that cannot be used, not an app that will not start.
+- The watch-along package (`dsh-watch-together`) shares the same wiring and was updated in sync (unreleased).
 
 ### Tests
 
-- 断言 `inject` 只有 `tools`；
-- 新增"宿主没有 attachments 服务时 apply 仍然成功、5 个工具照常注册"的回归。
+- Asserts that `inject` declares only `tools`;
+- A regression asserting that when the host has no `attachments` service, `apply` still succeeds and all 5 tools register normally;
 
 ## [0.5.8] - 2026-11-01
 
 ### Fixed
 
-- **缓存键漏了 `minGap`**（今晚排查切点参数时撞出来的）：`cacheKey` 只含 文件/窗口/阈值，
-  不含 `minGap` —— 于是"把阈值下限从 12 调到 20，刀数反而变多"，因为拿回来的是旧配置的 cuts。
-  现在 `minGap` 进键（另一处调用也补上 `scanGap`），并加了回归测试。`CACHE_VERSION` 22（升级后首跑会重扫一次）。
-- 合并 5 个社区 PR：窗口内 OCR 的 `-ss` 不再叠加 `winStart`（#45）、缓存命中读回 `meta.json`（`readFile` 漏导入）、
-  CLI `--detail high` 真正打开 OCR（#44）、`fixed=0` 不再在清单里静默（#46）、ASR/OCR 分句级对齐（#46）。
+- **The cache key omitted `minGap`** (stumbled into while debugging cut parameters tonight): the `cacheKey` covered only file/window/threshold,
+  not `minGap` — hence "raise the threshold floor from 12 to 20 and the cut count goes up", because what came back were cuts computed under old config.
+  `minGap` is now in the key (the other call site also gained `scanGap`), with a regression test. `CACHE_VERSION` 22 (the first run after upgrading re-scans once).
+- Merged 5 community PRs: in-window OCR's `-ss` no longer stacks `winStart` (#45), cache hits read back `meta.json` (missing `readFile` import),
+  CLI `--detail high` actually turns on OCR (#44), `fixed=0` no longer goes silent in the manifest (#46), sentence-level ASR/OCR alignment (#46).
 
 ### Performance
 
-- **扫描快 1.8×**（1080p / 5 分钟 / 7483 帧：6.0s → 3.3s）。两个开关：
-  - `scale=…:flags=area`：1080p → 64×36 用默认 bicubic 缩放要 2.9s，占整个扫描近一半；
-    area 是盒式平均，缩这么狠时低频行为与 bicubic 一致，判定结果不变（6 类伪切点仍全 0、召回不变）。
-  - `-skip_loop_filter all`：扫描只要缩略帧，h264/hevc 的去块滤波细节在 1/30 缩放下看不见，
-    却占约 17% 解码时间。对其它编码器是无害空操作。
-  - 剩下的时间已经在**解码地板**上（纯 ffmpeg 跑同一条：3.27s）。再快只能改算法（跳帧/多进程），
-    实测双进程并发只有 16% 收益（ffmpeg 已经吃满 ~5 线程），不值。
-- `decideCuts` 里两处 O(n²) 去掉：邻域判据改成二分定位时间窗、最近邻只看左右相邻事件。
-  微基准（60 分钟/9 万帧）：380ms → **45ms**，细扫档 473ms → **22ms**；判定结果逐条相同。
-- **删掉 `spread`（改动面积）与 dHash 两套"诊断字段"**：它们是为了防伪切点加的，最后实测都没能当门槛用上，
-  却要在逐帧热循环里多算一遍 16×9 累加和一次指纹。现在 `scorePairDetail` 整个删除，扫描循环直接回到
-  `scorePair`（少一次全帧遍历、stats 对象少两个字段、缓存更小）。
-- 删掉从未被引用的 `src/flicker.js`（104 行）与两个死导出（`__resetPythonCache`、`scanBandChanges`）。
-  `checkBiliLogin` / `looksLikeVideoUrl` / `waitForPort` / `configuredLaunch` 看起来没人用，但**陪看包在用**，保留。
+- **Scanning is 1.8× faster** (1080p / 5 min / 7483 frames: 6.0s → 3.3s). Two switches:
+  - `scale=…:flags=area`: scaling 1080p → 64×36 with the default bicubic costs 2.9s, nearly half the whole scan;
+    area is a box average, and at such extreme downscaling its low-frequency behaviour matches bicubic — verdicts unchanged (all 6 false-cut classes still at 0, recall unchanged).
+  - `-skip_loop_filter all`: scanning only needs thumbnails; h264/hevc deblocking detail is invisible at 1/30 scale,
+    yet costs about 17% of decode time. A harmless no-op for other codecs.
+  - The remaining time already sits on the **decode floor** (raw ffmpeg on the same command: 3.27s). Going faster means changing algorithms (frame skipping / multiprocessing),
+    and measured two-process concurrency yields only 16% (ffmpeg already saturates ~5 threads) — not worth it.
+- Two O(n²) spots removed from `decideCuts`: the neighbourhood test now binary-searches the time window, and nearest-neighbour looks only at adjacent events.
+  Microbenchmark (60 min / 90k frames): 380ms → **45ms**, fine-pass tier 473ms → **22ms**; verdicts identical item by item.
+- **Deleted the two sets of "diagnostic fields", `spread` (changed area) and dHash**: added to guard against false cuts, they ended up unusable as a gate in practice,
+  yet forced an extra 16×9 summed-area pass and a fingerprint inside the per-frame hot loop. `scorePairDetail` is deleted outright; the scan loop returns directly to
+  `scorePair` (one fewer full-frame traversal, two fewer stats fields, a smaller cache).
+- Deleted the never-referenced `src/flicker.js` (104 lines) and two dead exports (`__resetPythonCache`, `scanBandChanges`).
+  `checkBiliLogin` / `looksLikeVideoUrl` / `waitForPort` / `configuredLaunch` look unused but the **watch-along package** uses them — kept.
 
 ## [0.5.7] - 2026-10-31
 
-这一版重做切点的**尺度一致性**，并补上"伪切点"这半边测试。
+This release reworks the **scale consistency** of cut detection and completes the "false cuts" half of the test suite.
 
-- **阈值改在原始刻度上算**。0.5.5 起分数按亮度归一化，但阈值仍是"对归一化后的分数取分位"——
-  暗场分数被放大把分位阈值整个抬高了（记管概念 PV：47 → 79），于是**亮场里的真刀掉到门槛以下**。
-  实测 22.25s 那一刀两个版本同帧同分（48），0.5.4 保留、0.5.5 之后丢掉。现在阈值用原始分算，
-  比较仍用归一化分（`原分×增益 > 原阈值`）：亮场回到 0.5.4 的行为，暗场照旧被救。
-  细扫的两道闸（`PER_FRAME_MEAN`、`minScore`）也全部改回原始刻度。
-- **细扫的刀要够得着粗阈值的 3/4**。只按"本窗低分位"判会把 2–4 分的抖动当刀
-  （PV 上 23.9/24.0/35.9/55.0 抽样确认是同一镜头里换张画）。
-- **新增"邻域持续在动"护栏**：一次剪辑是"安静→一下→安静"，甩镜/匀速摇镜在切口前后同样吵。
-  候选左右 0.06–0.15s 里，分数高过"本刀一半"的帧占比 ≥60% 就否决；密到每 2 帧一剪时跳过。
-- **新增伪切点测试素材六类**（局部变化+一拍二、手持微抖、推镜、粒子、快速甩镜、匀速运镜），
-  现在的检出是 0/0/0/0/1/0 刀；召回不变（硬切 9/9、暗场 7/7、遮幅 9/9、快剪 9/11、局部突变 1/1）。
-- **与 0.5.4 逐刀对齐**（记管概念 PV，90s/24fps/1080p）：共同 39，我多 13（分数 43–139，抽检是真剪辑，
-  0.5.4 漏的），我少 5（46.5 / 47.1 / 53.8 / 62.7 / 63.7，抽检全是真刀但都夹在密集段里被 0.35s 间隔合并）。
-  共 52 刀。试过把护栏放到 75% 能找回 2 个，但会把极端甩镜的伪切点从 1 个带回到 2 个，所以没采用。
-- `stats` 多两个诊断字段：`spread`（16×9 块的改动面积）与 `raw`（归一化前的分数）。
-  `spread` **只做诊断不当门槛**：暗场真刀的 spread 只有 0.02–0.10，拿它硬挡会把暗场召回打到 0。
+- **Thresholds are now computed on the raw scale.** Since 0.5.5 scores are brightness-normalized, but thresholds still took a percentile of the normalized score —
+  inflated dark-scene scores dragged the whole percentile threshold up (MAD concept PV: 47 → 79), so **real cuts in bright scenes fell below the gate**.
+  Measured: the cut at 22.25 s has the same frame and score (48) in both versions — kept by 0.5.4, dropped from 0.5.5 on. Thresholds now use raw scores
+  while comparison still uses normalized ones (`rawScore×gain > rawThreshold`): bright scenes return to 0.5.4 behaviour, dark scenes stay rescued.
+  The fine pass's two gates (`PER_FRAME_MEAN`, `minScore`) also move back to the raw scale.
+- **A fine-pass cut must reach 3/4 of the coarse threshold.** Judging only by "the window's low percentile" reads 2–4-point jitter as cuts
+  (on the PV, sampled at 23.9/24.0/35.9/55.0 and confirmed to be redraws within one shot).
+- **A new "neighbourhood keeps moving" guard**: a real edit goes quiet → hit → quiet, while whip pans / constant-speed camera moves are equally noisy before and after the cut.
+  If ≥60% of frames within ±0.06–0.15 s around a candidate score above half this cut's score, the candidate is vetoed; when cutting is dense enough that one lands every 2 frames, the guard skips.
+- **Six new false-cut test materials** (local change + on twos, handheld micro-shake, push-in, particles, fast whip pan, constant camera move),
+  currently detecting 0/0/0/0/1/0 cuts; recall unchanged (hard cuts 9/9, dark scenes 7/7, letterbox 9/9, fast cuts 9/11, local sudden change 1/1).
+- **Cut-by-cut alignment with 0.5.4** (MAD concept PV, 90 s / 24 fps / 1080p): 39 in common, 13 extra here (scores 43–139; sampling confirms real edits
+  that 0.5.4 missed), 5 missing here (46.5 / 47.1 / 53.8 / 62.7 / 63.7 — all real cuts on inspection, but wedged inside dense stretches and merged away by the 0.35 s gap).
+  52 cuts total. Loosening the guard to 75% would recover 2 of them but also takes extreme-whip-pan false cuts from 1 back to 2, so it was not adopted.
+- `stats` gains two diagnostic fields: `spread` (changed area over the 16×9 blocks) and `raw` (the pre-normalization score).
+  `spread` is **diagnostic only, never a gate**: real dark-scene cuts measure spread 0.02–0.10 — gating on it would crush dark-scene recall to zero.
 
 ## [0.5.6] - 2026-10-31
 
-0.5.5 上线几小时后被一支真实的动画 PV 打回来的补丁：**切点把"一拍二"当成了剪辑**。
+A patch sent back within hours of 0.5.5's release by a real animation PV: **cut detection treated animation "on twos" as cuts**.
 
-- **细扫（`refineCutsByWindow`）的采纳门槛退回绝对值 25**，不做"相对本窗基线"。
-  0.5.5 里改成 `max(6, 3×窗内中位分)`，本意是救暗场快剪（刀均分 19.3、窗内常态 4.1），
-  结果在逐帧动画上全线崩：记管概念 PV 从 44 刀涨到 122 刀，抽 8 个新增点逐个看前后帧，
-  6 个是同一个镜头里换张画（硬币在手里转、白剪影摆姿势）。
-  相邻帧差这个信号**分不开**"整帧换场"和"局部换画"，靠调门槛只会两头晃 ——
-  要放宽必须先有空间证据（改了多少块/多少像素），留给下一版。
-- **新增"逐帧动画"护栏**：非"每帧都在大改"的窗口，细判出的刀必须至少隔 3.5 帧，
-  否则不采纳。2 帧一换是动画工艺，不是剪辑。
-- `CACHE_VERSION` 9 → 10（判定变了，旧条目的 cuts 会散）。
+- **The fine-pass (`refineCutsByWindow`) acceptance threshold reverts to the absolute 25**, not a "window-relative baseline".
+  In 0.5.5 it became `max(6, 3×window median score)`, meant to rescue dark-scene fast cuts (mean cut score 19.3, in-window norm 4.1),
+  but on frame-by-frame animation it collapsed across the board: the MAD concept PV (Memory Administration Bureau) went from 44 cuts to 122; stepping through before/after frames of 8 sampled new points,
+  6 were a different drawing within the same shot (a coin spinning in hand, a white silhouette posing).
+  Adjacent-frame difference as a signal **cannot separate** "a whole-frame scene change" from "a local redraw", and tuning thresholds just wobbles between the two —
+  loosening it requires spatial evidence first (how many blocks/pixels changed); deferred to the next version.
+- **A new "frame-by-frame animation" guard**: in windows not flagged "every frame changes heavily", cuts found by the fine pass must be at least 3.5 frames apart,
+  otherwise they are rejected. A change every 2 frames is animation craft, not editing.
+- `CACHE_VERSION` 9 → 10 (the verdict changed; old entries' cuts would scatter).
 
-实测（记管概念 PV，90s / 24fps / 1080p，CLI 同参数）：**0.5.4 = 44 刀 → 0.5.6 = 74 刀**（0.5.5 曾到 122）。
-多出来的部分集中在两段快剪：52–58s 的 21 刀里有真换场的、也有同一镜头里换张画的，
-抽检分不清；比 0.5.4 多、比 0.5.5 少。**还没有回到 0.5.4 的数字**，因为归一化把暗底片子的分数
-放大了 1.6 倍，"每帧都在大改"（`PER_FRAME_MEAN=30`）与 `minScore=25` 这两道闸在放大后的刻度上
-更容易被踩到。要真正分开"整帧换场"和"局部换画"，得加**空间证据**（一帧里改了多少块/多少像素），
-这件事留给下一版，别再用门槛去凑。
+Measured (MAD concept PV, 90 s / 24 fps / 1080p, same CLI args): **0.5.4 = 44 cuts → 0.5.6 = 74 cuts** (0.5.5 had reached 122).
+The surplus concentrates in two fast-cut stretches: among the 21 cuts at 52–58 s some are real scene changes and some are redraws within a shot,
+spot checks cannot tell them apart; more than 0.5.4, fewer than 0.5.5. **The count has not returned to the 0.5.4 figure**, because normalization inflates dark-footage scores
+by 1.6×, and the two gates "every frame changes heavily" (`PER_FRAME_MEAN=30`) and `minScore=25` sit on the inflated scale where
+they trip more easily. Truly separating "whole-frame scene change" from "local redraw" needs **spatial evidence** (how many blocks/pixels one frame changed),
+which is left for the next version — stop papering over it with thresholds.
 
 ## [0.5.5] - 2026-10-31
 
-三条线并进：**切点判据换了口径**（暗场/遮幅/叠化/快剪不再系统性漏）、**排布决策收敛到
-`planLayout()`**、以及一批"静默失效"的修复（台词没了、条带空着、几张图被读成一条时间轴）——
-最后这一类每一件都不报错，全靠用户的截图才发现。
+Three lines advance together: **the cut-point criterion changed its basis** (dark scenes / letterboxing / dissolves / fast cuts no longer systematically missed), **layout decisions converge on
+`planLayout()`**, plus a batch of fixes for "silent failures" (dialogue vanished, the strip empty, several sheets read as one timeline) —
+none of that last class raised an error; every one was found only through user screenshots.
 
 ### Fixed
 
-- **分离的视频/音频流现在由插件自己合流，不再依赖 yt-dlp 找到 ffmpeg**（#43 的真正根因）。
-  yt-dlp 找不到 ffmpeg 时只打一行 warning 就**静默降级成只下视频**（退出码仍是 0），
-  于是 26.5MB 的 `video.<id>.mp4` 只有画面、`video.f30280.m4a` 孤零零躺在旁边 ——
-  清单却说"这条片子没声音"。现在：下载后发现成品没音轨、旁边有音轨文件，就用**自己的 ffmpeg**
-  `-c copy` 合回来（几秒钟、不重编码），并把 `audioMerged` 写进清单；合不上才报错。
-  另外去掉 `--no-warnings`（那行 warning 是唯一的现场证据），缺音时把 yt-dlp 的原话带进清单。
+- **Split video/audio streams are now merged by the plugin itself instead of relying on yt-dlp to find ffmpeg** (the real root cause of #43).
+  When yt-dlp cannot find ffmpeg it prints one warning line and **silently degrades to a video-only download** (exit code still 0),
+  so a 26.5MB `video.<id>.mp4` ends up picture-only with `video.f30280.m4a` lying beside it all alone —
+  while the manifest claims "this film has no sound". Now: if after download the finished file lacks an audio track but a track file sits next to it, the plugin merges them with **its own ffmpeg**
+  via `-c copy` (a few seconds, no re-encoding), writes `audioMerged` into the manifest, and only errors when merging fails.
+  Also drops `--no-warnings` (that warning line was the only on-site evidence), and when audio is missing yt-dlp's own words go into the manifest.
 
-- **清单永远写明音轨在不在**：`<storyboard … audio="present|absent">`。
-  以前 `transcript="no-key"` 很容易被读成"这视频没声音"，而它只表示"没配 key、根本没听"。
+- **The manifest always states whether an audio track exists**: `<storyboard … audio="present|absent">`.
+  Previously `transcript="no-key"` read easily as "this video has no sound", when it only means "no key configured, nothing was ever listened to".
 
-- **没有可画的响度时不画音频条带**。整段静音（或响度没测出来）时那条 20–70px 的带子是一块空白，
-  白占画布 —— 现在跳过，并在 trace 里写 `strip:skipped`。判据是响度不是台词：
-  没配 ASR 但有对白的片子，波形照样有用（`audio.js` 的 `hasAudibleSamples`）。
+- **No audio strip is drawn when there is no measurable loudness.** For an all-silent span (or unmeasured loudness) that 20–70px band is blank space,
+  pointlessly occupying the canvas — it is now skipped and traced as `strip:skipped`. The criterion is loudness, not dialogue:
+  a film with dialogue but no ASR configured still benefits from the waveform (`hasAudibleSamples` in `audio.js`).
 
-- **每张图顶部加一条时间抬头**（`0:00-4:35 1/3`）。多张图时模型很容易把它们串成一条时间轴 ——
-  格子里只有全局递增的序号，反而更像"一张长图的第 12 格"。抬头用同一套点阵字形（不引入字体文件），
-  高度在 `layoutCanvas` 里**预先扣掉**，所以"整图面积 <= budget"仍然成立。
+- **A time header is added atop every sheet** (`0:00-4:35 1/3`). With multiple sheets the model easily chains them into one timeline —
+  the cells carry only globally increasing indices, which reads even more like "cell 12 of one long image". The header reuses the same dot-matrix glyphs (no font file introduced),
+  and its height is **deducted in advance** inside `layoutCanvas`, so "total sheet area <= budget" still holds.
 
-- 文案：项目里对第三方站点的称呼统一为 **C站**（README/文档/清单/注释）。
-  代码里保留 `bilibili.com` 只出现在"识别链接 / 调用站点接口 / cookie 域"这些**功能位置**。
+- Wording: the project's name for the third-party video site is unified as **C站** (README / docs / manifest / comments).
+  In code, `bilibili.com` remains only in **functional places** — link recognition / calling the site's API / cookie domains.
 
 ### Changed
 
-- **切点判据换了口径**（暗场 / 遮幅 / 叠化 / 快剪不再系统性漏）。`scorePair` 的输出没变，
-  改的是判定前后两件事：扫描结束时按亮度归一（`gain = clamp(160/V均值, 1, 3)`）并按黑边占比补回
-  （`/ (1-黑边占比)`）；抑制从"固定 0.35s 窗口"改成"先把连续帧聚成一刀，再按内容定半径"。
-  新增 0.4s 长时差曲线做渐变转场（叠化/淡入淡出）。合成素材实测：暗场 0/7 → 7/7、
-  2.39:1 遮幅 7/9 → 9/9、1s 叠化 0/3 → 3/3、0.32s 快剪 5/11 → 9/11（细扫 11/11），
-  硬切与甩镜不变。代价是扫描 +7%。`CACHE_VERSION` 升到 6，旧缓存自动失效。
+- **The cut-point criterion changed its basis** (dark scenes / letterboxing / dissolves / fast cuts no longer systematically missed). `scorePair`'s output is unchanged;
+  what changed are two things around the verdict: at scan end scores are normalized by brightness (`gain = clamp(160/meanV, 1, 3)`) and compensated by the black-bar ratio
+  (`/ (1 - blackBarRatio)`); suppression changed from a fixed 0.35 s window to "first cluster consecutive frames into one cut, then set the radius by content".
+  A 0.4 s long-lag curve was added for gradual transitions (dissolves / fades). Measured on synthetic material: dark scenes 0/7 → 7/7,
+  2.39:1 letterbox 7/9 → 9/9, 1 s dissolve 0/3 → 3/3, 0.32 s fast cuts 5/11 → 9/11 (fine pass 11/11),
+  hard cuts and whip pans unchanged. The cost is +7% scan time. `CACHE_VERSION` bumps to 6; old caches invalidate automatically.
 
-- **排布决策收敛到 `layout.planLayout()`**（`layout.js`，纯算术、零 IO、7 条不变量单测）。
-  切格 / 放格 / 选格三层原来散在 pipeline 里，现在 pipeline 只剩编排与 IO（987 行）。
-  行为变化集中在"张数由帧数决定"（不再是贪心切）与黑场单独占格。
+- **Layout decisions converge on `layout.planLayout()`** (`layout.js`: pure arithmetic, zero IO, 7 invariant unit tests).
+  The three layers — splitting cells / placing cells / selecting frames — used to be scattered through the pipeline; now only orchestration and IO remain there (987 lines).
+  Behavioral changes concentrate on "sheet count decided by frame count" (no longer greedy splitting) and dark stretches occupying their own cells.
 
-- `refineCutsByWindow` 的采纳门槛从常数 25 改成"相对本窗基线"（`max(6, min(25, 3×窗内中位分))`）——
-  暗场快剪的刀均分只有 19.3，而窗内常态 4.1，旧的常数门槛把细判结果全拒了。
+- `refineCutsByWindow`'s acceptance threshold changes from the constant 25 to a window-relative baseline (`max(6, min(25, 3×window median score))`) —
+  dark-scene fast cuts average a cut score of just 19.3 with an in-window norm of 4.1, and the old constant threshold rejected every fine-pass result.
 
-- **`bin/asr-check.mjs` 不认「本机地址免 key」，也不拉起 `manage.start` 的托管服务**（#41）。
-  它自己拿 `ASR_DEFAULTS.fileKey || process.env[keyEnv]` 判"能不能转写"，而工具走的是
-  `canTranscribe()` —— 同一个环境，脚本说"没配 key"、`video_storyboard` 却能跑；
-  再加上脚本从不 import `asr-lifecycle`，配了 `manage.start` 也不会拉起服务，
-  于是按 `doctor.mjs` 第 5 步排障的人会连着撞两次（"没有 key"和 `ECONNREFUSED`）。
-  修：判据换成 `canTranscribe()`（本机不需要 key 时照常发请求、不发 Authorization），
-  转写前 `ensureAsr()` 按需拉起（拉起的按 `idleMs` 退出），连接失败给人话而不是抛栈。
+- **`bin/asr-check.mjs` did not honor "loopback addresses need no key" and never started the service managed by `manage.start`** (#41).
+  It judged "can it transcribe" via its own `ASR_DEFAULTS.fileKey || process.env[keyEnv]`, while the tools use
+  `canTranscribe()` — in the same environment the script said "no key configured" while `video_storyboard` ran fine;
+  and since the script never imports `asr-lifecycle`, a configured `manage.start` never brings the service up either,
+  so anyone troubleshooting via step 5 of `doctor.mjs` hit both walls in a row ("no key" and then `ECONNREFUSED`).
+  Fix: the check is now `canTranscribe()` (loopback without a key still sends the request, just without an Authorization header),
+  transcription calls `ensureAsr()` to start the service on demand (started services exit per `idleMs`), and connection failures produce plain language instead of a stack trace.
 
-- **音轨"丢了"和"本来没有"分不开**（#43）。判据原来只看 `-J` 的 `formats` 里有没有 `acodec`，
-  而且**缓存命中直接信 `meta.json`** —— 老版本写的 meta 没有 `audioMissing` 这一项，
-  于是"yt-dlp 没合流"被报成 `no audio track: grid is visual only`；坏缓存又因为
-  `staleMerge` 只在 ffmpeg 解析到绝对路径时才失效，可以一直命中有声无影的那份。
-  修：改由**磁盘证据**判定（旁边还留着 `video.<id>.m4a` 就是合流没跑，与 formats 无关），
-  缓存命中也重判一次；拿不到绝对路径时用 `resolveMediaBinary()` 再解析一次 ffmpeg，
-  而不是一直用模块加载那一刻的快照。
+- **"Audio track lost" and "there never was one" were indistinguishable** (#43). The check only looked for an `acodec` among `-J`'s `formats`, and
+  **on a cache hit it trusted `meta.json` blindly** — meta written by older versions lacks the `audioMissing` field, so
+  "yt-dlp never merged" was reported as `no audio track: grid is visual only`; and because the stale cache
+  only invalidated when ffmpeg resolved to an absolute path, the sound-but-no-picture record could keep being served.
+  Fix: the verdict now comes from **disk evidence** (a leftover `video.<id>.m4a` beside it means the merge never ran, regardless of formats),
+  cache hits are re-judged too; when no absolute path is available, `resolveMediaBinary()` resolves ffmpeg once more
+  instead of forever using the snapshot taken at module load.
 
-- **`docs/CONFIG.zh.md` 把 `server-sherpa.py` 当成读者已有的文件**（#42）。仓库里没有这份实现，
-  也没给出处，照着配的人会卡在"文件不存在"上；顺带补了两个坑：sherpa-onnx **2.x** 把
-  `add_punct()` 改名为 `add_punctuation()`，以及"标点失败要退回无标点文本并照常 200"
-  （否则一个装饰性环节能把整条台词链带崩）。§1 现在明说**本插件不带服务端**，新增 §7.1 三选一。
+- **`docs/CONFIG.zh.md` assumed the reader already had `server-sherpa.py`** (#42). The repo contains no such implementation
+  nor its provenance, so anyone following it got stuck on "file does not exist". Two more pitfalls patched along the way: sherpa-onnx **2.x** renamed
+  `add_punct()` to `add_punctuation()`, and "when punctuation fails, fall back to unpunctuated text and still return 200"
+  (otherwise a cosmetic step can take down the whole dialogue chain). §1 now states plainly **this plugin ships no server**, and a new §7.1 lists three options.
 
-- **硬字幕校正（`detail: high`）从发布起就没有真正跑起来过**（#39）。
-  `src/storyboard/ocr.js` 把桥接脚本拼成 `src/storyboard/ocr_bridge.py`，而它在 `src/ocr_bridge.py` ——
-  全仓唯一的引用点，于是每次调用都是 `ENOENT`。更糟的是 `runBridge` 把 **ENOENT、超时、Python 崩溃**
-  一起 `resolve(null)`，上层一律报 `detect-failed`，所以"脚本根本没被打开"看起来像"检测不到字幕带"。
-  修：路径上溯一层；失败返回结构化原因（`bridge-missing` / `interpreter-missing` / `bridge-timeout` /
-  `bridge-crashed` / `bridge-bad-json` / `bridge-error` / `no-band`），清单里直接写出来，
-  `DSH_OCR_DEBUG=1` 时把 stderr 也打出来。
-  `video_subtitles` 的 `bandSource` 因此也会真的出现 `detected`（以前永远是 `default-bottom`）。
+- **Hard-subtitle correction (`detail: high`) had never actually worked since its release** (#39).
+  `src/storyboard/ocr.js` assembled the bridge script path as `src/storyboard/ocr_bridge.py`, while the file lives at `src/ocr_bridge.py` —
+  the only reference site in the whole repo — so every call hit `ENOENT`. Worse, `runBridge` resolves **ENOENT, timeouts and Python crashes**
+  all to `resolve(null)`, the caller reports everything as `detect-failed`, and "the script was never even opened" looked like "no subtitle band detected".
+  Fix: the path walks up one level; failures return a structured reason (`bridge-missing` / `interpreter-missing` / `bridge-timeout` /
+  `bridge-crashed` / `bridge-bad-json` / `bridge-error` / `no-band`), written straight into the manifest, and
+  with `DSH_OCR_DEBUG=1` the stderr is printed as well.
+  Consequently `video_subtitles`'s `bandSource` can now genuinely be `detected` (it used to be `default-bottom` forever).
 
-- **字幕带检测会把画面顶部的横幅当字幕**。判据只有"宽 > 35% + 置信度 > 0.55"，
-  平台推广横幅同样满足，band 于是被拉成 `[0, 1]` —— 整帧，crop 等于没裁（实测 1280×720 上
-  横幅 y≈77、真字幕 y≈654）。现在**优先只收画面下半部分（中心 y > 0.5）的候选**，
-  下半屏一个都没有才退回全帧 —— 顶部字幕的片子（日式竖排、顶部提示条）不受影响。
+- **Band detection mistook banners at the top of the frame for subtitles.** The only criteria were "width > 35% + confidence > 0.55",
+  which platform promo banners satisfy equally well, so the band stretched to `[0, 1]` — the whole frame, cropping nothing (measured on a 1280×720 frame:
+  banner at y≈77, real subtitles at y≈654). It now **prefers candidates in the lower half of the frame (centre y > 0.5)**,
+  falling back to the full frame only when the lower half has none — films with top-placed subtitles (Japanese vertical text, top ticker bars) are unaffected.
 
-- **判据本身也校准错了**：`宽 ≥ 35%` 是照着"平台横幅"定的，而真字幕实测只有 **26%–30%**
-  （1280×720 的双语字幕帧：中文 w=26.4% h=7.6%、英文 w=30.4% h=6.2%），于是一帧里两条真字幕
-  全被砍掉、band 永远落回兜底。改成 `宽 ≥ 18%` **+ 高 ≤ 15%** ——
-  高度才是可靠的区分器：同一支片里画面大字/海报字的框高 31%–83%，字幕只有 6%–8%。
+- **The criteria themselves were mis-calibrated too**: `width ≥ 35%` was set from "platform banners", while real subtitles measured only **26–30%**
+  (a bilingual subtitle frame at 1280×720: Chinese w=26.4% h=7.6%, English w=30.4% h=6.2%), so both real subtitle lines in one frame
+  were cut and the band always fell back to the default. It is now `width ≥ 18%` **plus height ≤ 15%** —
+  height is the reliable discriminator: in the same film, on-screen titles/poster text boxes measured 31–83% tall, subtitles only 6–8%.
 
 ### Added
 
-- **支持 `rapidocr` 3.x**（现在 PyPI 上的主线）。旧包 `rapidocr_onnxruntime` 把
-  `requires-python` 写死在 `<3.13`，Python 3.13 上**根本装不上**；新包改成构造只收
-  `config_path`/`params`、`use_det=False` 走 per-call 参数、返回 `RapidOCROutput` 对象
-  （`.txts`/`.scores`/`.boxes`）。桥接脚本两个包都认，返回形状统一成 `[(box, text, conf)]`。
+- **Support for `rapidocr` 3.x** (the mainline on PyPI now). The old package `rapidocr_onnxruntime` hard-wires
+  its `requires-python` to `<3.13`, so it **cannot even be installed** on Python 3.13; the new package's constructor takes only
+  `config_path`/`params`, `use_det=False` moves to per-call arguments, and it returns a `RapidOCROutput` object
+  (`.txts`/`.scores`/`.boxes`). The bridge script accepts both packages and normalizes the return shape to `[(box, text, conf)]`.
 
-- **`~/.dsh/video.json` 的 `ocr.python`**：指定用哪个解释器跑 OCR。
-  桌面版宿主读不到 `setx` 设的环境变量，没有这个入口就只能装进 `asr.json` 那个 venv
-  —— 而那会把两个模型的依赖混在一起。不配则回落到 `DSH_OCR_PYTHON` → `asr.json` → PATH。
+- **`ocr.python` in `~/.dsh/video.json`**: choose which interpreter runs OCR.
+  The desktop host cannot read environment variables set via `setx`; without this entry the only option was installing into the venv from `asr.json`
+  — which mixes the dependencies of two models. When unset it falls back to `DSH_OCR_PYTHON` → `asr.json` → PATH.
 
 ### Changed
 
-- **"找不到能 import rapidocr 的 Python" 不再永久缓存**：改成失败缓存 60 秒。
-  以前装完 `rapidocr-onnxruntime` 必须**重启整个 DSH 宿主**，否则永远 `no-python-with-rapidocr`，
-  而且从报错看不出是这个原因。现在装完最多等一分钟自动生效。
+- **"No Python able to import rapidocr" is no longer cached forever**: failures are now cached for 60 seconds.
+  Previously, after installing `rapidocr-onnxruntime` you had to **restart the whole DSH host**, or it stayed `no-python-with-rapidocr` forever,
+  with nothing in the error hinting at that cause. Now it takes effect automatically within a minute of installing.
 
 ## [0.5.4] - 2026-10-31
 
-这一版只解决一件事：**参数不再让人用"更小的格子"去换"更大的封面面积"**。
-起因是一份真实反馈：看一部电影时按 `cells:16` 总览，每格 286×118，模型只能看见色块，
-然后照着色块编剧情 —— 而清单对此一声不吭。
+This release fixes exactly one thing: **parameters no longer let people trade "smaller cells" for "a bigger cover area"**.
+Origin: a real feedback report — skimming a film at `cells:16`, each cell was 286×118, the model could only see colour patches,
+then invented the plot from those patches — and the manifest said nothing about it.
 
 ### Changed
 
-- **`size` 拆开，不再是一个旋钮绑三个量。** 现在：
-  - `budget` 只管"一张图多少像素"（默认 **1.2M**，≈700 vision token；640k ≈390，1.65M ≈990）；
-  - `need` 管"要看多清"（`shot` 160×90 / `scene` 320×180 / `text` 480×270）；
-  - `maxPerSheet` 由前两者推出，也可显式覆盖；`quality`/`scanHeight` 仍单独覆盖下载清晰度。
-  `size` 保留为 `budget` 的别名（small 640k / medium 1.2M / large 1.65M），不再影响格数和下载档位。
-- **默认预算 640k → 1.2M。** 9 格从 331×184 变成 456×254。代价是每张图约 390 → 700 token；
-  要省钱显式传 `size:"small"` 或 `budget:640000`，清单会把可读性和代价都写出来。
-- **`cells` 不再被静默改写**：补满布局、并尾段、黑场让格，都会写进清单的 `adjusted=`。
-- **`from` > 0 且没给 `to` 时不再扫到片尾**：默认按 300 秒推一段（可用 `segment` 改）。
+- **`size` is split up; one knob no longer binds three quantities.** Now:
+  - `budget` governs only "how many pixels per sheet" (default **1.2M**, ≈700 vision tokens; 640k ≈390, 1.65M ≈990);
+  - `need` governs "how clearly you want to read" (`shot` 160×90 / `scene` 320×180 / `text` 480×270);
+  - `maxPerSheet` is derived from the two above but can also be set explicitly; `quality`/`scanHeight` still override download quality separately.
+  `size` remains an alias of `budget` (small 640k / medium 1.2M / large 1.65M) and no longer affects cell count or download tier.
+- **Default budget 640k → 1.2M.** At 9 cells, 331×184 becomes 456×254. The cost is roughly 390 → 700 tokens per sheet;
+  pass `size:"small"` or `budget:640000` explicitly to save tokens; the manifest spells out both readability and cost.
+- **`cells` is no longer silently rewritten**: layout padding, tail-segment merging and dark-cell yielding all land in the manifest's `adjusted=`.
+- **With `from` > 0 and no `to`, it no longer scans to the end**: a 300-second segment is assumed by default (changeable via `segment`).
 
 ### Added
 
-- **`segment`（SEQUENCE 自动推段）**：`video_storyboard({ input, from: 0, segment: 300 })`
-  只管第一段，结果末尾回显 `segment 5/22 · 22% watched · 82 min left · next: from=1500`，
-  下一段把那个 `from` 传回来就行。调用方不用自己记时间，也不容易停在中途就忘。
-- **清单新增三行**：
-  - `cell=421x237 (scene)` —— 每格实际多大、能读到哪一档；
-  - `cost: 2 image(s) × ~737 = ~1474 vision tokens · ASR 192 s` —— 成本按"图数×token + ASR 秒数"报，
-    不再报 CPU 秒；
-  - `!! cells are 286x118 — below what you asked for (text: 480x270…)` —— **看不清时主动报警**，
-    并给三条可执行改法（减格数 / 加预算 / 用 zoom）。
-- **ASR 按片落盘复用**：转写结果以**绝对时间**存到 `<cache>/transcripts/<file>.json`，
-  只要已有一段完整覆盖本次窗口，就直接切出来用 —— zoom 回看已转写段里的 20 秒不再重跑 ASR，
-  也不会为了它临时拉起本地模型。后端（模型/切片长度/热词）变了就不复用。
-- `transcript:"off"` 现在有独立标签，清单会说明"这是主动关掉，不是这片子没人说话"。
-- 一次出超过 8 张图时，清单提示"这是 wide pass，叙事内容用 SEQUENCE 更便宜也不剧透"。
+- **`segment` (SEQUENCE auto-advancing segments)**: `video_storyboard({ input, from: 0, segment: 300 })`
+  covers only the first segment, and the result ends with an echo of `segment 5/22 · 22% watched · 82 min left · next: from=1500`;
+  pass that `from` back for the next one. The caller no longer tracks time itself, and is less likely to stop mid-way and forget.
+- **Three new manifest lines**:
+  - `cell=421x237 (scene)` — the actual per-cell size and which tier it can read;
+  - `cost: 2 image(s) × ~737 = ~1474 vision tokens · ASR 192 s` — cost is reported as "image count × tokens + ASR seconds",
+    no longer CPU seconds;
+  - `!! cells are 286x118 — below what you asked for (text: 480x270…)` — **raises the alarm by itself when things are unreadable**,
+    plus three actionable fixes (fewer cells / bigger budget / use zoom).
+- **Per-film ASR transcripts persisted and reused**: results are stored in **absolute time** at `<cache>/transcripts/<file>.json`,
+  and as long as an existing segment fully covers the requested window it is sliced out directly — a zoom looking back at 20 seconds inside an already-transcribed span no longer re-runs ASR,
+  nor spins up the local model just for it. If the backend (model / chunk length / hotwords) changed, nothing is reused.
+- `transcript:"off"` now gets its own label; the manifest states "this was turned off deliberately, not that nobody speaks in this film".
+- When a single call produces more than 8 sheets, the manifest notes "this is a wide pass; for narrative content SEQUENCE is cheaper and spoils nothing".
 
 ### Fixed
 
-- **`cells:1` 真的只给一帧**：旧版格内摊开会把它拼成 2×2（一格 4 个瞬间），
-  清单仍写 "1 cell" —— 模型以为看到的是一帧。
-- **`maxPerSheet` 以前只影响"建议格数"**：真正切张仍写死 16，参数看着生效了其实没有。现在两处同一个值。
-- **token 不再写死 384**：按宿主 42px 网格、用实际出图尺寸算（1.2M 的图约 700）。
-  旧口径只对 640k 成立，会让模型以为"多要几张不贵"。
-- **#37：cell 表不再重复加窗口起点。** `t_start` 本来就是绝对时间（`planRanges()` 两条路都加过
-  `winStart`），`saveCells()` 又加了一次 → `from>0` 或 zoom 之后 `video_zoom({cellId})` 会跳到
-  2× 位置。顺手把"t_start 是窗口相对值"那句错误注释改掉，并给 `cells.json` 记录加 `v: 2`：
-  `lookupCell()` 不认旧表，用户机器上已被污染的记录自动失效。
-- **#38：热词/语言进了缓存键。** 旧键用入参 `hotwords ?? ''`，实际没传时用的是 `asr.json` 的值 ——
-  改热词仍命中旧缓存，而且新的按片复用会把它放大成"换任何窗口都命旧缓存"。现在统一走
-  `asrBackendId()`（`asr2|baseUrl|model|language|maxChunk|transcript|hotwords`），
-  键和 `transcribeLong()` 的实参用同一个解析值；`asr2|` 前缀让旧缓存自然作废。`terms` 仍不进键。
+- **`cells:1` really does give one frame**: the old in-cell splitting assembled it into a 2×2 (4 moments per cell),
+  while the manifest still said "1 cell" — the model believed it was seeing one frame.
+- **`maxPerSheet` used to affect only the "suggested cell count"**: actual sheet splitting was still hard-wired to 16, so the parameter looked effective but was not. Both places now share one value.
+- **The token figure is no longer hard-wired at 384**: it is computed from the host's 42px grid using the actual output size (a 1.2M image is about 700).
+  The old figure only held for 640k and made the model think "asking for a few more sheets is cheap".
+- **#37: the cell table no longer adds the window start twice.** `t_start` was already absolute (both paths in `planRanges()` add
+  `winStart`), and `saveCells()` added it again → after `from>0` or zoom, `video_zoom({cellId})` jumped to
+  the 2× position. The wrong "t_start is window-relative" comment was corrected too, and `cells.json` records gain `v: 2`, so
+  `lookupCell()` rejects old tables, so records already polluted on a user's machine invalidate automatically.
+- **#38: hotwords/language join the cache key.** The old key used the call argument `hotwords ?? ''`, which fell back to `asr.json` when nothing was passed —
+  changing hotwords still hit the old cache, and the new per-film reuse amplified that into "every window hits the old cache". Everything now goes through
+  `asrBackendId()` (`asr2|baseUrl|model|language|maxChunk|transcript|hotwords`),
+  the key and `transcribeLong()`'s actual arguments share one resolved value; the `asr2|` prefix naturally invalidates old caches. `terms` still stays out of the key.
 
 ### Docs
 
-- `video_probe` 的读法建议改写：**叙事内容默认 SEQUENCE**（`from` + `segment`），
-  STRUCTURE 明确标成"只用于辨认这是什么片 / 已有剧透许可时"，并删掉原来的
-  `cells:16, sheets:4` 配方 —— 那正是 286×118 的来源。
+- The `video_probe` reading advice was rewritten: **narrative content defaults to SEQUENCE** (`from` + `segment`),
+  STRUCTURE is explicitly marked "only for identifying what kind of film this is / when you already have spoiler clearance", and the old
+  `cells:16, sheets:4` recipe was deleted — that is exactly where the 286×118 came from.
 
 ## [0.5.3] - 2026-10-31
 
 ### Added
 
-- **`quality`（`low` / `medium` / `high`，CLI `--quality`）** —— 直达"看不清"这个反馈。
-  URL 模式下宫格图是用**下载的那份文件**拼的，原来写死 360p：4K 源缩到 360 再摊 2×2（123×68），
-  字和细节全糊。现在 `low`=360p / **`medium`=720p（默认）** / `high`=1080p。
-  本地文件不受影响（永远读原片）。`scanHeight` 保留为精确覆盖。
-- FAQ 新增「关于钱和清晰度」两张表：**价位表**（一张图 384 token ≈ 0.011 元，
-  格数不影响价格）和**清晰度表**（体积/耗时/什么时候选哪档），让人自己权衡。
+- **`quality` (`low` / `medium` / `high`, CLI `--quality`)** — goes straight at the "can't read it" feedback.
+  In URL mode the grid sheet is assembled from **the downloaded copy**, which was hard-wired to 360p: a 4K source downscaled to 360 then split 2×2 (123×68),
+  characters and details all mushy. Now `low`=360p / **`medium`=720p (default)** / `high`=1080p.
+  Local files are unaffected (the original is always read). `scanHeight` stays as the precise override.
+- The FAQ gained two "about money and clarity" tables: a **price table** (one image = 384 tokens ≈ ¥0.011,
+  cell count does not affect price) and a **clarity table** (size / time cost / when to pick which tier), letting people weigh it themselves.
 
 ### Changed
 
-- **`video_storyboard` 默认下载清晰度 360p → 720p。** 代价是链接下载体积约 ×3，
-  换来的是"字能认出来"。嫌慢显式传 `quality: "low"`。
-- `quality` **只对 board 生效**：zoom 有 1080 高清直链，它的 `scanHeight` 只是本地兜底，
-  抬高只会让每次 zoom 多下一份没人用的 720p。
-- README 工具表从 4 个更新到 5 个（补 `video_subtitles`）。
+- **Default download quality for `video_storyboard` raised 360p → 720p.** The cost is roughly a ×3 download size for links,
+  in exchange, "the characters become legible". Pass `quality: "low"` explicitly if it feels slow.
+- `quality` **only affects board**: zoom has the 1080p direct-link path, where its `scanHeight` is merely a local fallback —
+  raising it would just make every zoom download an extra, unused 720p copy.
+- The README tool table was updated from 4 tools to 5 (adding `video_subtitles`).
 
 ### Docs
 
-- **把"没配转写 = 只能看图说话"写到了显眼处。** FAQ Q1 和 README 都加了对照表：
-  没配时问"她说了什么"只能答"画面里没有文字"；配了才能给原话和秒数。
-  本机 ASR 免费、不联网、装一次十几分钟 —— 一次配好每部片子都受益。
+- **"No ASR configured = you can only describe pictures" is now stated where it cannot be missed.** FAQ Q1 and the README both gained a comparison table:
+  Without ASR, asking "what did she say" can only be answered "there is no text in the picture"; with it configured you get the exact words and second marks.
+  Local ASR is free, offline, and takes ten-odd minutes to install once — set it up once and every film benefits.
 
 ## [0.5.2] - 2026-10-31
 
 ### Added
 
-- **`video_subtitles`（第五个工具）** —— 把画面里的硬字幕一条条裁下来、纵向拼成一张长图，
-  附每一条的时间码。补的是原来四个工具都不覆盖的一块：它们全是"按**时间**取帧"，
-  没有"跨时间裁同一区域再拼接"。
-  真实场景：没有字幕轨、ASR 也转不出来的片子（PV / 唱歌 / 双语艺术字）。实测那支 92 秒 PV
-  只转出 4 段 35 字，而画面有十几句 —— 那种片子只能看。
-  - 字幕带：`band` 显式 > OCR 检测 > 默认底部 16%（0.82–0.98）
-  - `times` 只接受**可靠**时间码（字幕轨 / `video_locate`），绝不用 ASR 时间码去对齐
-  - **串行**裁剪（一次一个 ffmpeg）—— 并行会撞 `0xC000012D`（提交内存超限）
-  - 输出 JPEG q=4：同一张图 PNG 1804KB → **182KB**，字幕照样认得出
+- **`video_subtitles` (the fifth tool)** — crops the hard subtitles out of the picture line by line and stacks them vertically into one tall image,
+  with a timecode for each. It fills the one area none of the previous four tools covered: they all take frames by **time**,
+  nothing did "crop the same region across time and stitch it back together".
+  Real use case: films with no subtitle track that ASR also cannot transcribe (PVs / singing / bilingual stylized titles). Measured: that 92-second PV
+  transcribed only 4 segments / 35 characters while the picture holds a dozen-plus lines — for that kind of film you can only look.
+  - Subtitle band: explicit `band` > OCR detection > default bottom 16% (0.82–0.98)
+  - `times` accepts only **reliable** timecodes (subtitle track / `video_locate`); ASR timecodes are never used for alignment
+  - **Serial** cropping (one ffmpeg at a time) — parallel runs collide with `0xC000012D` (commit-memory limit exceeded)
+  - Output JPEG q=4: the same sheet drops PNG 1804KB → **182KB**, characters still legible
 
 ### Changed
 
-- 默认字幕带 26%（0.72–0.98）→ **16%（0.82–0.98）**：实测字在 87%（中）/ 92%（英），
-  原来的带子一多半是空画面。
-- `band` 的说明补上了实测参考值（单行 0.86–0.98 / 双语 0.82–0.98 / 顶部 0.02–0.14 /
-  居中歌词 0.40–0.60），并明确"按你看到的图自己调"。
+- Default subtitle band 26% (0.72–0.98) → **16% (0.82–0.98)**: measured, characters sit at 87% (Chinese) / 92% (English), so most
+  of the original band was mostly empty picture.
+- The `band` documentation gained measured reference values (single line 0.86–0.98 / bilingual 0.82–0.98 / top-placed 0.02–0.14 /
+  centred lyrics 0.40–0.60), and states plainly "adjust it yourself from what you see in the image".
 
-### Verified（不是代码改动，是澄清）
+### Verified (no code change — a clarification)
 
-- **ASR 没有坏。** 同一套 paraformer-zh：沧野（有口播）60 秒 → 10 段 / 280 字 / 4.67 字每秒；
-  正式 PV（唱歌）92 秒 → 4 段 / 35 字 / 0.38 字每秒。差别只在素材，不在代码。
-  唱歌 + 纯音乐 + 多语言艺术字本来就是语音模型的盲区（与"说话人分离不做"同源）。
+- **ASR was not broken.** The same paraformer-zh: the Cangye (沧野) clip (has speech) 60 s → 10 segments / 280 characters / 4.67 chars per second;
+  official PV (singing) 92 s → 4 segments / 35 characters / 0.38 chars per second. The difference is the material, not the code.
+  Singing + pure music + multilingual stylized text are blind spots for speech models by nature (same root as "speaker diarization not done").
 
 ## [0.5.1] - 2026-10-30
 
 ### Fixed
 
-- **Windows 上 pip 装的 yt-dlp 一律找不到。** `findPipScript()` 里用了 `readdir()`，但文件顶部
-  只 import 了 `readFile` —— `readdir` 是 `undefined`，抛 ReferenceError 后被
-  `catch { continue }` 吞掉，函数**静默返回 null**。于是 `discoverYtdlp()` 的三个候选
-  （`DSH_YTDLP_PATH` / PATH / pip Scripts）里第三条永远失效，报 `yt-dlp not found`。
-  PATH 和 `DSH_YTDLP_PATH` 两条路都能用，所以这个 bug 一直没被认成"代码问题"，
-  而被当成"用户没配环境变量"。修好之后实测能扫到
-  `%APPDATA%\Python\Python313\Scripts\yt-dlp.exe`。
-- 补 `test/ytdlp-discovery.test.mjs`：目录不存在时返回 null、能扫到 `Python3xx/Scripts`、
-  有目录无程序时返回 null —— 锁住"找不到"必须是返回值而不是静默崩掉。
+- **yt-dlp installed via pip on Windows was never found.** `findPipScript()` used `readdir()`, but the file's top
+  only imported `readFile` — `readdir` was `undefined`, and after the ReferenceError a
+  `catch { continue }` swallowed it, and the function **silently returned null**. So of `discoverYtdlp()`'s three candidates
+  (`DSH_YTDLP_PATH` / PATH / pip Scripts) the third was permanently dead, reporting `yt-dlp not found`.
+  PATH and `DSH_YTDLP_PATH` both worked, so the bug was never recognized as "a code problem";
+  it was read as "the user did not set environment variables". After the fix, scanning really does find
+  `%APPDATA%\Python\Python313\Scripts\yt-dlp.exe`.
+- Added `test/ytdlp-discovery.test.mjs`: null when the directory does not exist, finds `Python3xx/Scripts`, and returns null
+  when the directory exists but has no binary — locking in that "not found" must be a return value, never a silent crash.
 
 ## [0.5.0] - 2026-10-30
 
 ### License
 
-- **MIT → Apache-2.0。** 目的是更好地保护代码版权（要求保留署名），同时依旧允许大家自由使用、
-  修改，甚至商用。此前基于 MIT 发布的版本仍然是 MIT，已经产生的衍生版本不受影响。
-  新增 `NOTICE` 写明边界：不托管/不分发内容、缓存仅本地临时、不做付费内容与 DRM 绕过、不做批量抓取。
+- **MIT → Apache-2.0.** The goal is stronger copyright protection for the code (attribution must be preserved) while everyone may still freely use,
+  modify, and even commercialize it. Versions previously released under MIT remain MIT; derivatives already produced are unaffected.
+  Adds a `NOTICE` stating the boundaries: no hosting/redistribution of content, cache is local-only and temporary, no paid-content or DRM circumvention, no bulk scraping.
 
 ### Added
 
-- **`video_storyboard` 的 `tileFirst`（CLI `--tile-first`）**：拿格数换分辨率。
-  4×4 布局单格 247×137、摊 2×2 只剩 123×68，快剪素材在这个尺寸上出不了二宫格；
-  降到 9 格（3×3 布局）单格 331×184，摊 2×2 / 3×3 都成立。**是取舍不是优化**：
-  记管 MAD02 用它画面从 113 掉到 51，默认关。
-- **`audio.rhythmProfile()`**：从能量包络的主导调制频率判"说话还是配乐"（见下）。
-- 清单与 manifest 现在带 `audioClass` / `musicBasis` / `musicDetail` / `cell.meanMotion` ——
-  **判定依据一起交出去**，模型看到"因为包络主导 4 Hz"才可能推翻它。
+- **`video_storyboard`'s `tileFirst` (CLI `--tile-first`)**: trade cell count for resolution.
+  A 4×4 layout gives 247×137 per cell, and splitting into 2×2 leaves only 123×68 — fast-cut footage cannot even produce a two-up grid at that size;
+  dropping to 9 cells (3×3 layout) gives 331×184 per cell, which works both split to 2×2 and to 3×3. **A trade-off, not an optimization**:
+  on MAD02 (Memory Administration Bureau) it drops the picture count from 113 to 51, so it is off by default.
+- **`audio.rhythmProfile()`**: tells "speech or soundtrack" from the dominant modulation frequency of the energy envelope (see below).
+- The text manifest and JSON manifest now carry `audioClass` / `musicBasis` / `musicDetail` / `cell.meanMotion` —
+  **the basis for each verdict is handed over too** — only by seeing "because the envelope peaks at 4 Hz" can the model overrule it.
 
 ### Changed
 
-- **音乐驱动的判据从"响度"换成"节奏"。** 原来 `meanLufs > -18 && speechRate < 1` 把两个
-  不同维度的量"与"在一起，母带低一点的纯音乐片会被当成"有字"（正式 PV −18.4 差 0.4 就中招）。
-  现在三档取证：有台词 → 只看台词密度；没台词 → 听 25 Hz 能量包络的主导频率
-  （说话 1–2 Hz、配乐 3–4 Hz）；都没有才退回响度兜底。
-- **子帧下限逐格判，不再由整片类型一刀切。** `meanMotion ≥ 3` 允许二重细分（下限 110×56），
-  `≥ 8` 升到 3×3，更低保持整帧。记管 MAD02 曾被整片判成"说话型"，32 个画面一格不摊。
-- **2×2 与 3×3 混着用**（`busyMotion`）：一格之内画面越热闹越值得摊细，安静的段落留大图。
-  一张图因此读得出"哪里快哪里慢"。
-- **积分采样点不再"音乐片更密"**：`equivSeconds` 音乐驱动 4 → 8。3 秒一格里塞 9 段是重复帧的来源。
-- **长格子不受"刀/秒"密度门槛管**（`dur ≥ 12` 放行）：24 秒 8 个镜头算出来 0.33 刀/秒，
-  曾被当成"镜头稀"而只给 1 帧。
+- **The music-driven criterion switches from "loudness" to "rhythm".** The old `meanLufs > -18 && speechRate < 1` AND-ed together
+  two quantities from different dimensions, so a pure-music piece with a quieter master was misread as "has dialogue" (an official PV at −18.4 just fell into the trap).
+  Now three tiers of evidence: with dialogue → look only at dialogue density; without dialogue → listen to the dominant frequency of the 25 Hz energy envelope
+  (speech 1–2 Hz, soundtrack 3–4 Hz); only when neither applies does it fall back to loudness as the last resort.
+- **The subframe floor is judged per cell instead of one-size-fits-all by film type.** `meanMotion ≥ 3` allows double splitting (floor 110×56),
+  `≥ 8` escalates to 3×3, anything lower keeps the whole frame. MAD02 (Memory Administration Bureau) used to be classified film-wide as "speech type", and not one of its 32 pictures got split.
+- **2×2 and 3×3 mixed** (`busyMotion`): the busier a cell's content, the more it deserves fine splitting; quiet stretches keep big pictures.
+  This makes one sheet readable as "where it is fast and where it is slow".
+- **Integration sample points are no longer "denser for music films"**: `equivSeconds` for music-driven content goes 4 → 8. Cramming 9 segments into one 3-second cell was the source of duplicate frames.
+- **Long cells are exempt from the cuts-per-second density gate** (`dur ≥ 12` passes): 8 shots in 24 seconds works out to 0.33 cuts/s,
+  which used to be read as "sparse shots" and got only 1 frame.
 
 ### Fixed
 
-- 一格 24 秒 8 个镜头只给 4 帧 —— 下限 / 预算 / 切张三处耦合，单独改任何一个都会被另一个抵消。
-  `frameBudget` 64 → 96（帧数不等于 token）、`subBudgetFor()` 按镜头数算、下限放开到 110×56。
-- **`Referer` 不再写死某个站点**：改用 URL 自己的 origin（防盗链检查的本来就是"是不是从本站点
-  的页面点进来的"）。风控重试也从只看 412/567 扩到 429。
+- A 24-second cell with 8 shots got only 4 frames — floor / budget / sheet-splitting were coupled in three places, and changing any one alone was cancelled out by another.
+  `frameBudget` 64 → 96 (frames are not tokens), `subBudgetFor()` scales by shot count, and the floor is relaxed to 110×56.
+- **`Referer` is no longer hard-coded to one site**: it uses the URL's own origin (what an anti-hotlink check tests is precisely "did this request come from a page of that
+  same site"). The risk-control retry also extends from only watching 412/567 to 429.
 
 ### Security / Compliance
 
-- 文档与 `package.json` 去掉全部站点品牌词，URL 能力表述为"任意 yt-dlp 支持的站点（需自行确认授权）"。
-- 代码审计：无去水印、无 DRM 绕过、无批量抓取/爬虫。唯一出现 `decrypt` 的地方是**错误提示**
-  （告诉用户 Chromium 的 cookie 解不开，请导出文件），属于拒绝而非绕过。
+- All site brand names are removed from the docs and `package.json`; the URL capability is phrased as "any site yt-dlp supports (confirm authorization yourself)".
+- Code audit: no watermark removal, no DRM circumvention, no bulk scraping/crawling. The only occurrence of `decrypt` is in an **error message**
+  (telling the user that Chromium's cookies cannot be decrypted and to export a file instead) — a refusal, not a bypass.
 
 
 ### Changed
 
-- **子帧下限按内容分流**：`200×112` 是为"看重字"定的（口播/字幕/讲义），但它一刀切也把快剪素材的
-  二重细分全关了 —— 90 秒 PV 从 41 个画面塌到 9 个，盲评"覆盖"直接掉分。现在音乐驱动
-  （响度高 + 几乎不说话）单独用 `160×90`：3×3 的 331×184 摊 2×2 得 165×92 刚好过线，
-  4×4 的 247×137 仍然摊不动。**不全局降回 100×56**，那会让字幕素材重新变糊。PV 9 → 30 个画面。
-- **补满空格不得新增 sheet**：多一张图就是多 384 图像 token，那不是"同 token 优化"。
-  讲座 `48 格 3 张 → 64 格 4 张` 就是这种，现在会被拒（`skip-fill-would-add-sheet`），
-  保持 48 格 3 张，**省 384 token**。黑场格顶过 16 的边界时同理：宁可把内容让出一格。
-- **切张与渲染共用同一份"帧数测量"**（`measure.js` 的 `measureGroup()`）。
-  此前切张用硬编码 `250×140` 估算每格摊几帧，渲染时又用 `layoutCanvas()` 的真实尺寸再算一遍。
-  子帧下限提到 200×112 之后两者必然打架：`250×140 → k=1`（1 帧）而 `505×312 → k=2`（4 帧）——
-  `planSheetsByFrames()` 名义上按帧数切张，实际按一套**错的帧数**在切。
-  现在布局、每格 k、总帧数只有一个答案，渲染直接消费测量结果，不再自己重新决定。
-- **黑场格封顶 25%**（至少 1 格、最多 4 格）。一格纯黑几乎不带信息，却和真帧同价：
-  实测 90 秒概念 PV 有 6 段 ≥2 秒黑场，不封顶就要拿 6 格画黑屏，整张图一半是黑的。
-  超出的黑场并入相邻内容格。PV 暗格 4/9 → 1/9。
-- **子帧下限 100×56 → 200×112**：摊开的判据从"能分辨不同镜头"改成"能认出内容"。
-  实测（640×360 扫描源、640k 画布）：4×4 摊 2×2 得 123×68、3×3 摊 2×2 得 165×92，
-  字幕和 UI 标签都认不出（盲评可读 1~2 分）。改完 3×3 / 3×4 / 4×4 一律不摊，
-  只有 2×2 的 505×312 还摊（得 252×156）。**同 token 下帧数变少、每帧变清楚**。
-- **近乎静止的素材不再按变化量分格**：`p90 < 1`（讲义、监控、固定机位口播）时退回按时间等分。
-  密度驱动的前提是"变化多的地方更值得看"，而这类素材的切点全集中在几页翻页动画上，
-  实测 66 分钟讲座 16 格里 6 格是同一页的不同配色。
+- **The subframe floor is routed by content**: `200×112` was set for "text matters" material (talking head / subtitles / handouts), but as a blanket rule it also shut off every double split for fast-cut footage —
+  a 90-second PV collapsed from 41 pictures to 9 and the blind "coverage" score dropped outright. Now music-driven
+  (loud + almost no speech) gets its own `160×90` floor: a 3×3's 331×184 split to 2×2 gives 165×92, just over the line;
+  a 4×4's 247×137 still cannot split. **No global drop back to 100×56** — that would blur subtitle material again. PV pictures: 9 → 30.
+- **Filling empty cells must not add a sheet**: one more image is 384 more image tokens — that is not "same-token optimization".
+  A lecture's `48 cells 3 sheets → 64 cells 4 sheets` is exactly this case; it is now rejected (`skip-fill-would-add-sheet`),
+  staying at 48 cells / 3 sheets and **saving 384 tokens**. Same when dark cells would push past a boundary of 16: better to yield one cell of content.
+- **Sheet splitting and rendering share one "frame measurement"** (`measureGroup()` in `measure.js`).
+  Previously splitting used a hard-coded `250×140` to estimate how many frames each cell splits into, while rendering recomputed it from `layoutCanvas()`'s real dimensions.
+  Once the subframe floor rose to 200×112 they were bound to disagree: `250×140 → k=1` (1 frame) while `505×312 → k=2` (4 frames) —
+  `planSheetsByFrames()` claims to split sheets by frames but was actually splitting by a set of **wrong frame counts**.
+  Now layout, per-cell k and total frames have exactly one answer; rendering consumes the measurement directly instead of deciding again on its own.
+- **Dark cells are capped at 25%** (at least 1 cell, at most 4). A pure-black cell carries almost no information yet costs the same as a real frame:
+  measured on a 90-second concept PV with six ≥2 s dark stretches — uncapped, 6 cells would draw black screens and half the sheet is black.
+  Excess dark stretches merge into neighbouring content cells. PV dark cells: 4/9 → 1/9.
+- **Subframe floor 100×56 → 200×112**: the criterion for splitting changes from "can tell different shots apart" to "can recognize the content".
+  Measured (640×360 scan source, 640k canvas): a 4×4 split to 2×2 gives 123×68, a 3×3 split to 2×2 gives 165×92 —
+  subtitles and UI labels are unreadable (blind-review readability scored 1–2). After the change, 3×3 / 3×4 / 4×4 never split,
+  only a 2×2's 505×312 still splits (giving 252×156). **Fewer frames, each clearer, at the same token cost**.
+- **Near-static material no longer splits cells by change amount**: when `p90 < 1` (handouts, surveillance, fixed-camera talking heads) it falls back to equal time division.
+  Density-driven splitting assumes "more change deserves more looking", but for such material every cut point piles up on a few page-turn animations,
+  measured on a 66-minute lecture: of 16 cells, 6 were the same page in different color schemes.
 
 ### Fixed
 
-- **空格位不再浪费**：13 格排 4×4 会空 3 个黑位，黑位和真帧同画布、同 token —— 空着是纯损失。
-  现在按布局容量向上补满（13→16、10→12），一张图里不再出现黑块。
-  黑场格先记账再分格（原来 `contentTotal` 没扣黑场，总数必然溢出容量）。
-- **清单与 evidence 标出黑场格**：`cell.dark` 以前写进了结果却没人读。现在清单里那一行带
+- **Empty cell slots are no longer wasted**: 13 cells in a 4×4 leave 3 black slots; black slots share the canvas and the tokens with real frames — leaving them empty is a pure loss.
+  Cells are now padded up to the layout's capacity (13→16, 10→12); no black blocks appear in a sheet any more.
+  Dark cells are booked before splitting (previously `contentTotal` did not subtract them, so the total inevitably overflowed capacity).
+- **The text manifest and evidence flag dark cells**: `cell.dark` was written into the result but never read. The corresponding manifest line now carries
   `dark/transition — this stretch of the source is black or a transition, not a capture failure;
-  titles or text may still be visible`，`evidence.json` 里也有 `dark: true`。
-  措辞不用"无内容"：实测 PV 的暗格里还有 logo 和演职员表。
-- **黑场之间的内容配额改为精确分配**（`plan.allocateIntegerBudget`，最大余额法）。
-  原来每段各自 `Math.max(1, Math.round(份额))`，一段一段往上报，总和会超出总格数
-  （实测 24 格算出 25 段），多出来的格只能靠下游"补满"或"按容量砍"兜住。
-  现在段数恒等于总格数，"补满"不会再被这个偏差触发成越补越多。
-- `planInfo` 新增 `requested` / `trace` / `frames`：分别记录"用户要的格数张数"、
-  "中途被谁改过（补满 / 黑场额外占格 / 切张重排）"、"planner 认为会画多少帧"。
-  `frames` 是可验收量：清单里 Σ(cell.sub²) 必须正好等于它（有 e2e 测试盯着）。
-- `planInfo.cells / planInfo.sheets` 是分格**之前**的快照，之后"黑场占格 / 补满 / 按帧切张"
-  改了实际值却不回写 —— 清单报 12 格 1 张、实际出 25 格 2 张。现在写最终生效值。
-- **清单头一行写实际格数**：以前写 `plan.cells`，多张时那只是"每张多少格"
-  （64 格 4 张写成 `grid="16 cells x 4 image(s)"`），单张时被最小间隔卡住又会虚报
-  （用户实测：要 16 格只出 8 格，头一行仍写 16）。现在写实际值，被卡时追加 `(asked 16)`。
-- **`asr.json` 改完不必重启宿主**：`ASR_DEFAULTS` 原来是模块加载时的快照，改配置必须重启整个 DSH
-  （用户实测反馈）。现在按文件 mtime 记忆、`ASR_DEFAULTS` 改成活视图，改完下一次调用即生效。
-- **probe 改用回调式 `execFile`**：某些宿主的 `promisify` 会丢掉 execFile 的 custom symbol，
-  只返回 stdout 字符串，取 `stderr.length` 直接 TypeError —— 报出来却像是 ffprobe 坏了。
+   titles or text may still be visible`, and `evidence.json` also carries `dark: true`.
+  The wording avoids "no content": measured PV dark cells still contained logos and end credits.
+- **The content quota between dark stretches is now distributed exactly** (`plan.allocateIntegerBudget`, largest-remainder method).
+  Previously each segment took its own `Math.max(1, Math.round(share))`, rounded up one by one, and the sum could exceed the total cell count
+  (measured: 24 cells computed as 25 segments); the surplus could only be absorbed downstream by "fill up" or "cut to capacity".
+  Now the segment count always equals the total cell count, so "fill up" can no longer be triggered by this bias into filling ever more.
+- `planInfo` adds `requested` / `trace` / `frames`: respectively recording "the cell and sheet counts the user asked for",
+  "who changed what along the way (fill-up / dark cells taking extra slots / sheet re-splitting)", and "how many frames the planner expects to draw".
+  `frames` is an acceptance-checkable quantity: in the manifest, Σ(cell.sub²) must equal it exactly (an e2e test watches this).
+- `planInfo.cells / planInfo.sheets` are a snapshot taken **before** splitting; afterwards "dark cells taking slots / fill-up / frame-based sheet splitting"
+  changed the actual values without writing them back — the manifest reported 12 cells / 1 sheet while 25 cells / 2 sheets came out. It now writes the final effective values.
+- **The manifest's first line states the actual cell count**: it used to print `plan.cells`, which for multiple sheets only meant "cells per sheet"
+  (64 cells / 4 sheets printed as `grid="16 cells x 4 image(s)"`), and for a single sheet, when clamped by the minimum gap it over-reported
+  (user-measured: asking for 16 cells yielded 8, yet the first line still said 16). It now prints the actual value, appending `(asked 16)` when clamped.
+- **Editing `asr.json` no longer requires restarting the host**: `ASR_DEFAULTS` was a snapshot taken at module load, so any config change meant restarting the whole DSH
+  (reported by a user). It now keys off the file mtime and `ASR_DEFAULTS` became a live view — the next call picks up the change.
+- **probe switches to callback-style `execFile`**: some hosts' `promisify` drops execFile's custom symbol,
+  and returns only the stdout string, so reading `stderr.length` throws a TypeError — reported as if ffprobe itself were broken.
 
 ### Added
 
-- **`node bin/doctor.mjs`（`npm run doctor`）**：一条命令查完 ffmpeg / ffprobe / yt-dlp /
-  ASR / 缓存目录，每条后面直接跟"缺什么、怎么补"。用户反馈里过半不是 bug 而是配置。
-- **`docs/入门-五分钟.zh.md`**：手把手教程，每步都写"你应该看到什么"。
-- **`docs/FAQ.zh.md`**：17 条，全部来自真实反馈（"听不见声音""卡在 ffprobe""下载越下越慢"
-  "minGap 不生效"…），每条给症状原话 / 真因 / 处置。
+- **`node bin/doctor.mjs` (`npm run doctor`)**: one command checks ffmpeg / ffprobe / yt-dlp /
+  ASR / cache directories, with each check followed immediately by "what is missing and how to fix it". Over half of user feedback turned out to be config, not bugs.
+- **`docs/入门-五分钟.zh.md`**: a step-by-step tutorial that states "what you should see" at every step.
+- **`docs/FAQ.zh.md`**: 17 entries, all from real feedback ("no sound", "stuck at ffprobe", "downloads get slower the longer they run",
+  "minGap not working"…), each entry giving the reported symptom verbatim / the real cause / the fix.
 
 ### Added
 
-- **积分采样点（假切点）**：扫描之后沿时间累加画面变化率，累够阈值就记一个采样点并清零。
-  这些点作为**额外的分段边界**并进每一格的 `shots`，于是"变化攒得多的地方自然多分几段、
-  多取几帧"，而静止的段落一个点都不加、仍然是整帧一张。
-  阈值 = 全片平均每秒变化量 × `equivSeconds`（默认 6 秒；音乐驱动 4 秒）——
-  这是音频驱动唯一该动的数，格数与张数都不受影响。
-  采样点**不进 `cuts`**：清单里"切点 N 个"必须是真切点，否则等于告诉模型"这里有一刀"。
-- **黑场段独占一格**：亮度连续低于 12 且 ≥2 秒的黑场单独成格（`cell.dark`），
-  不再和后面的 logo/正片挤在一起、结果取到一张纯黑。
-- **rodt 分格**：每格长度 ∝ 1 / 该处切点密度（累积切点等分实现），
-  实测最密与最疏能拉开 4.6~5.5 倍，取代按密度积分/按镜头数均分。
-- **按累计帧数切 sheet**：先排好画面，再沿时间累加每格贡献的 `k²`，累到预算切一张。
+- **Integration sample points (pseudo cut points)**: after scanning, the change rate is accumulated over time; once it reaches a threshold one sample point is recorded and the accumulator resets.
+  These points are merged into every cell's `shots` as **extra segment boundaries**, so "where change accumulates, the material naturally gets more segments
+  and more frames", while a static stretch adds no points at all and remains one whole frame.
+  Threshold = the film-wide average change per second × `equivSeconds` (default 6 s; music-driven 4 s) —
+  this is the only number audio-driving should ever move; cell and sheet counts are unaffected.
+  Sample points **do not enter `cuts`**: the manifest's "N cut points" must be real cuts, otherwise it effectively tells the model "there is a cut here".
+- **A dark stretch gets a cell of its own**: footage with luminance continuously below 12 for ≥2 s becomes its own cell (`cell.dark`),
+  no longer squeezed together with the following logo/feature footage so that the sampled frame came out pure black.
+- **rodt cell splitting**: each cell's length ∝ 1 / the local cut-point density (implemented as equal division of cumulative cuts),
+  measured spread between the densest and sparsest cells is 4.6–5.5×, replacing density integration / equal division by shot count.
+- **Sheets are split by cumulative frames**: pictures are laid out first, then each cell's `k²` contribution is accumulated over time until the budget closes a sheet.
 
 ### Fixed
 
-- `sheets` 的参数上限是 4，而自动档按帧数能算出 5、8 张 —— **自动能做的事，手动反而做不到**。
-  上限放开到 1..16（与 `cells` 对称）；自动档不受这个数约束，仍由帧预算决定。
-- `pipeline` 里 `spawnImpl: spawn` —— 0.4.4 里这个 import 是有的（`import { execFile, spawn } from 'node:child_process'`），
-  拆成 `src/storyboard/` 时丢了。之后每次运行都 `ReferenceError`，被外层 catch 吞成
-  `asr-failed · spawn is not defined`，转写因此一直是空的。
-- `plan.pick()` 只有四个形参，调用处传的第五个 `musicDriven` 被丢掉 → 返回值里恒为
-  `undefined` → "音乐片取帧更密"（`minMotion` 1.5→0.7）写了却从没生效过。
-- 扫描缓存不保存 `darkRuns` → 命中缓存时黑场并回内容格，同一支片子第一次跑和第二次出图不一样。
-  （`CACHE_VERSION` 3 → 4，旧条目自动失效。）
-- `planSheetsByFrames` 是贪心的，最后一张常常只剩一两格：实测 18 格切成 16+2，
-  2 格按 `bestLayout` 排成 1×2（715×843 的竖长条），两个格子各占 707×396。
-  改成先算张数再均摊，18 格 → 9+9。
-- **长而静的素材被严重欠采样**：格数只按"每格 8 个镜头"算，于是 66 分钟讲座
-  （150 刀）算出 19 格 → 口播降档 → **12 格看 66 分钟**（每格 5.5 分钟）。
-  加一条「单格不超过 90 秒」的兜底（且不超过镜头数），口播降档也不能低于这个兜底：
-  同一支片子变成 16 格 × 3 张（每格 82 秒）。快剪素材不受影响（它们的镜头数口径本来就更大）。
+- The `sheets` parameter was capped at 4, while the automatic mode could compute 5 or even 8 sheets from frame counts — **the automatic mode could do what the manual one could not**.
+  The cap is now 1..16 (symmetric with `cells`); the automatic mode is not bound by it and stays governed by the frame budget.
+- `spawnImpl: spawn` in `pipeline` — 0.4.4 did have this import (`import { execFile, spawn } from 'node:child_process'`),
+  it was lost when the code split into `src/storyboard/`. Every run then hit a `ReferenceError`, swallowed by the outer catch into
+  `asr-failed · spawn is not defined`, so transcription stayed empty throughout.
+- `plan.pick()` declared only four parameters, so the fifth argument `musicDriven` passed by callers was dropped and stayed
+  in the return value — "music films sample frames more densely" (`minMotion` 1.5→0.7) was written down but never once took effect.
+- The scan cache did not store `darkRuns` → on a cache hit the dark stretches merged back into content cells, and the same film produced different sheets on the first and second run.
+  (`CACHE_VERSION` 3 → 4; old entries invalidate automatically.)
+- `planSheetsByFrames` was greedy, so the last sheet often ended up with only one or two cells: measured, 18 cells split as 16+2,
+  the 2 cells laid out by `bestLayout` as a 1×2 (a vertical slab of 715×843), each cell occupying 707×396.
+  Now the sheet count is computed first and the cells distributed evenly: 18 → 9+9.
+- **Long, quiet material was severely undersampled**: the cell count was computed only from "8 shots per cell", so a 66-minute lecture
+  (150 cuts) computed 19 cells → talking-head downshift → **12 cells to cover 66 minutes** (5.5 minutes per cell).
+  A backstop of "no cell longer than 90 s" is added (and never more cells than there are shots); even the talking-head downshift may not go below it:
+  the same film now yields 16 cells × 3 sheets (82 s per cell). Fast-cut material is unaffected — its shot-count basis was already larger.
 
 ## [0.5.0] — 2026-10-30
 
@@ -2010,7 +2010,7 @@ stream, the `video_watch → watch_together` rename — moved with the feature a
   the user needed at the end of the next batch was still being built when they got there, and there was
   no moment at which lines could be written for it. Blocking now presupposes the future is ready: every
   segment inside `lookahead` is built first (capped at four per call), and the reply names the window
-  (`[buffer] … 词就写这个区间`), so the lines cover exactly the same span the pictures do. When the call
+  (`[buffer] … transcripts cover this span`), so the lines cover exactly the same span the pictures do. When the call
   is already due, prefetch moves back to the background so delivery stays fast; `prefetch: false` still
   turns it off.
 
@@ -2164,7 +2164,7 @@ got newer — `paraformer-zh-2024-03-09` fixes homophones that previously needed
   review: *"也就是所谓的**相差**"* → *"也就是所谓的**像差**"* with one word added, no other change.
 
   This matters more than swapping models: the transcription was already fluent, the misses were homophones
-  (像差/相差) that no general model resolves without knowing the subject.
+  (像差/相差 — homophones, both read xiàngchā) that no general model resolves without knowing the subject.
 
   Server-side: `start-asr.cmd` now takes `ASR_BACKEND=sherpa|funasr`; `sherpa` is the default.
 
@@ -2172,7 +2172,7 @@ got newer — `paraformer-zh-2024-03-09` fixes homophones that previously needed
 
 - **The local ASR service now runs on sherpa-onnx by default.** Same HTTP contract, different runtime:
   **cold start 30 s → 5 s** (measured through the plugin, model load alone 1.9 s), models **2.1 GB → 500 MB**,
-  no torch. The model also got newer: `paraformer-zh-2024-03-09` gets 「像差」 right without any hotword,
+  no torch. The model also got newer: `paraformer-zh-2024-03-09` gets "aberration" (像差) right without any hotword,
   where the old one needed one.
 
   What it costs: sherpa's paraformer has **no timestamp output and no hotword interface**. Timestamps are
@@ -2196,7 +2196,7 @@ got newer — `paraformer-zh-2024-03-09` fixes homophones that previously needed
   sibling `.venv` (falling back to `python`), so both `"D:/asr-local/server-sherpa.py"` and
   `[python.exe, server-sherpa.py]` work.
 - **Hotwords were global, which makes them a negative bias on the wrong subject.** A list tuned for a lens
-  review (像差 焦段 光圈) was still being applied to a materials-science lecture. `video_storyboard` now takes
+  review (像差 焦段 光圈 — aberration / focal length / aperture) was still being applied to a materials-science lecture. `video_storyboard` now takes
   a per-call `hotwords` that overrides `asr.json`, the cache key includes it, and the README says plainly that
   the global list is a default, not a policy.
 - **A login-gated video was read anyway, and the result was presented as if complete.** When C站 hides
@@ -2235,10 +2235,10 @@ got newer — `paraformer-zh-2024-03-09` fixes homophones that previously needed
 
   Both the probe and the download path now go through one `probeSummary()`: when cookies are configured and
   the result caps at ≤720p, it probes once more anonymously and keeps whichever list is taller, recording
-  why (`cookies 只允许 480p，匿名反而能拿到 1080p —— SESSDATA 可能过期…`). Verified: that URL now reports
+  why ("cookies only allow 480p; the anonymous probe reaches 1080p — SESSDATA may be expired…"). Verified: that URL now reports
   max 1080, `zoomTarget` 1080 and a 1080p direct link.
 - **C站's HTTP 567 now says what it is and tries once more.** 567 is their risk control, not a format
-  problem — most often a video that needs a signed-in session (1080P+, 会员/付费) or a rate-limit. Before, the
+  problem — most often a video that needs a signed-in session (1080P+, premium/paid tiers) or a rate-limit. Before, the
   message was yt-dlp's raw text, which reads like a plugin bug.
 
   **Docs gap this exposed**: `docs/SETUP.md` had a full cookies walkthrough all along, but the README — the
@@ -2252,7 +2252,7 @@ got newer — `paraformer-zh-2024-03-09` fixes homophones that previously needed
   --fragment-retries 5` also went into the base args, since CDN hiccups are routine.
 - **A partial download was wiped on failure, so every retry started from zero.** On a flaky connection the
   media directory was removed (`rm -rf`) whenever yt-dlp exited non-zero — including the `.part` file that is
-  the whole point of resuming. Reported as "下到一半直接清零重新开始，而且下得更慢". Now the directory is
+  the whole point of resuming. Reported as "a half-downloaded file gets wiped and restarts from zero, and downloads more slowly". Now the directory is
   kept and `--continue` is explicit; stale parts are pruned by age instead.
 - **Progressive streams were never tried, so every C站 download was a DASH pair plus a merge.** The
   selector jumped straight to `bv*+ba`. It now tries `b[height<=N]` (one file, no merge) first and falls back
@@ -2300,7 +2300,7 @@ got newer — `paraformer-zh-2024-03-09` fixes homophones that previously needed
   report can start from numbers instead of guesses. Caveat: part of the 202 → 89 s is the OS file cache
   warming between the two runs — the honest structural gain is the ~58 s of transcription, not 113 s.
 
-### 为什么"相对基线"之前没生效
+### Why the "relative baseline" did not take effect earlier
 
 ## [0.4.2] — 2026-10-28
 

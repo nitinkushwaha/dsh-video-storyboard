@@ -1,23 +1,24 @@
 /**
- * pipeline.js — 端到端**编排**：探测 → 扫描切点 → 定帧 → 分档 → 排布 → 取帧 → 拼图 → 清单。
+ * pipeline.js — end-to-end **orchestration**: probe → scan cut points → frame picking → tiering → packing → frame extraction → compositing → manifest.
  *
- * CLI（bin/storyboard.mjs）和 DSH 工具（src/index.js）都走这里，避免两份实现漂移。
- * 本模块只返回内存里的 PNG buffer 与结构化清单，落盘由调用方决定。
+ * Both the CLI (bin/storyboard.mjs) and the DSH tool (src/index.js) route through here, so two implementations can't drift apart.
+ * This module only returns in-memory PNG buffers and a structured manifest; persisting them is the caller's decision.
  *
- * ## 2026-11-01 的大砍
+ * ## The 2026-11-01 purge
  *
- * 旧版在"扫描出切点"之后还有一整套独立体系：suggest() 猜格数、rodt 按密度挪格、
- * 格内摊开 k×k 子帧、measure 量帧数、按帧数切张、补满布局、裁暗场、并尾、音频驱动判定……
- * 每一层都为上一层的历史问题打补丁，最后"5 格要成 6 格"这种事说不清。
+ * The old version kept an entire separate system after "scan for cut points": suggest() guessed cell counts, rodt moved cells by density,
+ * spreading k×k sub-frames inside each cell, measure counting frames, splitting into sheets by frame count, filling out layouts,
+ * cropping dark scenes, joining tails, audio-driven detection… Every layer patched the previous layer's historical problems,
+ * and in the end nobody could explain why "5 cells must become 6".
  *
- * 现在是三个阶段，一条直线：
+ * Now there are three phases on a single straight line:
  *
- *   1. **帧 = 镜头**。真切点切段，积分假切点在真切点之间补，一段一帧。
- *   2. **档位 = 切点密度**。密度高的地方格子小（1/8），长镜头格子大（1/1）。
- *      `tiers.levelCurve()` 按 docx 的阈值/滞回状态机算。
- *   3. **排布 = 打包**。档位序列喂给 `pack.solve()`，按行精确最优，一张装满再开下一张。
+ *   1. **Frame = shot**. Real cut points split segments, integral pseudo-cut points fill in between real ones; one segment per frame.
+ *   2. **Tier = cut-point density**. Dense areas get small cells (1/8); long shots get large ones (1/1).
+ *      `tiers.levelCurve()` computes this via docx's threshold/hysteresis state machine.
+ *   3. **Layout = packing**. The tier sequence feeds `pack.solve()`, row-exact optimal; one sheet fills, then the next opens.
  *
- * 没有"每张几格"的参数 —— 张数是排布的结果，不是输入。
+ * There is no "cells per sheet" parameter — sheet count is an output of packing, not an input.
  */
 
 import { cpus } from 'node:os';
@@ -27,7 +28,7 @@ import { resolveInput } from './fetch.js';
 import {
   packPrints, packedFps, scanShots, unpackPrints,
 } from './scan.js';
-// 切点链路（5 个阶段的顺序 + 准入门槛）全部收口在 cuts.js
+// The cut-point chain (5-phase order + admission gates) is consolidated in cuts.js
 import { capToOneSheet, resolveCuts } from './cuts.js';
 import { tagCuts } from './flash.js';
 import { rememberSegments } from './locate.js';
@@ -59,35 +60,35 @@ import {
   SCENE_DETECTORS, sceneAlgorithmLabel, shadowLogPath, shadowPass,
 } from './shadow.js';
 
-export const PICK_MODES = ['sharp', 'mid', 'thumb'];// 只有两种：时间码不烧进画面 —— 它占像素、压缩后先糊，而清单里已经有 0.01 秒精度的时间。
-// （历史上 `index+time` 在参数表里但从没实现过，等于一个会静默失效的选项。）
+export const PICK_MODES = ['sharp', 'mid', 'thumb'];// Only two modes: timecodes are not burned into the image — they occupy pixels and blur first under compression, while the manifest already carries timecodes at 0.01 s precision.
+// (Historically `index+time` was listed in the parameter table but never implemented — an option that would fail silently.)
 export const BURN_MODES = ['index', 'none'];
 
 /**
  * @param {object} opts
- * @param {string} opts.input 视频路径
- * @param {number} [opts.from] 窗口起点（秒）
- * @param {number} [opts.to] 窗口终点（秒）
- * @param {number|'auto'} [opts.threshold] 切点阈值
- * @param {number} [opts.scanGap] 切点近邻合并的秒数（0 = 关掉）
- * @param {'auto'|'compact'|'standard'|'native'|'skim'|'full'|'brief'} [opts.strategy] 升降档策略
- *   （旧名 quality/balanced/saver/frugal/thrifty/ultra 仍认，见 tiers.js 的 STRATEGY_ALIASES）
- * @param {number} [opts.maxFrames] 最多取多少帧（超过就合并最短的段）
- * @param {number} [opts.budget] 单图像素预算（不会超过 1300×1300 = 1.69M）
+ * @param {string} opts.input Video path
+ * @param {number} [opts.from] Window start (seconds)
+ * @param {number} [opts.to] Window end (seconds)
+ * @param {number|'auto'} [opts.threshold] Cut-point threshold
+ * @param {number} [opts.scanGap] Seconds for merging nearby cut points (0 = disabled)
+ * @param {'auto'|'compact'|'standard'|'native'|'skim'|'full'|'brief'} [opts.strategy] Tier up/down strategy
+ *   (legacy names quality/balanced/saver/frugal/thrifty/ultra are still accepted; see STRATEGY_ALIASES in tiers.js)
+ * @param {number} [opts.maxFrames] Maximum frames to take (beyond that, merge the shortest segments)
+ * @param {number} [opts.budget] Per-image pixel budget (never exceeds 1300×1300 = 1.69M)
  * @param {'sharp'|'mid'|'thumb'} [opts.pick]
  * @param {'index'|'none'} [opts.burn]
  * @param {(p:object)=>void} [opts.onProgress]
  */
-// 极静素材补刀的采纳判据随切点链路搬到了 cuts.js（见那边的阶段表）。
-// 这里 re-export 保持外部 import 路径不变（test/spike-fallback.test.mjs 就指着它）。
+// The acceptance criteria for extra marks on ultra-static footage moved with the cut-point chain to cuts.js (see its phase table).
+// This re-export keeps external import paths unchanged (test/spike-fallback.test.mjs depends on it).
 export { shouldTakeSpikes } from './cuts.js';
 
-/** 黑边显著性阈值：与清单里 `padX/padY` 的报法一致，差一两个像素不算"有黑边"。 */
+/** Letterbox significance threshold: reported the same way as `padX/padY` in the manifest; a one-or-two pixel difference doesn't count as "letterboxed". */
 const SIGNIFICANT_PAD = 0.005;
-/** 高清探测的预算：ffprobe 3 s、净画幅检测 4 s（各采样点共享）。 */
+/** Remote-probe budget: ffprobe 3 s, content-box detection 4 s (shared across sampling points). */
 const REMOTE_PROBE_MS = 3_000;
 const REMOTE_BOX_MS = 4_000;
-/** 高清净画幅与布局比例的容许差：1%。 */
+/** Allowed aspect difference between the remote content box and the layout ratio: 1%. */
 const REMOTE_ASPECT_TOLERANCE = 0.01;
 
 const REMOTE_COVER = Object.freeze({ remoteCrop: null, remoteFit: 'cover' });
@@ -97,8 +98,8 @@ const isFullFrameBox = (box, width, height) => Boolean(box)
   && box.x === 0 && box.y === 0 && box.w === width && box.h === height;
 
 /**
- * 高清框必须能直接喂给 `crop=w:h:x:y`：非负、至少 2 px、不越界。
- * 检测器偶尔吐 NaN / 负坐标 / 越界框，那种框宁可不用。
+ * The remote box must be directly feedable to `crop=w:h:x:y`: non-negative, at least 2 px, within bounds.
+ * Detectors occasionally emit NaN / negative coordinates / out-of-bounds boxes; prefer discarding those.
  */
 function isUsableRemoteBox(box, width, height) {
   if (!box) return false;
@@ -111,16 +112,16 @@ function isUsableRemoteBox(box, width, height) {
 }
 
 /**
- * 为**高清流**选一套裁剪策略（整次调用只算一次，各格共用）。
+ * Picks a crop strategy for the **remote HD stream** (computed once per call, shared by all cells).
  *
- * 分支（与修复方案 §2 的表格一一对应）：
- *  - 没有高清直链 / 没有 contentBox / 扫描副本没有显著黑边 → 原样 cover，**不做任何额外探测**；
- *  - 扫描副本有真实黑边 → 在高清流上重新探尺寸、重新检测净画幅：
- *      · 框合法且比例与布局一致 → 用**高清坐标系**的框裁，再 cover；
- *      · 探测失败 / 框不合法 / 比例对不上 → 不裁，`contain` 保全集；
- *      · 高清流本身没有黑边 → 回到原样 cover。
+ * Branches (one-to-one with the table in fix plan §2):
+ *  - No remote HD URL / no contentBox / scan copy has no significant letterboxing → plain cover, **no extra probing at all**;
+ *  - Scan copy has real letterboxing → re-probe dimensions on the HD stream, re-detect the content box:
+ *      · Box valid and aspect matches the layout → crop with the **HD-coordinate** box, then cover;
+ *      · Probe failed / box invalid / aspect mismatch → no crop, `contain` to preserve the full frame;
+ *      · HD stream itself has no letterboxing → fall back to plain cover.
  *
- * 为什么不能只乘个比例：平台给不同清晰度的留边可能不同，外框比例一致也不代表内框一致。
+ * Why not just scale by a ratio: platforms may pad different resolutions differently; matching outer-frame aspect does not imply matching inner frame.
  *
  * @returns {Promise<{remoteCrop: {x:number,y:number,w:number,h:number}|null, remoteFit: 'cover'|'contain'}>}
  */
@@ -147,9 +148,9 @@ export async function prepareRemoteCrop({
     if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
       return REMOTE_CONTAIN;
     }
-    // 非直角旋转的流：ffmpeg 的默认旋转行为和检测框对不上，不冒险
+    // Streams with non-right-angle rotation: ffmpeg's default rotation behavior doesn't match the detected box — don't risk it
     if (Math.abs(Number(probe?.rotation) || 0) % 90 !== 0) return REMOTE_CONTAIN;
-    // 非方像素同理：cropdetect 报的是采样像素，和显示几何差一层
+    // Same for non-square pixels: cropdetect reports sampled pixels, one layer away from display geometry
     if (Number(probe?.sar) > 0 && Math.abs(Number(probe.sar) - 1) > 1e-3) return REMOTE_CONTAIN;
 
     const box = await detectContentBox({
@@ -171,7 +172,7 @@ export async function prepareRemoteCrop({
     }
     return { remoteCrop: box, remoteFit: 'cover' };
   } catch {
-    // 探测阶段任何失败都不影响出图：高清帧照取，只是不裁
+    // Any probe-stage failure never blocks output: the HD frame is taken as-is, just not cropped
     return REMOTE_CONTAIN;
   }
 }
@@ -182,80 +183,81 @@ export async function runStoryboard(opts) {
     from = 0,
     to,
     threshold = 'auto',
-    // **切点近邻合并默认关掉**：旧版 0.35s 会把"3 秒 18 个快闪镜头"压成 4 刀。
-    // 档位算法自己会用密度把快剪区压成小格子，不需要在扫描阶段先丢掉一半切点。
-    // 例外：`thrifty`（恭喜发财档）自己带 `defaultScanGap: 0.35`，见下面 capGap。
+    // **Cut-point neighbor merging is off by default**: the legacy 0.35 s would squash "18 flash shots in 3 seconds" down to 4 cuts.
+    // The tier algorithm already uses density to compact fast-cut regions into small cells; no need to throw away half the cut points at scan time.
+    // Exception: `thrifty` (the luck tier) ships its own `defaultScanGap: 0.35`, see capGap below.
     scanGap = 0,
     refineBursts = true,
-    // 打分口径：'mc'（默认，运动补偿占比）| 'abs'（历史整帧平均差）。见 scan.js 头注释。
+    // Scoring basis: 'mc' (default, motion-compensated ratio) | 'abs' (legacy whole-frame average difference). See scan.js header comment.
     scanMode = 'mc',
-    // 切点判定下限（0–255 刻度）。null = 按口径取默认（mc: 80 / abs: 12）。
-    // **这是"这段素材该怎么切"的判断入口**：80 适合纪录片/电影（长镜头、剪辑稀疏），
-    // 60 适合短视频/快剪（平均镜头 <3 秒）。实测 SHOT 27 段：60 比 80 召回 +10 个点、
-    // 刀数 +13%；BBC 11 集反过来，60 比 80 掉 3.2 个点。没有一个常数能两头讨好，
-    // 所以交给调用方（模型/用户）按素材类型选，见 tool-spec 里的说明。
+    // Cut-point decision floor (0–255 scale). null = per-basis default (mc: 80 / abs: 12).
+    // **This is the entry point for "how should this footage be cut"**: 80 suits documentaries/film (long shots, sparse editing),
+    // 60 suits short-form/rapid-cut content (average shot <3 s). Measured on SHOT 27: 60 vs 80 gives recall +10 points,
+    // cut count +13%; the BBC episode goes the other way, 60 vs 80 loses 3.2 points. No single constant satisfies both,
+    // so the choice is delegated to the caller (model/user) based on footage type; see tool-spec notes.
     cutFloor = null,
     /**
-     * 取帧算法（设置页上那个下拉）：`lnn`（默认，CfC 切点模型）/ `hsv`（像素差分）/
-     * `shadow`（并排跑模型但**只写日志**，边界仍来自 hsv）。
+     * Frame-taking algorithm (that dropdown on the settings page): `lnn` (default, CfC cut-point model) / `hsv` (pixel differencing) /
+     * `shadow` (runs the model side by side but **only logs**; boundaries still come from hsv).
      *
-     * 默认值是 `lnn`（`shadow.js:DEFAULT_SCENE_DETECTOR`）—— 2026-11-22 由用户拍板改的，
-     * 代价是淡入/黑场开头那一段会退化，所以 `hsv` 必须一直能一键退回。
-     * 模型出的点带兜底闸：跑挂、0 刀、或刀数不到 hsv 的 40%（域不对）就退回 hsv，
-     * 并在清单里写明 `requested/applied/note`。见 `shadow.js` 的 `liquidDecision`。
+     * The default is `lnn` (`shadow.js:DEFAULT_SCENE_DETECTOR`) — changed by user decision on 2026-11-22.
+     * The cost is a degraded fade-in/black-opening segment, so `hsv` must remain a one-click fallback.
+     * Model points carry a safety gate: if the run fails, yields 0 cuts, or fewer than 40% of hsv's cuts (wrong domain), fall back to hsv
+     * and record `requested/applied/note` in the manifest. See `liquidDecision` in `shadow.js`.
      */
     sceneDetector = DEFAULT_SCENE_DETECTOR,
     /**
-     * 配置层读到的提示（`readSceneConfig().note`）。
+     * Note read from the config layer (`readSceneConfig().note`).
      *
-     * 典型场景：`~/.dsh/video.json` 里写了 `"sceneDetector": "canny"` —— `readSceneConfig`
-     * 认不出这个名字，**按默认算法跑**并生成一句说明；以前 board 只传了归一后的 `mode`，
-     * 这句说明被丢掉，用户看到的就是"写错了算法名，什么都不发生"。
+     * Typical case: `~/.dsh/video.json` contains `"sceneDetector": "canny"` — `readSceneConfig`
+     * doesn't recognize that name, so it **runs the default algorithm** and generates a note; previously board only passed
+     * the normalized `mode`, dropping that note, so all the user saw was "misspelled algorithm name and nothing happened".
      */
     sceneNote: configSceneNote = null,
-    /** 模型路径。空 = 用**内置模型**（`shadow.js:BUNDLED_MODEL`）；填了才覆盖。 */
+    /** Model path. Empty = use the **bundled model** (`shadow.js:BUNDLED_MODEL`); only overrides when set. */
     liquidModel = null,
-    /** shadow 的降采样步长。>1 只能看分歧率（`s_adj` 会抬高、`theta` 不成立）。 */
+    /** shadow's downsampling stride. >1 only supports divergence rate (`s_adj` gets raised, `theta` doesn't hold). */
     shadowStride = 1,
-    /** shadow 日志路径。空 = `cacheDir()/shadow-cuts.jsonl`。 */
+    /** shadow log path. Empty = `cacheDir()/shadow-cuts.jsonl`. */
     shadowLog = null,
     /**
-     * 模型那一遍的帧从哪来。
-     *   `tap`（默认）  扫描时顺便喂给模型，**模型不再单独解码**（实测整条链路 6777ms → ≈2000ms / 60s）
-     *   `decode`       老行为：模型自己再解一遍。想单独回滚这一条时用。
+     * Where the model pass gets its frames.
+     *   `tap` (default)  Feeds the model during scanning; **the model no longer decodes separately** (measured: whole chain 6777ms → ≈2000ms / 60s)
+     *   `decode`         Legacy behavior: the model decodes again on its own. Use to roll back just this item.
      */
     shadowFrames = 'tap',
-    // 取帧并发数：每路 ffmpeg 只解一帧，互不依赖。实测 154 帧（16 核 i9-12900HX）：
-    // 4 路 9.65s / 8 路 6.58s / 12 路 5.68s / 16 路 5.56s / 24 路 6.44s（过了 16 就抢不到核）。
-    // 取 0.75×核数：16 核 → 12，比 8 快 14%，又不像 24 那样把机械盘和内存带宽打满。
+    // Frame extraction concurrency: each ffmpeg decodes one frame, fully independent. Measured on 154 frames (16-core i9-12900HX):
+    // 4 lanes 9.65s / 8 lanes 6.58s / 12 lanes 5.68s / 16 lanes 5.56s / 24 lanes 6.44s (beyond 16 the cores are contended).
+    // Take 0.75× core count: 16 cores → 12, 14% faster than 8, without 24's thrashing of disk and memory bandwidth.
     frameConcurrency = Math.min(12, Math.max(2, Math.floor(cpus().length * 0.75))),
     strategy: strategyRaw = DEFAULT_STRATEGY,
-    // 只预演：扫描 + 排布，**不取帧、不出图、不转写**。用来在花第一张图之前
-    // 告诉调用方"这段有多少刀、每个档位要几张图"。同一次扫描有缓存，所以第二次调用很便宜。
+    // Dry run only: scan + packing, **no frame extraction, no images, no transcript**. Lets the caller see
+    // "how many cuts this segment has and how many images each tier needs" before spending the first image. The scan is cached,
+    // so a second call is cheap.
     planOnly = false,
-    // **0 = 不封顶**。帧数由切点决定：一部长片几千刀就几千帧，用户自己承担解码时间。
+    // **0 = no cap**. Frame count follows cut points: a feature film with thousands of cuts gets thousands of frames; the user accepts the decode time.
     maxFrames = 0,
-    // 张数上限：zoom / 陪看要**一张图**，概览默认也不封顶（帧多自然张多）。
+    // Sheet cap: zoom / watch-along need **a single image**; overview defaults to no cap either (many frames naturally make many sheets).
     maxSheets = 0,
-    // 至少取几帧：zoom / 陪看这种"窗口短 + 可能一个长镜头"的场景，光有切点会只出 1 帧。
-    // 不够就把最长的段等分切开（补足到 minFrames），保证"看这一段"至少有几张。
+    // Minimum frames to take: for zoom / watch-along ("short window + possibly one long shot") cut points alone would yield only 1 frame.
+    // If fewer, split the longest segment into equal parts (topping up to minFrames) so "watch this part" always has a few images.
     minFrames = 0,
-    // 'auto' = 所有帧统一取 ceil(sqrt(帧数)) 档（zoom 用：n 帧正好铺成 sqrt(n)×sqrt(n) 的一张图）
+    // 'auto' = give all frames the ceil(sqrt(frameCount)) tier (zoom uses this: n frames fill exactly one sqrt(n)×sqrt(n) image)
     uniformTier = null,
-    // 档位映射表：`{1:3, 5:4, 6:4}` —— 接在策略之后，调用方说啥就是啥（没写的档位原样保留）
+    // Tier remap table: `{1:3, 5:4, 6:4}` — applied after strategy; whatever the caller says goes (unlisted tiers are kept as-is)
     tierMap = null,
-    // 七道阈值取哪一套：`docx`（默认）/ `perceptual`（按人眼瞬时记忆定标）。
-    // 见 tiers.js 的 PERCEPTUAL_THRESHOLDS —— 同一批帧换这套表会排成更少、更小的格子。
+    // Which of the seven-threshold sets to use: `docx` (default) / `perceptual` (calibrated on human instantaneous visual memory).
+    // See PERCEPTUAL_THRESHOLDS in tiers.js — the same frames under this table pack into fewer, smaller cells.
     tierCurve = null,
     /**
-     * 帧率归一化（`~/.dsh/video.json` 的 `storyboard.timeNormalize`，默认开）。
+     * Frame-rate normalization (`storyboard.timeNormalize` in `~/.dsh/video.json`, on by default).
      *
-     * 关掉 = 老口径：窗宽恒 100 帧，于是 60fps 素材的窗只覆盖 1.67 秒、
-     * 算出的密度只有 30fps 的一半，档位整体偏低 2 档（格子面积差 4 倍）。
-     * 详见 `tiers.js` 头注释里的对照表。
+     * Off = legacy basis: window width fixed at 100 frames, so a 60fps source's window covers only 1.67 s,
+     * computed density is half of 30fps's, and tiers land 2 levels low overall (cell area differs 4x).
+     * See the comparison table in the `tiers.js` header comment.
      */
     timeNormalize = true,
-    // 积分取帧（假切点）：真切点之间按"画面变化率的时间积分"补采样点，累够就触发、触发即清零。
+    // Integral frame picking (pseudo-cut points): between real cut points, insert sampling points by the "time integral of visual change rate"; trigger on accumulation, reset to zero at each trigger.
     integral = true,
     integralSeconds = 6,
     pick = 'mid',
@@ -270,19 +272,22 @@ export async function runStoryboard(opts) {
     hotwords,
     ocr = false,
     asrKey,
-    // 工具层探测到宿主 speechToText 时传入的适配器；CLI / 无桌面宿主不传，行为不变。
+    // ASR adapter passed in when the tool layer detects a host speechToText; CLI / headless hosts don't pass it, behavior unchanged.
     hostAsr = null,
     asrIdleMs = null,
     cache = true,
     textOnly = false,
     precomputed = null,
-    // 出图几何：像素预算 / 画布边长上限。两个都由 board.js 收口后传进来。
-    // 这里的 640k 只服务"绕过 board 直接调 runStoryboard"的人；board / zoom / 陪看都会显式传。
+    // Image geometry: pixel budget / canvas side cap. Both are finalized in board.js and passed in.
+    // The 640k here only serves callers bypassing board to call runStoryboard directly;
+    // board / zoom / watch-along always pass explicit values.
     budget = 640_000,
-    // 预算被地板抬过时，调用方给的原值（只用来在清单里说明，不参与计算）
+    // When the floor raised the budget, the caller's original value (manifest bookkeeping only,
+    // not used in calculations)
     budgetFloorRaisedFrom = null,
     maxCanvasSide = 800,
-    // 只传 from 时自动推下一段：segment 秒。0 = 看到片尾（短片默认）。
+    // With only `from` given, the next segment is inferred automatically: segment seconds.
+    // 0 = run to the end of the video (default for short clips).
     segment = 0,
     encode = true,
     ffmpegPath = DEFAULT_FFMPEG,
@@ -292,22 +297,25 @@ export async function runStoryboard(opts) {
   if (!inputRaw) throw new Error('input is required');
   if (!PICK_MODES.includes(pick)) throw new RangeError(`pick must be one of ${PICK_MODES.join('/')}`);
   if (!BURN_MODES.includes(burn)) throw new RangeError(`burn must be one of ${BURN_MODES.join('/')}`);
-  // 旧名（quality / balanced / saver / frugal / thrifty / ultra）在这里换成新名，不报错
+  // Old names (quality / balanced / saver / frugal / thrifty / ultra) are remapped here, without error
   const resolvedStrategy = resolveStrategy(strategyRaw);
-  // `auto` 不是一种尺寸策略，而是一个决策器：先按"紧凑"把帧和档位算出来，
-  // 再用 pickAutoStrategy 在 compact/standard/full 里挑一个（见下面的 auto 段）。
+  // `auto` is not a size strategy but a decision maker: first compute frames and tiers as "compact",
+  // then pickAutoStrategy chooses among compact/standard/full (see the auto section below).
   const autoStrategy = resolvedStrategy === AUTO_STRATEGY;
   const strategy = autoStrategy ? DEFAULT_STRATEGY : resolvedStrategy;
   if (!STRATEGIES[strategy]) {
     throw new RangeError(`strategy must be one of ${[AUTO_STRATEGY, ...Object.keys(STRATEGIES)].join(' / ')}`
       + ` (old names quality/balanced/saver/frugal/thrifty/ultra still accepted)`);
   }
-  // 扫描期最小间隔：调用方显式给了就用它，否则用策略自带的（只有"恭喜发财档"带 0.35）
+  // Minimum scan gap: the caller's explicit value wins, else the strategy default
+  // (only thrifty, the luck tier, ships 0.35)
   const capGap = Number(scanGap) > 0
     ? Number(scanGap)
     : (STRATEGIES[strategy]?.defaultScanGap ?? 0);
-  // **0 = 不限**（用户明确要求长片不封顶）。正数才当上限；NaN 也当不限。
-  // 别写成 `|| 96` —— 那会把"没限制"变成"96 帧"，正是上一版被吐槽的地方。
+  // 0 = unlimited (an explicit user choice for long videos). Only positive numbers act as a cap;
+  // NaN also means unlimited.
+  // Do not write `|| 96` — it would turn "no limit" into "96 frames", the exact complaint about
+  // the previous release.
   const capFrames = Number.isFinite(Number(maxFrames)) && Number(maxFrames) > 0
     ? Math.min(10_000, Math.round(Number(maxFrames)))
     : Infinity;
@@ -318,7 +326,8 @@ export async function runStoryboard(opts) {
   const resolved = await resolveInput(inputRaw, { ...(fetchOptions ?? {}), ffmpegPath });
   const input = resolved.path;
   const sourceInfo = resolved.source;
-  // zoom 用高清直链取帧；失败要能回落到本地低清，所以这里只记"首选源"，不替换 input
+  // zoom grabs frames from the hi-res URL; it must be able to fall back to local low-res, so record
+  // "preferred source" only — never replace input
   const remoteFrame = frameSource?.uri
     ? { uri: frameSource.uri, http: { userAgent: frameSource.userAgent, referer: frameSource.referer } }
     : null;
@@ -341,28 +350,30 @@ export async function runStoryboard(opts) {
   const winDur = Math.max(0.2, winEnd - winStart);
 
   /**
-   * **画面里真正有内容的那块矩形**（去掉黑边）。竖屏素材塞进横屏容器时，
-   * 四成的付费像素是黑的 —— 检测到就裁掉，画布比例也跟着内容走。
+   * The rectangle of the frame that actually holds content (letterbox removed). When portrait
+   * footage sits inside a landscape container, forty percent of the paid pixels are black —
+   * detect it, crop it, and let canvas aspect follow the content.
    *
-   * 三条边界：
-   *   - 远程 URL 不探（ffmpeg 抓 URL 要带 UA/Referer，这里没有那套上下文）；
-   *   - 失败一律当"没有黑边"，宁可留着也不瞎裁；
-   *   - 只认"四边都在"的框：`detectContentBox` 内部已经做过理智检查。
+   * Three boundaries:
+   *   - remote URLs are not probed (ffmpeg URL grabs need UA/Referer context we don't have here);
+   *   - any failure counts as "no letterbox" — better to keep it than crop blindly;
+   *   - only fully-bounded boxes count: `detectContentBox` sanity-checks that internally.
    */
   const contentBox = /^https?:/i.test(String(input)) ? null : await detectContentBox({
     input, width: info.width, height: info.height, duration: info.duration, ffmpegPath,
   }).catch(() => null);
   const padX = contentBox ? Math.max(0, (info.width - contentBox.w) / info.width) : 0;
   const padY = contentBox ? Math.max(0, (info.height - contentBox.h) / info.height) : 0;
-  // 画布比例跟着**内容**走；没黑边时就是原来的 info.aspect
+  // Canvas aspect follows the content; without letterboxing it is simply info.aspect
   const viewAspect = contentBox ? contentBox.w / contentBox.h : info.aspect;
 
   /**
-   * 高清取帧的裁剪策略 —— 只在高清直链存在时才有意义。
+   * Crop policy for hi-res frame grabs — meaningful only when a hi-res direct URL exists.
    *
-   * 扫描副本的 contentBox 是**扫描坐标系**里的像素；高清流是另一条流，尺寸常常差 2–3 倍。
-   * 直接把它拼进高清滤镜 = 只取左上角一块再放大（本次修的 bug）。
-   * 没有显著黑边时不存在这个框，直接用 cover，零额外探测。
+   * The scan's contentBox lives in the SCAN coordinate system; the hi-res stream is a different
+   * stream whose size often differs by 2-3x. Splicing it straight into the hi-res filter = grabbing
+   * just the top-left region and scaling up (the bug fixed in this change).
+   * With no significant letterbox there is no box at all: plain cover, zero extra probing.
    */
   const { remoteCrop, remoteFit } = await prepareRemoteCrop({
     remoteFrame,
@@ -384,11 +395,13 @@ export async function runStoryboard(opts) {
   let _t = Date.now();
   const mark = (name) => { timing[name] = ((Date.now() - _t) / 1000); _t = Date.now(); };
 
-  // ---- 音频测量（零模型：响度 + 静音）。只为了图上的那根条带，不再参与排布。
+  // ---- Audio measurement (no model: loudness + silence). Exists only for the strip on the image;
+  // no longer participates in layout.
   //
-  // **串行放在扫描前面**（试过并行，更慢）：两条 ffmpeg 一起跑时会和扫描的 cuda 解码
-  // 抢 IO 和 CPU —— 实测并行让 scan 从 2.2s 涨到 3.7s，而 audio 自己只有 0.9s，
-  // 净亏 0.6s。0.9s 已经压到地板（两条 ffmpeg 的启动各 240ms），没必要再动。
+  // Runs serially BEFORE the scan (parallel was tried and is slower): two ffmpeg processes fight
+  // the scan's cuda decode for IO and CPU — measured, parallel pushed scan from 2.2s to 3.7s while
+  // audio alone is only 0.9s, a net loss of 0.6s. 0.9s is already the floor (each ffmpeg startup
+  // costs ~240ms); no point optimizing further.
   const needAudio = info.hasAudio && !textOnly && !planOnly && audioStrip !== false;
   const audio = needAudio
     ? await analyzeAudio({ input, ffmpegPath, start: winStart, end: winStart + winDur })
@@ -397,8 +410,10 @@ export async function runStoryboard(opts) {
   const silences = audio?.silences ?? [];
   mark('audio');
 
-  // 转写在**扫描的同时**跑：它只依赖音频静音位置，不依赖切点。
-  // planOnly 是"先告诉我多少刀"的预演：它连台词都不需要，转写直接关掉（否则要等一整轮 ASR）。
+  // Transcription runs concurrently with the scan: it depends only on audio-silence positions,
+  // not cut points.
+  // planOnly is the "just tell me how many cuts" dry run: it doesn't even need dialogue, so
+  // transcription is switched off outright (otherwise a full ASR round would block it).
   const transcriptP = resolveTranscript({
     input, info, sourceInfo, fetchOptions, transcript: planOnly ? 'off' : transcript, transcriptFile,
     winStart, winDur, silences, ffmpegPath, hotwords, asrKey, asrMaxChunk, cache, hostAsr,
@@ -409,11 +424,12 @@ export async function runStoryboard(opts) {
     return { transcriptInfo: r.transcriptInfo, textInSilence: r.textInSilence };
   });
 
-  // 扫描结果按 (文件, 窗口, 阈值策略) 缓存：storyboard 之后的 zoom 能直接复用
+  // Scan results are cached by (file, window, threshold policy): zoom after a storyboard run reuses them directly
   const key = cache ? await cacheKey({
     input, start: winStart, end: winStart + winDur, threshold, minGap: capGap,
-    // **门槛必须进键**：它直接决定 cuts。漏了就会出现"改了参数却拿到上一次结果的缓存" ——
-    // minGap 踩过一模一样的坑（见 cacheKey 的注释）。
+    // The cut floor must be part of the key: it directly determines cuts. Leaving it out means
+    // "changed a parameter, got the previous run's cache" — minGap hit this exact pit
+    // (see the cacheKey comment).
     cutFloor,
   }) : null;
   let scanMeans = null;
@@ -421,26 +437,31 @@ export async function runStoryboard(opts) {
   let printFps = 0;
   let hwaccelUsed = null;
   /**
-   * 取帧算法的三档，**在扫描之前就要算出来**（帧出口要不要开取决于它）。
+   * The three scene-detector modes, resolved BEFORE the scan (whether the frame tap opens
+   * depends on it).
    *
-   * 取值：`lnn`（默认）/ `hsv` / `shadow`（只记日志）。
-   * `lnn` 与 `liquid` 都认，规范化（含"空值走默认"）收在 `shadow.js:normalizeSceneDetector` 一处 ——
-   * 以前这里是手写的 `wantedScene === 'liquid'` 判断，加别名时漏改就会"选了 lnn 却还是 hsv"。
+   * Values: `lnn` (default) / `hsv` / `shadow` (log-only).
+   * Both `lnn` and `liquid` are accepted; normalization (including "empty value -> default") lives
+   * in one place, `shadow.js:normalizeSceneDetector` — a hand-rolled `wantedScene === 'liquid'`
+   * check used to live here, and adding an alias without updating it meant "asked for lnn,
+   * still ran hsv".
    */
   const wantedScene = String(sceneDetector ?? '').trim().toLowerCase();
   const sceneMode = normalizeSceneDetector(wantedScene);
   /**
-   * 帧出口：扫描那一遍顺便把帧喂给模型，模型就不必再解一次码（见 `shadow.openFrameTap`）。
+   * Frame tap: the scan pass also feeds frames to the model so it needn't decode again
+   * (see `shadow.openFrameTap`).
    *
-   * **必须在扫描之前打开**。只在三种情况之外打开：`hsv`（默认，一行不加）、
-   * 预演/纯文本（那两条路本来不跑模型）、以及显式 `shadowFrames: 'decode'`（回滚用）。
+   * Must be opened BEFORE the scan. Open in every case except three: `hsv` (default, zero
+   * overhead), plan-only / text-only (those paths never run the model), and an explicit
+   * `shadowFrames: 'decode'` (rollback switch).
    *
-   * 模型加载失败时 `tap.md` 为 null、`onFrame` 为 null —— 扫描照常跑，
-   * 后面的 `shadowPass` 会自己再加载一次并记一条 `ok:false`。
+   * On model load failure `tap.md` and `onFrame` are null — the scan proceeds as usual,
+   * and the later `shadowPass` loads it once more itself, recording `ok:false`.
    */
   let frameTap = null;
-  // `precomputed` 时没有扫描、也就没有帧可喂；模型压根不会跑（见下面"接管"那段的 note），
-  // 所以连模型都别加载 —— 白读 210 KB。
+  // With `precomputed` there is no scan and hence no frames to feed; the model never runs
+  // (see the takeover note below), so don't even load it — a wasted 210KB read.
   if (sceneMode !== 'hsv' && !planOnly && !textOnly && !precomputed && shadowFrames !== 'decode') {
     frameTap = await openFrameTap({
       modelPath: liquidModel,
@@ -459,18 +480,20 @@ export async function runStoryboard(opts) {
       ...(Array.isArray(precomputed.prints) ? { printsRaw: precomputed.prints } : {}),
     }
     : await withCache(key, async () => {
-      // 硬件解码只服务"整片顺序解码"这一件事（见 hwaccel.js）。放在缓存回调里：
-      // 命中缓存时一行解码都不做，探测本身就是白花的 300ms。
+      // Hardware decoding serves exactly one thing: whole-stream sequential decode (see hwaccel.js).
+      // It sits inside the cache callback: on a cache hit zero decoding happens — probing alone
+      // would be 300ms wasted.
       const hwaccel = await resolveHwaccel({ ffmpegPath, input });
       hwaccelUsed = hwaccel;
       const s = await scanShots({
         input, fps: info.fps, threshold, start: winStart, end: winStart + winDur,
         minGap: capGap, ffmpegPath, hwaccel, onProgress,
-        // 只在真的开了模型时才挂帧出口；`hsv` 模式下它是 null，扫描里连一次判断都不多做
+        // Attach the frame tap only when the model is actually on; under `hsv` it is null, so the scan
+        // gains not a single extra branch
         ...(frameTap?.onFrame ? { onFrame: frameTap.onFrame } : {}),
-        // 运动补偿口径（见 scan.js 头注释与 docs/REFERENCES.md）：
-        // 短视频 69.8→74.4、纪录片 86.1→89.4；代价是每帧打分 0.04→0.155 ms（整段扫描 +5%）。
-        // 想回到旧口径：runStoryboard({ scanMode: 'abs' })。
+        // Motion-compensated scoring (see scan.js header and docs/REFERENCES.md):
+        // short-form 69.8->74.4, documentary 86.1->89.4; per-frame scoring cost 0.04->0.155ms
+        // (+5% over the whole scan). To restore the old baseline: runStoryboard({ scanMode: 'abs' }).
         scoreMode: scanMode,
         ...(Number.isFinite(Number(cutFloor)) && Number(cutFloor) > 0
           ? { minCutScore: Number(cutFloor) }
@@ -499,9 +522,9 @@ export async function runStoryboard(opts) {
   if (isOwned()) keepAlive();
   let cuts = scan.cuts;
 
-  // ================================================================ 切点链路
-  // 五个阶段的编排全部收口在 cuts.js（那边有顺序表和不许乱插的说明）。
-  // 这里只负责把上下文喂进去 —— 别在本函数里再加"改 cuts 的步骤"。
+  // ================================================================ Cut-point chain
+  // All five stages are orchestrated in cuts.js (it holds the order table and the "no inserting
+  // steps" rule). This file only feeds context in — do not add more "modify cuts" steps here.
   const cutChain = resolveCuts({
     scan, scanMode, capGap, strategy, refineBursts, textOnly, precomputed,
     fps: info.fps, winStart, winDur,
@@ -512,55 +535,61 @@ export async function runStoryboard(opts) {
   const trace = cutChain.trace;
   if (hwaccelUsed) trace.unshift(`hwaccel:${hwaccelUsed}`);
 
-  /* ================================================================ 场景检测器
-   * 三档（`~/.dsh/video.json` 的 `sceneDetector`）：
+  /* ================================================================ Scene detector
+   * Three modes (`sceneDetector` in `~/.dsh/video.json`):
    *
-   *   hsv     现有行为，一行不变（默认）
-   *   shadow  CfC 的 `cut` 头和 hsv 并排跑，**只写一行 JSONL**，`cuts` 一个都不改
-   *   liquid  边界改用模型出；**带兜底闸**（`liquidDecision`）—— 模型跑挂、0 刀、
-   *           或刀数不到 hsv 的 40% 就退回 hsv，并写明原因
+   *   hsv     existing behavior, unchanged (default)
+   *   shadow  CfC's `cut` head runs alongside hsv, writing one JSONL line only; `cuts` untouched
+   *   liquid  boundaries come from the model, with a fallback gate (`liquidDecision`) —
+   *           on model failure, 0 cuts, or fewer than 40% of hsv's count, revert to hsv with a reason
    *
-   * 两个模式共用同一次模型推理（`shadowPass`），所以 liquid 也照样留日志：
-   * "这次为什么切/没切" 必须能事后对上，否则 `liquid` 就是个黑盒。
+   * Both modes share one model inference (`shadowPass`), so liquid keeps the same logging:
+   * "why cuts were / weren't made this run" must be traceable afterward, or liquid is a black box.
    *
-   * 位置在 `resolveCuts` 之后：要比的是**最终下发给排布的那批切点**，不是粗扫结果 ——
-   * 细扫/极静补刀会明显改变刀数与位置，拿粗扫比会低估分歧。
-   * `shadowPass` 永不 throw（自己写 `ok:false`），所以这里不需要 try。
+   * Runs after `resolveCuts`: the comparison targets the cuts actually handed to layout, not the
+   * coarse scan — refinement / near-silent patch cuts visibly change cut count and positions, so
+   * comparing against the coarse scan underestimates divergence.
+   * `shadowPass` never throws (it records `ok:false` itself), so no try is needed here.
    *
-   * `wantedScene` / `sceneMode` 在上面（帧出口之前）就算好了，这里不再重算。
+   * `wantedScene` / `sceneMode` are computed above (before the frame tap); no recomputation here.
    */
   let sceneApplied = 'hsv';
   /**
-   * 清单里的"为什么最后是这个算法"。三个来源，按优先级：
-   *   ① 配置里写了认不出的名字（`readSceneConfig` 已经生成了说明，board 透传过来）；
-   *   ② 调用方直接传了认不出的 `sceneDetector`（绕过 board 时才会走到）；
-   *   ③ 后面模型接管/降级时各自追加（`sceneNote = sceneNote ?? ...`）。
+   * The manifest's "why this algorithm ended up in charge". Three sources, by priority:
+   *   1. an unrecognized name in config (`readSceneConfig` already wrote the note; board passes
+   *      it through);
+   *   2. an unrecognized `sceneDetector` passed straight by the caller (only reachable when
+   *      bypassing board);
+   *   3. appended later on model takeover / downgrade (`sceneNote = sceneNote ?? ...`).
    *
-   * 以前 ② 的条件写的是 `sceneMode === 'hsv'`，而默认算法已经改成 lnn —— 那条分支**永远
-   * 不成立**，等于"写错名字"在所有入口都是静默的。句子的主语也改成实际生效的算法。
+   * Case 2 used to test `sceneMode === 'hsv'`, but the default algorithm had become lnn — that
+   * branch never fired, so a misspelled name was silent at every entry point. The sentence's
+   * subject now names the algorithm actually in effect.
    */
   let sceneNote = configSceneNote
     ?? (wantedScene && !SCENE_DETECTORS.includes(wantedScene)
-      ? `sceneDetector 不认识：${wantedScene}；这次按 ${sceneAlgorithmLabel(sceneMode)} 跑`
+      ? `Unrecognized sceneDetector: ${wantedScene}; running as ${sceneAlgorithmLabel(sceneMode)} this time`
       : null);
   let shadowInfo = null;
   let scenePred = null;
   if (sceneMode !== 'hsv') {
     if (precomputed) {
       /**
-       * `precomputed` 的契约是"切点由调用方给定，`resolveCuts` 原样返回、一个阶段都不跑"
-       * （见 `cuts.js:resolveCuts` 的注释）。而模型接管发生在它**之后** ——
-       * 不管的话，注入的 2 刀会被换成模型的十几刀，那条契约就名存实亡了。
+       * The `precomputed` contract is "cuts come from the caller; `resolveCuts` returns them as-is
+       * and runs no stage" (see the comment at `cuts.js:resolveCuts`). Model takeover happens
+       * AFTER that — unchecked, the 2 injected cuts would be swapped for the model's dozen,
+       * hollowing out the contract.
        *
-       * 实测过这个坑：默认改成 lnn 之后，`precomputed` 的 2 刀直接变成 12 刀。
-       * 所以这里干脆不跑模型：帧复用拿不到帧（没扫描），单为记录再解一遍码不值。
+       * This pit was hit in practice: once lnn became default, `precomputed`'s 2 cuts turned
+       * straight into 12. So skip the model entirely: frame reuse has nothing to reuse (no scan),
+       * and decoding again just for a log entry isn't worth it.
        */
       shadowInfo = { ok: false, skipped: 'precomputed' };
-      sceneNote = sceneNote ?? '切点由 precomputed 给定，不跑模型接管';
+      sceneNote = sceneNote ?? 'cuts provided by precomputed; model takeover skipped';
     } else if (planOnly || textOnly) {
-      // 不跑也不写日志：这两条路径没有"处理完一段素材"这回事
+      // No model and no log: these two paths have no "finished processing a clip" moment
       shadowInfo = { ok: false, skipped: planOnly ? 'plan-only' : 'text-only' };
-      sceneNote = sceneNote ?? `预演/纯文本模式不跑模型（${shadowInfo.skipped}），这次按 hsv 跑`;
+      sceneNote = sceneNote ?? `plan-only/text-only mode skips the model (${shadowInfo.skipped}); hsv used for this run`;
     } else {
       const logPath = shadowLog || shadowLogPath();
       shadowInfo = await shadowPass({
@@ -570,7 +599,7 @@ export async function runStoryboard(opts) {
         modelPath: liquidModel, stride: shadowStride,
         logPath, ffmpegPath,
         tap: frameTap,
-        // 只在"自己解码"那条路上用到；与扫描同一档，避免缓存命中前后拿到两套像素
+        // Used only on the self-decode path; same tier as the scan so cache hits and misses don't yield two pixel sets
         hwaccel: hwaccelUsed,
       });
       scenePred = shadowInfo.pred ?? null;
@@ -588,17 +617,20 @@ export async function runStoryboard(opts) {
           sceneNote = verdict.reason;
           trace.push('scene:liquid-reject');
         } else if (!scenePred) {
-          sceneNote = '模型出点了但没带回切点，退回 hsv';
+          sceneNote = 'model produced points but no cuts; falling back to hsv';
         } else {
           /**
-           * 接管：用模型的点替换 `cuts`，然后**只补"把刀装进一屏"这一步**（`capToOneSheet`）
-           * 与类型标签。
+           * Takeover: replace `cuts` with the model's points, then apply only "cap cuts into one
+           * sheet" (`capToOneSheet`) plus the type tags.
            *
-           * 为什么不走整条 `resolveCuts`：那条链路里的极静补刀/爆点细扫都是**hsv 的补丁**
-           * （拿 `scan.stats` 重新推切点），跑一遍等于把模型换掉的结果又改回 hsv 的。
-           * 而"装一屏"是排布问题、跟谁找的刀无关，必须留着，否则 thrifty 档会开一堆图。
+           * Why not run the whole `resolveCuts`: that chain's near-silent patch cuts / burst
+           * refinement are hsv patches (they re-derive cut points from `scan.stats`), so rerunning
+           * it would drag the model's result back toward hsv. "Fit in one sheet" is a layout
+           * concern, independent of who found the cuts — keep it, or thrifty would blow up into
+           * many sheets.
            *
-           * 时间轴：`pred` 是**窗口相对**的，管线里一律用绝对时间，所以加回 `winStart`。
+           * Timeline: `pred` is window-relative while the pipeline speaks in absolute time, so add
+           * `winStart` back.
            */
           const absModel = scenePred.map((p) => ({
             t: +(p.t + winStart).toFixed(3),
@@ -606,7 +638,8 @@ export async function runStoryboard(opts) {
           }));
           const capped = capToOneSheet(absModel, { strategy, capGap });
           let next = capped.cuts;
-          // hsv 链路（极静补刀/爆点细扫/合并）的 trace 与现在的切点无关了，只留硬件解码那条
+          // The hsv chain's trace (near-silent patch cuts / burst refinement / merging) no longer matches
+          // the current cuts; keep only the hwaccel entry
           const kept = trace.filter((x) => x.startsWith('hwaccel:'));
           trace.length = 0;
           trace.push(...kept);
@@ -619,14 +652,15 @@ export async function runStoryboard(opts) {
           }
           trace.push(`scene:liquid:${cuts.length}->${next.length}`);
           cuts = next;
-          refinedBursts.length = 0;   // hsv 链路的细扫结果与现在的 cuts 无关了
+          refinedBursts.length = 0;   // the hsv chain's burst-scan results no longer match the current cuts
           sceneApplied = 'liquid';
         }
       }
     }
   }
 
-  // ---- 台词：显式文件 > 字幕轨 > ASR；三者都没有就静默跳过（绝不让分镜失败）
+  // ---- Transcript: explicit file > subtitle track > ASR; with none of them, skip silently
+  // (a storyboard run must never fail over this)
   const transcriptResult = await transcriptP;
   let { transcriptInfo } = transcriptResult;
   const { textInSilence } = transcriptResult;
@@ -649,17 +683,19 @@ export async function runStoryboard(opts) {
     .filter((seg) => seg.to > 0 && seg.from < winDur);
   const transcriptChars = relSegments.reduce((n, seg) => n + String(seg.text ?? '').length, 0);
   /**
-   * 转写 → `locate.js` 的进程内缓存（`video_locate` 全靠它）。
+   * Transcript -> `locate.js`'s in-process cache (`video_locate` depends entirely on it).
    *
-   * 以前这里只有一句 `import { rememberSegments }`，**全文件一次都没调用** —— 于是
-   * `recallSegments()` 永远拿到 null，`video_locate` 在刚跑完分镜之后仍然报
-   * "no transcript available"（#94）。写在这里是因为它是所有出图路径的必经点。
+   * This used to be only `import { rememberSegments }`, never called anywhere in the file — so
+   * `recallSegments()` always got null and `video_locate` still reported "no transcript available"
+   * right after a storyboard run (#94). It lives here because every image-producing path passes
+   * through this point.
    *
-   * 两处口径不能换：
-   *   - key 用 `input`（= `resolveInput()` 的绝对路径），对端是
-   *     `tools/locate.js` 的 `recallSegments(resolved.path)`；
-   *   - 值用 `transcriptInfo.segments`（**绝对时间轴**）。`relSegments` 已经减过
-   *     `winStart`，喂给 locate 会把匹配到的时间整体提前一个窗口。
+   * Two conventions must not change:
+   *   - key is `input` (the absolute path from `resolveInput()`); the counterpart is
+   *     `tools/locate.js`'s `recallSegments(resolved.path)`;
+   *   - value is `transcriptInfo.segments` (**absolute timeline**). `relSegments` has already had
+   *     `winStart` subtracted; feeding it to locate would shift every matched time a full window
+   *     earlier.
    */
   if (transcriptInfo?.segments?.length) rememberSegments(input, transcriptInfo.segments);
   const externalSource = sourceInfo?.url ?? info.path ?? null;
@@ -671,11 +707,12 @@ export async function runStoryboard(opts) {
     { source: externalSource },
   );
 
-  /* ================================================================ 新链路 */
+  /* ================================================================ New pipeline stage */
 
-  // ---- 1) 积分取帧（假切点）：只在**真切点之间**补，真切点自己已经是边界
+  // ---- 1) Integral sampling (pseudo-cuts): added only between real cuts — real cuts are boundaries themselves
   const absCuts = cuts.map((c) => c.t);
-  // 乞丐档不要假切点：那些帧是"画面一直在变"补出来的，省钱的档位不该再为它多取帧
+  // The barest tier skips pseudo-cuts: those frames exist because "the picture keeps changing";
+  // a money-saving tier shouldn't pay to grab more of them
   const wantIntegral = integral && !STRATEGIES[strategy]?.noIntegral;
   const sampleMarks = wantIntegral && scan.stats?.length
     ? integralMarks({
@@ -684,31 +721,35 @@ export async function runStoryboard(opts) {
       cuts: absCuts,
       start: winStart,
       equivSeconds: integralSeconds,
-      fps: info.fps,          // 阈值是绝对值，必须知道"一帧是多长"（见 integralMarks）
+      fps: info.fps,          // thresholds are absolute; the frame duration must be known (see integralMarks)
     })
     : [];
 
-  // ---- 2) 帧 = 镜头（+ 积分采样点切出来的子段），3) 档位，4) 排布
+  // ---- 2) frames = shots (+ sub-segments split at integral sample points), 3) tiers, 4) layout
   //
-  // 三件事必须一起做：**帧数影响档位序列，档位序列决定张数**。所以当调用方要求
-  // "最多几张图"（zoom / 陪看都是一张）时，只能减少帧数再重排 —— 不能事后砍掉尾图，
-  // 那会让最后一格覆盖半分钟却只给一帧。
+  // These three must happen together: the frame count shapes the tier sequence, and the tier
+  // sequence decides the sheet count. So when the caller asks for "at most N images" (zoom and
+  // watch-along both take one), the only lever is fewer frames repacked — trailing sheets cannot
+  // be trimmed afterward, or the last cell would cover half a minute with a single frame.
   const curve = levelCurve({
     duration: winDur, fps: info.fps, cuts: absCuts, thresholds: thresholdsFor(tierCurve),
     timeNormalize,
   });
   const canvas = fitCanvas(viewAspect, { maxSide: maxCanvasSide, budget });
-  // 排布沿用"按行凑满"（fillRows: true）：放开它虽然填充率更高，但**张数会涨**（5 → 7），
-  // 那是舍本逐末 —— 一张图的钱按它自己的像素算（tiers.imageTokens）：多一张就多一份像素地板
-  // 加上填充损失，所以"少开一张"仍然划算，但别再把它当成常数。`fillRows:false` 留给调用方自己选。
+  // Layout keeps "fill by rows" (fillRows: true): relaxing it raises the fill rate but the sheet
+  // count climbs (5 -> 7) — optimizing the wrong thing. A sheet's cost is its own pixels
+  // (tiers.imageTokens): one more sheet adds another pixel floor plus fill loss, so "one fewer
+  // sheet" still wins; just stop treating that as a constant. `fillRows:false` stays available
+  // to callers.
   //
-  // PACK / activeStrategy 是**可变的**：auto 要拿同一批帧把三个候选各排一次再挑，
-  // 所以 build() 读的是当前生效的那一对，而不是闭包里钉死的一个。改完这里必须把
-  // activeStrategy/PACK 还原成最终选中的那个，后面 trimTail / fillGaps 还在用。
+  // PACK / activeStrategy are mutable: auto packs the same frames under each candidate before
+  // choosing, so build() reads the currently active pair rather than one nailed down in a closure.
+  // After changing it here, restore activeStrategy/PACK to the finally chosen pair —
+  // trimTail / fillGaps below still use them.
   const packFor = (name) => ({ binCost: BIN_COST[name] ?? DEFAULT_BIN_COST, fillRows: true });
   let activeStrategy = strategy;
   let PACK = packFor(activeStrategy);
-  // 低于 minFrames 就把最长的段反复二等分（zoom / 陪看用）
+  // Below minFrames, keep bisecting the longest segment (used by zoom / watch-along)
   const ensureMinFrames = (segsIn, min) => {
     let out = segsIn;
     while (out.length < min) {
@@ -718,7 +759,7 @@ export async function runStoryboard(opts) {
         const l = out[i].to - out[i].from;
         if (l > len) { len = l; idx = i; }
       }
-      if (len < 0.25) break;                 // 段已经太短，再切没意义
+      if (len < 0.25) break;                 // segment already too short, splitting further is pointless
       const s0 = out[idx];
       const mid = (s0.from + s0.to) / 2;
       out = [
@@ -732,8 +773,9 @@ export async function runStoryboard(opts) {
   };
 
   /**
-   * 这一版是不是走了"静态长镜头按时间兜底"（issue #87）。由 `build()` 每次重算，
-   * 最终留下的是最后一版（也就是真正被采用的那一版）的值。
+   * Whether this version fell back to time-based splitting of static long shots (issue #87).
+   * Recomputed on every `build()` call; what survives is the last version's value —
+   * i.e. the one actually adopted.
    */
   let timeFloor = null;
 
@@ -743,11 +785,12 @@ export async function runStoryboard(opts) {
     });
     if (Number(minFrames) > 1) sg = ensureMinFrames(sg, Math.min(24, Math.round(Number(minFrames))));
     /**
-     * **切点撑不起密度时按时间兜底**（issue #87）。
+     * Time-based fallback when cuts cannot carry the density (issue #87).
      *
-     * 一段 164 秒的幻灯片讲解只有 1 个切点 → 整片被当成一个镜头、一格 41 秒，
-     * 中间翻过去的页面全看不见，清单还不吭声。这里只在这个窗口"几乎没有切点"时
-     * 按时间切开（每段 ≤ 30 秒，总量封顶 8 帧；调用方给了 maxFrames 就听他的）。
+     * A 164-second slide narration with a single cut => the whole window becomes one shot, one
+     * cell spanning 41s; every page flipped in between is invisible and the manifest says nothing.
+     * Only when this window has "almost no cuts" do we split by time (each segment <= 30s, total
+     * capped at 8 frames; an explicit caller maxFrames wins).
      */
     const floored = needsTimeFloor({ segs: sg, duration: winDur });
     if (floored) {
@@ -755,17 +798,19 @@ export async function runStoryboard(opts) {
         cap: Number.isFinite(capFrames) ? Math.min(capFrames, STATIC_SHOT_MAX_FRAMES) : STATIC_SHOT_MAX_FRAMES,
       });
     }
-    // 清单要说出去：这段的密度不是"算出来的"，是"按时间兜底撑起来的"。
-    // **记在这里而不是回头从 segs 里找 `via:'time'`**：补位会重组段、把标记冲掉。
+    // Say it in the manifest: this window's density was not computed from cuts — it was carried by
+    // time-based fallback. Recorded here rather than re-derived from `via:'time'` in segs later:
+    // gap filling reshuffles segments and washes the markers away.
     timeFloor = floored ? { frames: sg.length, maxSec: STATIC_SHOT_MAX_SEC } : null;
-    // 档位 = 切点密度；假切点段再加 MARK_BOOST 档（那里画面在连续变化，一帧代表不了多久）
+    // Tier = cut density; pseudo-cut segments get an extra MARK_BOOST tier (content changes
+    // continuously there — one frame covers very little time)
     const base = sg.map((s) => levelAt(curve, s.t - winStart));
     const raw = applyMarkBoost(base, sg);
     let tr = applyStrategy(raw, activeStrategy);
     tr = applyTierMap(tr, tierMap);
     if (uniformTier === 'auto') {
-      // zoom 的语义是"一张图里 n 个格子看清楚"，不是"按内容密度分配大小"：
-      // 统一成 ceil(sqrt(n)) 档，刚好铺满 √n×√n 网格。
+      // zoom means "see n cells clearly in one image", not "size by content density":
+      // unify to the ceil(sqrt(n)) tier, exactly filling a sqrt(n) x sqrt(n) grid.
       const k = Math.max(1, Math.min(8, Math.ceil(Math.sqrt(sg.length))));
       tr = sg.map(() => k);
     }
@@ -776,18 +821,21 @@ export async function runStoryboard(opts) {
     const minH = Math.min(...b.plan.cells.map((c) => Math.round(c.h * canvas.height)));
     return { minW, minH, readability: readabilityOf(minW, minH) };
   };
-  /** 这一版的格子还认不认得出"是同一个镜头"（auto 的可读性底线）。 */
+  /** Can this version's smallest cell still be read as "same shot" (auto's readability floor). */
   const readableOf = (b) => {
     const m = minCellOf(b);
     return READABILITY_ORDER.indexOf(m.readability) >= READABILITY_ORDER.indexOf('shot');
   };
-  // 张数对帧数**近似单调**（帧少 → 张少），所以二分找"能装进 cap 的最多帧数"。
-  // 别按比例一步砍：73 帧 5 张要 4 张，一步砍到 34 帧 3 张 —— 白白丢掉一半帧。
+  // Sheet count is nearly monotonic in frame count (fewer frames -> fewer sheets), so binary-search
+  // the largest frame set that fits cap. Never cut proportionally in one step: going from
+  // 73 frames / 5 sheets straight down to 34 frames / 3 throws away half the frames for nothing.
   //
-  // **先压档位，再减帧**：一张图装不下，多数时候不是"帧太多"而是"格子太大"——
-  // 1 档的帧占满整张画布，一张图就只能放它一个。实测一条 191 刀的 5 分钟素材，
-  // 161 帧里有 26 帧是 1 档，不封顶要 59 张；只减帧不减档，压到 1 张时就只剩 **1 帧**，
-  // 等于什么都没看。所以先把全部帧逐档加粗（保留时间覆盖），实在压不进去才动帧数。
+  // Squeeze tiers first, then frames: an overfull sheet is usually not "too many frames" but
+  // "cells too large" — a tier-1 frame occupies the whole canvas, so one sheet can hold only it.
+  // Measured on a 5-minute clip with 191 cuts: 26 of 161 frames at tier 1, needing 59 sheets
+  // uncapped; dropping frames alone left **a single frame** once squeezed to one sheet —
+  // which shows nothing. So coarsen every frame tier by tier (preserving time coverage) and touch
+  // the frame count only as a last resort.
   const squeezeTiers = (b, cap) => {
     if (!(Number.isFinite(cap) && cap > 0)) return b;
     if (b.plan.bins <= cap) return b;
@@ -796,13 +844,13 @@ export async function runStoryboard(opts) {
       const p = solve(tr, PACK);
       if (p.bins <= cap) return { ...b, tiers: tr, plan: p };
     }
-    return null;                                  // 全压到 1/8 还装不下 → 交给减帧
+    return null;                                  // even 1/8 doesn't fit -> hand over to frame reduction
   };
   const buildWithin = (strat, cap) => {
     activeStrategy = strat;
     PACK = packFor(strat);
     const b0 = build(capFrames);
-    // 不封顶 / 本来就装得下：原样返回（这条路径必须逐像素与 0.6.0 相同）
+    // Uncapped / already fits: return as-is (this path must stay pixel-identical to 0.6.0)
     if (!(Number.isFinite(cap) && cap > 0 && b0.plan.bins > cap)) return b0;
     const squeezed = squeezeTiers(b0, cap);
     if (squeezed) return squeezed;
@@ -812,7 +860,7 @@ export async function runStoryboard(opts) {
     while (lo <= hi) {
       const mid = Math.floor((lo + hi) / 2);
       const c = build(mid);
-      const f = squeezeTiers(c, cap);             // 减完还要再压一遍档位
+      const f = squeezeTiers(c, cap);             // after frame reduction, squeeze tiers once more
       if (f) {
         if (!best || f.segs.length > best.segs.length) best = f;
         lo = mid + 1;
@@ -823,19 +871,21 @@ export async function runStoryboard(opts) {
     return best ?? b0;
   };
 
-  // ---- 自动选档（strategy:'auto'）
+  // ---- Automatic tier selection (strategy:'auto')
   //
-  // 两条规则叠在一起，对应两件不同的事：
-  //   1. **在预算内挑最省的那档**：同一笔钱里 compact 装得下更多帧，读到的信息最多；
-  //      只有当它的最小格已经认不出东西（< shot）时，才往 standard / full 退（格子变大、帧变少）。
-  //   2. **张数按时长定**（autoSheetCap）：一段 5 分钟的视频就是 1~2 张图，不管是 3 刀还是
-  //      300 刀 —— 这是用户要的"同一时长花同样的钱"。
+  // Two rules stacked, covering two different things:
+  //   1. Pick the cheapest tier within budget: for the same money, compact fits more frames and
+  //      thus carries the most information; only step up to standard / full (bigger cells, fewer
+  //      frames) once compact's smallest cell becomes illegible (< shot).
+  //   2. Sheet count follows duration (autoSheetCap): a 5-minute video is 1-2 sheets whether it has
+  //      3 cuts or 300 — the user-facing "same length, same price".
   //
-  // 2 是**目标，不是铁律**：真压缩到最小格成了色块，就一次翻倍再试（最多三轮），
-  // 宁可多花一张图也不能交出一张"什么都看不出来"的图。
+  // Rule 2 is a goal, not an iron law: if squeezing turns the smallest cell into color blocks,
+  // double the budget and retry (up to three rounds) — an illegible sheet is worse than paying for
+  // one more.
   let autoPlan = null;
-  // 压张数这件事统一放在 fillGaps **之后**（那时才看得到真实的格子尺寸），
-  // 这里先记住选中的档位和"不封顶会是几张"。
+  // Sheet squeezing happens after fillGaps (only then are the real cell sizes visible);
+  // remember the chosen tier and "how many sheets uncapped" here.
   let autoName = null;
   let autoTargetCap = 0;
   let built;
@@ -844,7 +894,7 @@ export async function runStoryboard(opts) {
     autoTargetCap = autoSheetCap(winDur, {
       ...(Number.isFinite(perImage) && perImage > 0 ? { secondsPerImage: perImage } : {}),
     });
-    // 先在"不封顶"下比一次：这是钱不是问题时该给的画面，也是能退回去的那一版
+    // Compare once uncapped first: the image to deliver when cost is no object, and the fallback version
     const natural = AUTO_CANDIDATES.map((name) => {
       const b = buildWithin(name, Infinity);
       return { name, bins: b.plan.bins, frames: b.segs.length, ...minCellOf(b), built: b };
@@ -865,9 +915,10 @@ export async function runStoryboard(opts) {
     built = buildWithin(activeStrategy, capSheets);
   }
 
-  // 尾部瘦身：最后一张只装 1~4 帧、填充率又低于 65% 时，把那几帧的档位加一档重排。
-  // 一张图 ≈233 token（800×450），换最后几帧小一档是划算的（片尾标题 + 演职员表各占半张图，实测很常见）。
-  // 只加档、不减帧：时间覆盖和"不封顶"都不受影响。
+  // Tail slimming: when the last sheet holds only 1-4 frames below 65% fill, bump those frames one
+  // tier and repack. A sheet costs ~233 tokens (800x450); trading the last few frames down a tier
+  // is worth it (end title + credits each eat half a sheet — common in practice).
+  // Tiers only go up, frames never drop: time coverage and the uncapped count are unaffected.
   const trimTail = (b) => {
     const lastBin = b.plan.cells.filter((c) => c.bin === b.plan.bins - 1);
     if (b.plan.bins < 2 || lastBin.length === 0 || lastBin.length > 4) return b;
@@ -883,12 +934,15 @@ export async function runStoryboard(opts) {
   };
   built = trimTail(built);
 
-  // ---- 补位：排布留了洞就**把那段长镜头切开多取一帧**，而不是让画布空着。
+  // ---- Gap filling: when the layout leaves a hole, split that long shot and grab an extra frame
+  // rather than leave the canvas blank.
   //
-  // 洞的成因固定：某张图覆盖的段太少（片尾标题 + 演职员表、一个 20 秒长镜头），
-  // 格子占不满一行。补法不是"塞一张无关的帧"，而是**把最长的那段再切一刀**——
-  // 时间轴仍然连续、清单不会出现两个重叠的时间段，多出来的帧还正好是该看的。
-  // 切点用段起点的哈希取 0.35~0.65 之间的位置（同一部片可复现，但不会所有刀都落在正中）。
+  // Holes have one fixed cause: a sheet covering too few segments (end title + credits, a 20s long
+  // take) cannot fill its row. The fix is not "insert an unrelated frame" but one more cut through
+  // the longest segment — the timeline stays contiguous, no two overlapping spans ever appear in
+  // the manifest, and the extra frame is exactly something worth watching.
+  // The cut point hashes the segment start to a position in 0.35-0.65 (reproducible per video,
+  // yet not every cut lands dead center).
   const hash01 = (v) => {
     const x = Math.sin((Number(v) || 0) * 12.9898) * 43758.5453;
     return x - Math.floor(x);
@@ -900,9 +954,9 @@ export async function runStoryboard(opts) {
       { from: mid, to: seg.to, t: (mid + seg.to) / 2, cut: false, via: seg.via },
     ];
   };
-  // 补位目标：每张图都往 90% 上推。低于它的部分算"欠满"。
+  // Fill target: push every sheet toward 90%; anything below counts as underfill.
   const FILL_TARGET = 0.9;
-  // 每张图的填充率（= 格子面积之和），以及"欠满总量" = Σ max(0, FILL_TARGET - fill)
+  // Per-sheet fill ratio (= sum of cell areas), and total underfill = Σ max(0, FILL_TARGET - fill)
   const binFills = (plan) => {
     const m = new Map();
     for (const c of plan.cells) m.set(c.bin, (m.get(c.bin) ?? 0) + c.w * c.h);
@@ -913,9 +967,9 @@ export async function runStoryboard(opts) {
   const fillGaps = (b, maxFrames = Infinity) => {
     let cur = b;
     const startFrames = b.segs.length;
-    /** 补位也不许越过调用方给的 maxFrames（默认 Infinity 等于不限）。 */
+    /** Gap filling must also respect the caller's maxFrames (default Infinity = unlimited). */
     const fits = (segs) => segs.length <= maxFrames;
-    // **不许因为补位多开图**：多一张就多付一张的钱（≈233 @800×450），补位只该在现有张数里找缝。
+    // Never let gap filling open an extra sheet: each one costs real money (~233 @800x450); fill within the existing count only.
     const binCap = b.plan.bins;
     for (let round = 0; round < 10; round += 1) {
       const fills = binFills(cur.plan);
@@ -923,9 +977,10 @@ export async function runStoryboard(opts) {
       for (const [bin, area] of fills) if (!worst || area < worst.area) worst = { bin, area };
       if (!worst || worst.area >= FILL_TARGET) break;
 
-      // **先试"减帧"**：n 个正方形铺不满时，减到最近的较小平方数反而能 100%，
-      // 而且格子放大一档（6 个 1/3 → 4 个 1/2），画面更清楚。这比"切几刀补到较大平方数"
-      // 省帧、也不会把张数顶开 —— 唯一代价是少看几个瞬间。
+      // Try "drop frames" first: when n squares cannot fill a bin, dropping to the nearest smaller
+      // square fills it 100% and enlarges cells a tier (6 x 1/3 -> 4 x 1/2) for a clearer image.
+      // That beats cutting toward the larger square on frame cost and never pushes the sheet count
+      // up — the only price is a few fewer moments shown.
       {
         const cellsOfBin = cur.plan.cells.filter((c) => c.bin === worst.bin);
         const nb = cellsOfBin.length;
@@ -957,14 +1012,16 @@ export async function runStoryboard(opts) {
           if (p2.bins <= cur.plan.bins && deficitOf(p2) < deficitOf(cur.plan) - 1e-9) {
             cur = { ...cur, segs: segs2, tiers: tiers2, plan: p2 };
             if (cur.segs.length > startFrames * 2) break;
-            continue;                       // 这张补好了，回去看还有没有更空的
+            continue;                       // this sheet is fixed; look for another underfilled one
           }
         }
       }
 
-      // **第三招：把这张图覆盖的时间重新均分，档位统一**（n → 最近的平方数）。
-      // 混合档位时行内矮格上方的缝是几何必然（一行里 400 和 133 并排，行高取大的那个），
-      // 只有"整张图尺寸一致"才能铺满。代价是这张图内部不再区分长镜头/快剪 —— 只在它欠满时用。
+      // Third move: re-split this sheet's time span evenly and unify tiers (n -> nearest square).
+      // With mixed tiers, the gap above shorter cells in a row is geometrically inevitable
+      // (400 next to 133; the row height takes the larger), and only uniform cell size fills it
+      // completely. The cost: this sheet no longer distinguishes long takes from fast cuts —
+      // apply only while it is underfilled.
       {
         const cellsOfBin = cur.plan.cells.filter((c) => c.bin === worst.bin);
         const nb = cellsOfBin.length;
@@ -1003,8 +1060,9 @@ export async function runStoryboard(opts) {
         }
       }
 
-      // 减帧不成，再试"切几刀补到较大平方数"。
-      // 只看**这张图覆盖的段**，按长度从长到短排。切太短的段（<1s）取不出两张不同的画面。
+      // Frame reduction failed; next, cut a few frames to reach the larger square.
+      // Only segments covered by THIS sheet count, sorted longest first. Segments under 1s
+      // cannot yield two distinct frames.
       const seqs = cur.plan.cells.filter((c) => c.bin === worst.bin).map((c) => c.seq);
       const cand = [];
       for (let i = Math.min(...seqs); i <= Math.max(...seqs); i += 1) {
@@ -1014,19 +1072,20 @@ export async function runStoryboard(opts) {
       if (cand.length === 0) break;
       cand.sort((x, y) => y.len - x.len);
 
-      // 填满的关键是**帧数凑成完全平方数**：n 个正方形最多只能铺到 n/k²，
-      // 6 个 1/3 格 = 2 行 × 3 个 = 2/3 高（67%），补到 9 个才是 3×3 = 100%。
-      // 所以先按"补到最近的较大平方数"切几刀；补不上（或已经凑齐）再用自由尺寸帧填缝。
+      // The key to a full bin is a perfect-square frame count: n squares fill at most n/k^2 of the bin —
+      // six 1/3 cells = 2 rows x 3 = 2/3 height (67%); only nine give the 3x3 = 100% fill.
+      // So first cut toward the next larger perfect square; if that fails (or it is already square),
+      // fill with free-size frames.
       const n = cur.plan.cells.filter((c) => c.bin === worst.bin).length;
       const target = [4, 9, 16].find((k) => k > n);
       const toSquare = target ? Math.min(6, target - n) : 0;
-      const want = Math.max(toSquare, 1);      // 至少补一个（可能是自由尺寸）
+      const want = Math.max(toSquare, 1);      // fill at least one (possibly free-size)
       let accepted = false;
       for (const pick of cand.slice(0, 4)) {
-        if (toSquare === 0) break;             // 已经凑成平方数，走自由尺寸那条路
+        if (toSquare === 0) break;             // already square, go the free-size route
         const segs2 = [...cur.segs];
         const tiers2 = [...cur.tiers];
-        // 一次切 toSquare 刀（刀数不够就用 cand 里能切的）
+        // Make all toSquare cuts in one pass (fall back to whatever cand can provide)
         const cuts = cand.slice(0, toSquare).sort((x, y) => y.i - x.i);
         for (const c2 of cuts) {
           const fr = 0.35 + hash01(cur.segs[c2.i].from) * 0.3;
@@ -1045,10 +1104,10 @@ export async function runStoryboard(opts) {
           cur = { ...cur, segs: segs2, tiers: tiers2, plan: p2 };
           accepted = true;
         }
-        break;                                  // 只试这一种（切哪几段由 cand 排序决定）
+        break;                                  // one attempt only (cand's sort decides which segments to cut)
       }
       if (!accepted && toSquare === 0) {
-        // 已经是平方数但还欠满 → 用自由尺寸帧填缝（它按剩余宽度伸展）
+        // Already square but still underfilled -> fill the gap with a free-size frame (it stretches to the remaining width)
         for (const pick of cand.slice(0, 4)) {
           const segs2 = [...cur.segs];
           const tiers2 = [...cur.tiers];
@@ -1071,39 +1130,44 @@ export async function runStoryboard(opts) {
         }
       }
       if (!accepted) break;
-      if (cur.segs.length > startFrames * 2) break;    // 兜底：最多补一倍
+      if (cur.segs.length > startFrames * 2) break;    // guard: at most double the frames
     }
     return cur;
   };
-  // 补位不能只在不限帧时跑：显式给 maxFrames 时同样可以补到上限，
-  // 否则 `maxFrames: 12` 反而比默认的 4 帧更少（issue #87）。补位内部有 fits() 守上限。
+  // Gap filling must not run only when frames are unlimited: with an explicit maxFrames it may
+  // still fill up to the cap, otherwise `maxFrames: 12` can end up with fewer frames than the
+  // default 4 (issue #87). fits() inside guards that cap.
   built = fillGaps(built, capFrames);
 
-  // ---- auto 的张数预算：按时长压，但**不许把画面压成色块**
+  // ---- auto's sheet budget: squeeze by duration, but never crush the image into color blocks
   //
-  // 顺序很重要：这一段必须排在 fillGaps 之后 —— 补位会重组格子（减帧、统一尺寸、自由尺寸填缝），
-  // 对着补位之前的布局判断"能不能看清"是自欺。所以：
-  //   1. 先看"不封顶"要几张（0.6.0 的行为）；没超预算就到此为止；
-  //   2. 超了就按 autoSheetCap 算出的张数压，压到最小格还认得出（>= shot）就停；
-  //   3. 一路压到 4 倍预算都认不出（这段切得太快，物理上塞不进），**退回不封顶那一版**，
-  //      并在清单里说明"预算为了可读性让步了" —— 交一张什么都看不出来的图比多花一张更糟。
+  // Ordering matters: this block must run after fillGaps — gap filling restructures cells (frame
+  // reduction, uniform sizing, free-size fillers), so judging readability against the pre-fill
+  // layout is self-deception. Therefore:
+  //   1. First count sheets uncapped (0.6.0 behavior); within budget, stop there;
+  //   2. Over budget: squeeze to the autoSheetCap count until the smallest cell is still readable
+  //      (>= shot);
+  //   3. If even 4x the budget stays unreadable (this window cuts too fast to fit physically),
+  //      fall back to the uncapped version and note in the manifest that "the budget yielded to
+  //      readability" — delivering an illegible image is worse than paying for one more sheet.
   if (autoPlan) {
-    // activeStrategy / PACK 由 buildWithin 自己设（它第一步就设），这里不重复设。
+    // activeStrategy / PACK are set by buildWithin itself (its first step); don't re-set them here.
     const tidy = (cap) => {
       let b = buildWithin(autoName, cap);
       b = trimTail(b);
-      // 和上面那条一样：压张数时补位也照跑，只受 `capFrames` 约束。
-      // 原来这里是 `if (!Number.isFinite(capFrames)) b = fillGaps(b)` —— 显式给 maxFrames 时
-      // 压张数这一路又会把补位关掉，同一个 bug 换了个入口（#87）。
+      // Same fix as below: fillGaps also runs while squeezing sheets, bounded only by `capFrames`.
+      // It used to be `if (!Number.isFinite(capFrames)) b = fillGaps(b)` — with explicit maxFrames,
+      // the sheet-squeeze path silently disabled gap filling; same bug, different entry (#87).
       b = fillGaps(b, capFrames);
       return b;
     };
-    // 预算：调用方显式给的 maxSheets 优先，否则就是 autoSheetCap 那个数。
-    // **不设最低 2 张**：25 秒的片子按 240s/张 就是 1 张，硬抬成 2 张会让
-    // "短视频比 5 分钟片还贵"（56 刀的 many.mp4 曾因此出 4 张）。
-    // 显式 maxSheets 时只试这一个值，不放宽 —— 那是调用方的明确意图。
-    // capSheets 是 Infinity 表示"调用方没给"（不是 0 —— 0 也走这条兜底）。
-    // 别写成 `capSheets > 0`：Infinity > 0 是 true，于是 limit=Infinity、压张数整段被跳过。
+    // Budget: caller-supplied maxSheets wins; otherwise the autoSheetCap number applies.
+    // No minimum of 2 sheets: a 25-second clip at 240s/sheet is honestly 1 sheet; forcing 2 would
+    // make "a short video cost more than a 5-minute one" (many.mp4 at 56 cuts once produced 4).
+    // With explicit maxSheets, try exactly that value and do not relax — it is the caller's stated intent.
+    // capSheets === Infinity means "caller didn't set one" (not 0 — 0 also falls through to this path).
+    // Do not write `capSheets > 0`: Infinity > 0 is true, which makes limit=Infinity and skips
+    // the whole sheet squeeze.
     const explicitCap = Number.isFinite(capSheets);
     const limit = explicitCap ? capSheets : autoTargetCap;
     if (built.plan.bins > limit) {
@@ -1112,13 +1176,14 @@ export async function runStoryboard(opts) {
       let capUsed = 0;
       const tries = explicitCap ? [limit] : [limit, limit * 2, limit * 4];
       for (const cap of tries) {
-        if (cap >= naturalBins) break;              // 再放宽就等于不压，没必要
+        if (cap >= naturalBins) break;              // relaxing further means no squeeze at all
         const b = tidy(cap);
         capped = b;
         capUsed = cap;
-        if (readableOf(b)) break;                   // 压到这个张数还认得出 → 够了
+        if (readableOf(b)) break;                   // still readable at this sheet count -> good enough
       }
-      // 显式要求也必须兑现：认不出也压，但清单里说明"这是你要的张数，格子已经很小"
+      // An explicit cap must be honored: squeeze even if unreadable, but the manifest says
+      // "this is the sheet count you asked for; cells are already tiny"
       if (explicitCap && capped) {
         built = capped;
         autoPlan = { ...autoPlan, capSheets: capUsed, forced: true };
@@ -1126,11 +1191,13 @@ export async function runStoryboard(opts) {
         built = capped;
         autoPlan = { ...autoPlan, capSheets: capUsed };
       } else if (capped && capped.plan.bins < built.plan.bins) {
-        // 压不出可读的最小格。**默认**退回不封顶（钱让位给可读性），但要留下原因。
+        // No readable smallest cell at any squeeze. Default: fall back to the uncapped version
+        // (cost yields to readability), but keep the reason on record.
         //
-        // 例外：不封顶到了荒唐的量级。bbc_02（49 分钟纪录片、316 刀、305 帧是 1 档大格）
-        // 不封顶要 **344 张图 ≈ 8 万 token**——那不是"多花一张"，是失控。
-        // 这种情况下宁可交小格子：把压到 4× 预算的那一版留下，并在清单里说清楚。
+        // Exception: when uncapped goes absurd. bbc_02 (49-minute documentary, 316 cuts, 305 frames
+        // at large tier-1 cells) would need **344 sheets ~= 80k tokens** uncapped — that is not
+        // "one sheet more", it is runaway. There, prefer small cells: keep the 4x-budget squeeze
+        // and say so plainly in the manifest.
         const skimTiers = applyStrategy(built.raw, 'skim');
         const runaway = shouldForceSheetCap(built.plan.bins, limit);
         const note = {
@@ -1138,7 +1205,7 @@ export async function runStoryboard(opts) {
           triedBins: capped.plan.bins,
           keptBins: built.plan.bins,
           cuts: absCuts.length,
-          // 上限：skim 还会丢积分帧 + 合并切点，真实张数只会更少
+          // Upper bound: skim also drops integral frames and merges cuts, so the real count is only lower
           skimBins: solve(skimTiers, packFor('skim')).bins,
         };
         if (runaway) {
@@ -1158,12 +1225,12 @@ export async function runStoryboard(opts) {
 
   const { segs, raw: rawTiers, tiers, plan: packed } = built;
 
-  // 每格对到帧：seq 就是帧下标（排布不改顺序）
+  // Map every cell back to its frame: seq is the frame index (packing never reorders)
   const cellFrames = segs.map((s, i) => ({ ...s, tier: tiers[i], rawTier: rawTiers[i], seq: i }));
 
   const sheetRects = [];
   for (let b = 0; b < packed.bins; b += 1) {
-    // 把 `via` 带到 rect 上：拼图时要靠它决定"这一格画不画编号"
+    // Carry `via` onto the rect: composition relies on it to decide whether a cell gets its number burned in
     sheetRects.push(toRects(packed.cells, {
       width: canvas.width, height: canvas.height, bin: b,
     }).map((r) => ({ ...r, via: cellFrames[r.seq]?.via })));
@@ -1176,8 +1243,9 @@ export async function runStoryboard(opts) {
   const minCellW = Math.min(...packed.cells.map((c) => Math.round(c.w * canvas.width)));
   const minCellH = Math.min(...packed.cells.map((c) => Math.round(c.h * canvas.height)));
 
-  // fillGaps / trimTail 之后张数与最小格可能变了：把选中的那一档刷新成**实际交付**的数字，
-  // 否则清单里 "auto chose compact — smallest cell 400x250" 会和下一行的 `cell>=…` 对不上。
+  // After fillGaps / trimTail the sheet count and smallest cell may have changed: refresh the
+  // chosen tier to the numbers actually delivered, or the manifest's "auto chose compact — smallest
+  // cell 400x250" won't match the `cell>=...` line next to it.
   if (autoPlan) {
     const m = minCellOf(built);
     autoPlan = {
@@ -1189,31 +1257,32 @@ export async function runStoryboard(opts) {
   }
 
   const planInfo = {
-    // 兼容字段：`cells` 现在是"单张最多几格"（实测值），`sheets` 是张数
+    // Legacy fields: `cells` is now "max cells in one sheet" (measured value), `sheets` the sheet count
     cells: Math.max(...sheetRects.map((r) => r.length)),
     sheets: packed.bins,
     frames: segs.length,
     produced: segs.length,
     strategy: activeStrategy,
     strategyNote: STRATEGIES[activeStrategy].note,
-    // auto 的候选与胜出者：清单要把"换成别的档会贵/便宜多少"说出来，
-    // 否则模型下次还是只能凭感觉选（full 就是这么被选中的）
+    // auto's candidates and winner: the manifest must say how much cheaper/pricier each other tier
+    // would be, otherwise next run the model is back to guessing by feel (that is how full got picked)
     ...(autoPlan ? { auto: autoPlan } : {}),
-    // 映射表写进清单：模型自己设的覆盖，复核时要能一眼看到
+    // The tier map goes into the manifest: overrides set by the model itself must be visible at review time
     ...(tierMap && Object.keys(tierMap).length ? { tierMap } : {}),
-    // 清单里要把"不限"说出来：写个 0 会让模型以为只能取 0 帧
+    // Spell out "unlimited" in the manifest: writing 0 makes the model think it may only take 0 frames
     maxFrames: Number.isFinite(capFrames) ? capFrames : 0,
     markBoost: MARK_BOOST,
-    // 密度兜底：`{ frames, maxSec }` —— 清单据此说明"这段没有切点，是按时间撑起来的"
+    // Density fallback: `{ frames, maxSec }` — the manifest uses it to say "no cuts in this window; time-based splitting carried the density"
     ...(timeFloor ? { staticLongshot: timeFloor } : {}),
     budget,
-    // 地板抬升：{ requested: 230000, used: 295936 } —— 清单要说明"比它更小不省钱"
+    // Floor raised: { requested: 230000, used: 295936 } — the manifest must say "going smaller saves nothing"
     ...(budgetFloorRaisedFrom && budgetFloorRaisedFrom !== budget
       ? { budgetRaisedFrom: budgetFloorRaisedFrom } : {}),
     canvas: { width: canvas.width, height: canvas.height },
-    // 画面自带黑边（竖屏素材塞进横屏容器最常见）：清单要说明画布比例是照着**内容**算的。
-    // 只在真裁了东西时才报 —— 没有黑边也写一行 "trimmed 1280x720 → 1280x720"，
-    // 模型会以为这次做过什么处理。
+    // Letterboxed source (portrait footage in a landscape container is the usual case): state in
+    // the manifest that canvas aspect follows the content. Report only when something was really
+    // trimmed — writing "trimmed 1280x720 -> 1280x720" with no letterbox would make the model
+    // believe processing happened this run.
     ...(contentBox && (padX > SIGNIFICANT_PAD || padY > SIGNIFICANT_PAD) ? {
       trimmed: {
         from: `${info.width}x${info.height}`,
@@ -1222,14 +1291,15 @@ export async function runStoryboard(opts) {
         padY: +(padY * 100).toFixed(0),
       },
     } : {}),
-    // **最小格**是清单该报的那个数：模型看到的就是最小那格的可读性
+    // The smallest cell is the number the manifest should report: what the model sees is that
+    // smallest cell's readability
     cell: {
       w: minCellW, h: minCellH,
       readability: readabilityOf(minCellW, minCellH),
     },
     fill: +(packed.fill * 100).toFixed(1),
-    // 每张图的填充率：**只有平均值会骗人** —— 平均 79% 可能是"四张 95% + 一张 50%"，
-    // 那最后一张有一半是灰条，模型会以为图里没东西。
+    // Per-sheet fill ratios: the average alone lies — mean 79% can be "four sheets at 95% + one at
+    // 50%", leaving the last sheet half gray; the model would assume there is nothing in it.
     sheetFill: sheetRects.map((r) => {
       const a = r.reduce((n, x) => n + (x.pw * x.ph) / (canvas.width * canvas.height), 0);
       return +(a * 100).toFixed(0);
@@ -1251,16 +1321,20 @@ export async function runStoryboard(opts) {
     fps: info.fps,
   };
 
-  // planOnly：只回报"这段有多少刀、每个档位要几张图"，**不出图、不取帧、不转写**。
+  // planOnly: reports only "how many cuts this window has and how many sheets each tier needs" —
+  // no images, no frame extraction, no transcription.
   //
-  // 这是"先告诉模型切点数量，再让它选档位"的那一半：一次纯文本调用（扫描有缓存，第二次几乎免费），
-  // 换来的是模型不必靠猜——它手里的 full / standard / compact 三行张数就是真实代价。
-  // 顺带把 skim 也列出来（近似值：它还会丢积分帧、合并切点，所以真实张数只会更少）。
+  // This is the "tell the model the cut count first, then let it pick a tier" half: one text-only
+  // call (the scan is cached, so the second run is nearly free) buys real numbers to choose from —
+  // its full / standard / compact rows are the actual costs, not guesses.
+  // skim is listed as well (an approximation: it also drops integral frames and merges cuts, so the
+  // real count can only be lower).
   if (planOnly) {
-    // **代价必须是"不封顶"的**：模型拿这三行选档，所以它得回答"如果按这档跑，要几张"。
-    // 用过 `rawTiers`（那是 built 的档位，已经按张数预算压过）会让三档报同一个数 ——
-    // 实测一条 191 刀的素材，真实是 full 59 张 / standard 10 张 / compact 9 张，
-    // 却全被报成 "1 image"，模型据此选档等于闭眼开车。
+    // The cost must be the UNLIMITED one: the model picks a tier from these three rows, so each row
+    // must answer "how many sheets if run at this tier". Using `rawTiers` (the built tiers, already
+    // squeezed by the sheet budget) made all three rows report the same number — a 191-cut clip
+    // measured full 59 / standard 10 / compact 9 sheets, yet every row said "1 image"; picking a
+    // tier on that is driving blindfolded.
     const freeSegs = framesFromBounds({
       duration: winDur, start: winStart, cuts: absCuts, marks: sampleMarks,
     });
@@ -1275,7 +1349,8 @@ export async function runStoryboard(opts) {
       return {
         name, bins: p.bins, frames: tr.length,
         minW: w, minH: h, readability: readabilityOf(w, h),
-        // skim 的帧集合本来更少（无积分帧 + 切点按 0.35s 合并）：张数是上限，不是等号
+        // skim's frame set is smaller by construction (no integral frames + cuts merged at 0.35s): its
+        // sheet count is an upper bound, not equality
         ...(name === 'skim' ? { approx: true } : {}),
       };
     });
@@ -1289,7 +1364,7 @@ export async function runStoryboard(opts) {
       plan: planInfo,
       variants,
       planOnly: true,
-      // 与 textOnly 同形：调用方拿到的永远有 sheets/cells，不用先判有没有这个键
+      // Same shape as textOnly: callers always get sheets/cells and never need to check for the key first
       sheets: [],
       cells: [],
       ...(scan.degraded ? { degraded: scan.degraded } : {}),
@@ -1298,7 +1373,7 @@ export async function runStoryboard(opts) {
     };
   }
 
-  // textOnly：只算"帧 → 台词"，一帧都不解、一张图都不拼。
+  // textOnly: maps "frame -> transcript line" only; not a single frame is decoded and no image is composed.
   if (textOnly) {
     const aligned = alignCells(segs, transcriptInfo?.segments ?? []);
     const cellsMeta = segs.map((s, i) => {
@@ -1320,10 +1395,11 @@ export async function runStoryboard(opts) {
       threshold: scan.threshold,
       ...(scan.degraded ? { degraded: scan.degraded } : {}),
       cached: Boolean(scan.cached),
-      // 场景检测器/阴影对照的说明也要跟着走 —— 否则纯文本模式下"为什么没跑 shadow"没有答案
+      // The scene-detector / shadow-comparison note must ride along too — otherwise text-only mode
+      // leaves "why didn't shadow run" unanswered
       ...(sceneApplied !== 'hsv' || sceneNote ? {
         sceneDetector: {
-          // 面向用户的算法名：内部叫 liquid，设置页和清单里都叫 lnn
+          // User-facing algorithm name: internally liquid, but settings page and manifest call it lnn
           algorithm: sceneAlgorithmLabel(sceneMode),
           requested: wantedScene || 'hsv',
           applied: sceneApplied,
@@ -1349,16 +1425,18 @@ export async function runStoryboard(opts) {
     };
   }
 
-  // ---- 5) 取帧 + 拼图
+  // ---- 5) Frame extraction + composition
   //
-  // **取帧跨张全铺开**（2026-11-01）。旧版是"逐张 mapPool"：一张图 9–17 帧、8 路并发，
-  // 每张只跑 2–3 轮就有大半线程空转，13 张之间还互相等。实测 154 帧：
-  // 逐张 7.8s，全铺开 16 路 5.6s。帧之间本来就互不依赖（每次 ffmpeg 只解一帧），
-  // 没有理由按张分段。
+  // Extraction spreads across ALL sheets at once (2026-11-01). The old version ran mapPool per
+  // sheet: 9-17 frames each at 8-way concurrency, most threads idle after 2-3 rounds, and the 13
+  // sheets waited on each other. Measured on 154 frames: per-sheet 7.8s vs 5.6s with all sheets
+  // at 16-way. Frames are mutually independent (each ffmpeg call decodes one frame), so there is
+  // no reason to segment by sheet.
   //
-  // 唯一要管的是内存：一帧 = pw×ph×3 字节，800×450 的大格子约 1MB，
-  // 长片几千帧全塞进内存会顶到 GB 级。所以按**像素预算**切块（默认 96MB ≈ 100 张满格），
-  // 块内一次并发跑完，块间串行。
+  // Memory is the one thing to manage: a frame = pw x ph x 3 bytes; large 800x450 cells ~1MB each,
+  // and thousands of frames from a long video all in memory reach GB scale. So chunk by pixel
+  // budget (default 96MB ~= 100 full cells), each chunk running its concurrency in one go,
+  // chunks serially.
   const out = [];
   let fallbacks = 0;
   let globalIndex = 0;
@@ -1370,7 +1448,7 @@ export async function runStoryboard(opts) {
       jobs.push({ si, k, rect: r, cell: cellFrames[r.seq] });
     }
   }
-  // 一块最多 EXTRA 轮并发（轮数太多不利于"最先失败的先报"），也受像素预算约束
+  // A block runs at most EXTRA concurrent rounds (too many rounds hurts fail-fast reporting) and is bounded by the pixel budget too
   const EXTRACT_BUDGET = 96 << 20;
   const batches = [];
   {
@@ -1388,12 +1466,14 @@ export async function runStoryboard(opts) {
   }
   const shotOf = new Map();
   const _ex0 = Date.now();
-  // 批量路径（一次 ffmpeg 取多帧）只在**本地 + 不做锐度挑选**时可用：
-  // - 远程直链要带 header、一次 HTTP seek 1.9s，批量反而更糟；
-  // - pick='sharp' 要每格解 3 个候选帧再挑最锐的，和"一次解码"是两套语义。
+  // The batch path (one ffmpeg grabs many frames) is only valid for local inputs without sharpness picking:
+  // - remote URLs need headers and pay ~1.9s per HTTP seek; batching only makes that worse;
+  // - pick='sharp' decodes 3 candidate frames per cell and keeps the sharpest — different semantics
+  //   from "decode once".
   //
-  // `DSH_EXTRACT_MODE=single` 强制逐帧：批量路径的像素是"先缩到源比例、再盒式 cover 到目标格"
-  // （两次采样 ≈ 一次采样），需要逐位复现旧输出、或怀疑某片源 select 帧号对不上时用它。
+  // `DSH_EXTRACT_MODE=single` forces per-frame extraction: the batch path rescales pixels "down to
+  // source ratio first, then box-covers into the target cell" (two samples ~= one sample). Use it
+  // when bit-exact reproduction of old output is required, or a source's select frame numbers look off.
   const useBatch = pick === 'mid' && !remoteFrame && process.env.DSH_EXTRACT_MODE !== 'single';
   if (useBatch) {
     const list = jobs.map((j) => ({
@@ -1402,9 +1482,9 @@ export async function runStoryboard(opts) {
     const got = await extractFramesBatched({
       input, jobs: list, fps: info.fps, ffmpegPath,
       srcW: info.width, srcH: info.height, crop: contentBox,
-      // 扫描已经按 (ffmpeg, input) 探过一次，这里直接命中进程内缓存；没探过就是 null
+      // The scan already probed once by (ffmpeg, input); this hits the in-process cache. Unprobed => null
       hwaccel: await resolveHwaccel({ ffmpegPath, input }),
-      // 批量块是"解码 20 秒"的重活，开太多路会互相抢解码器；实测 4 路已接近线性
+      // A batch block decodes ~20s of video — heavy work; too many lanes contend for the decoder. Measured: 4 lanes is near-linear
       concurrency: Math.max(2, Math.min(4, Math.round(frameConcurrency / 3))),
       fallback: async (j) => extractFrameWithFallback({
         input, remote: null, at: j.at, dur: 0,
@@ -1417,7 +1497,7 @@ export async function runStoryboard(opts) {
       const shots = await mapPool(batch, frameConcurrency, async (j) => extractFrameWithFallback({
         input, remote: remoteFrame, at: j.cell.t, dur: 0,
         cellW: j.rect.pw, cellH: j.rect.ph, ffmpegPath, pick, crop: contentBox,
-        // 高清尝试用高清流自己的框（或 contain 保全）；本地回退仍用扫描框
+        // The hi-res attempt uses the hi-res stream's own crop box (or contain-to-fit); the local fallback keeps the scan box
         remoteCrop, remoteFit,
       }));
       for (let i = 0; i < batch.length; i += 1) shotOf.set(`${batch[i].si}:${batch[i].k}`, shots[i]);
@@ -1444,9 +1524,10 @@ export async function runStoryboard(opts) {
       cellMeta.push({
         i: globalIndex,
         sheet: si + 1,
-        // 积分假切点：图上不烧编号（它不是"换镜头"），清单里标出来让调用方能对上
+        // Integral pseudo-cut: no number burned on the image (it is not a shot change), but flagged in
+        // the manifest so callers can match it
         ...(f.via === 'mark' ? { via: 'mark' } : {}),
-        // 绝对时间（zoom 的 cellId 直接寻址要用它）
+        // Absolute times (video_zoom's cellId direct addressing depends on them)
         t_start: +f.from.toFixed(3),
         t_end: +f.to.toFixed(3),
         t_frame: +shot.t.toFixed(3),
@@ -1455,16 +1536,19 @@ export async function runStoryboard(opts) {
         ...(cutCount > 0 ? { cuts: cutCount } : {}),
         ...(shot.sharp !== undefined ? { sharp: +shot.sharp.toFixed(1) } : {}),
         ...(text?.text ? { text: text.text, charsPerSec: text.charsPerSec } : {}),
-        // 一格里有 **≥2 句**才带上每句自己的时间。单句时格时间就够（模型能算中点）；
-        // 多句时不给时间，模型只能把整段当成"从格首开始"—— 而 ASR 段起点实测比真实开口
-        // 早 0.3–1 s（VAD 会把起音前的气口算进去），一句话挂到上一格就是这么来的。
+        // Attach per-line timings only when a cell holds >=2 lines. With one line the cell span suffices
+        // (the model can find the midpoint); with multiple lines but no timings, the model treats the
+        // whole span as "starting at the cell head" — and ASR segment starts measured 0.3-1s earlier
+        // than actual speech onset (VAD counts the intake before voicing), which is how one line ends
+        // up attached to the previous cell.
         ...(text?.lines?.length > 1 ? { lines: text.lines } : {}),
       });
     }
 
-    // **把画布裁到内容的外接矩形**：底部/右侧的灰条不是"没内容"，是"这张图就排到这"。
-    // 裁掉之后每张图的高宽比由它自己的行数决定（800×450 / 800×300 / 800×380…），
-    // 内容一点不少、token 还更省，而且**抓帧尺寸完全不变**（rect 是按原画布算的）。
+    // Crop the canvas to the content's bounding box: the gray bands at bottom/right are not "missing
+    // content" — they just mean "this sheet's grid ends here". After cropping, each sheet's aspect
+    // ratio follows its own row count (800x450 / 800x300 / 800x380...); no content is lost, tokens
+    // drop, and frame-grab geometry stays exactly the same (rects are computed on the original canvas).
     const contentW = Math.max(...rects.map((r) => r.px + r.pw));
     const contentH = Math.max(...rects.map((r) => r.py + r.ph));
     const sheetW = Math.max(64, Math.min(canvas.width, contentW));
@@ -1480,7 +1564,7 @@ export async function runStoryboard(opts) {
     });
     const stripHasSignal = hasAudibleSamples(stripAudio);
     if (stripHasSignal) {
-      // 条带高度不能超过最小格高的一半：1/8 档的格子只有 56px 高，条带再高就喧宾夺主
+      // Strip height must not exceed half the smallest cell: tier-1/8 cells are only 56px tall, and a taller strip would overpower them
       const stripH = Math.max(20, Math.min(Math.round(sheetW * 0.05), Math.round(minCellH * 0.5)));
       sheet = addAudioStrip(sheet, {
         loudness: stripAudio, silences: stripAudio.silences, cuts: absCuts,
@@ -1494,7 +1578,7 @@ export async function runStoryboard(opts) {
       cellW: minCellW,
       cellH: minCellH,
       width: sheet.width,
-      // 裁切前的理想画布：清单里能看出"这张图裁掉了多少空白"
+      // Ideal canvas before cropping: the manifest can show how much blank space this sheet lost
       ...(sheetW !== canvas.width || sheetH !== canvas.height
         ? { croppedFrom: `${canvas.width}x${canvas.height}` } : {}),
       height: sheet.height,
@@ -1505,12 +1589,12 @@ export async function runStoryboard(opts) {
     });
   }
 
-  // PNG 编码**并行**：每张是一次独立 ffmpeg（rawvideo → PNG），彼此无关。
-  // 串行时 13 张 ≈ 2.6s，占整次导出的 15%，纯粹是排队等。
+  // PNG encoding runs in parallel: each sheet is an independent ffmpeg (rawvideo -> PNG), unrelated to the rest.
+  // Serial encoding of 13 sheets costs ~2.6s — 15% of the whole export, spent purely queueing.
   if (encode) {
     const _en0 = Date.now();
-    // 一张 PNG 要 150–200ms，跟取帧不是同一层资源（纯 CPU + zlib），
-    // 所以给到核数一半：16 核 → 8 路，13 张只需两轮。
+    // One PNG costs 150-200ms and shares no resources with frame extraction (pure CPU + zlib),
+    // so grant half the cores: 16 cores -> 8 lanes; 13 sheets finish in two rounds.
     const pngs = await mapPool(out, Math.min(8, Math.max(2, Math.floor(cpus().length / 2))),
       (s) => encodePngBuffer(s.buffer, s.width, s.height, { ffmpegPath }));
     for (let i = 0; i < out.length; i += 1) out[i].png = pngs[i];
@@ -1519,7 +1603,7 @@ export async function runStoryboard(opts) {
 
   const totalDuration = +segs.reduce((n, s) => n + (s.to - s.from), 0).toFixed(3);
 
-  // 记一笔"看过什么"：下次 probe 能告诉模型"这部片子你看过"。
+  // Record what was watched: the next probe can then tell the model "you have already seen this video".
   await remember(info, {
     from: winStart, to: winStart + winDur, cells: segs.length, cuts: cuts.length,
   }).catch(() => {});
@@ -1538,17 +1622,17 @@ export async function runStoryboard(opts) {
     ...(ocrReport ? { ocr: ocrReport } : {}),
     info,
     provenance,
-    // 场景检测器：只在**不是默认值**时才出现在清单里（默认配置的清单一个字都不变）
+    // Scene detector: only appears in the manifest when non-default (a default config leaves it byte-identical)
     ...(sceneApplied !== 'hsv' || sceneNote ? {
       sceneDetector: {
-        // 面向用户的算法名：内部叫 liquid，设置页和清单里都叫 lnn
+        // User-facing algorithm name: internally liquid, but settings page and manifest call it lnn
         algorithm: sceneAlgorithmLabel(sceneMode),
         requested: wantedScene || 'hsv',
         applied: sceneApplied,
         ...(sceneNote ? { note: sceneNote } : {}),
       },
     } : {}),
-    // 阴影对照的那一行（`ok:false` 也照写：失败本身就是要看的东西）
+    // The shadow-comparison line (keep it even on `ok:false` — failure is information too)
     ...(shadowInfo ? { shadow: shadowInfo } : {}),
     window: { from: winStart, to: winStart + winDur, duration: winDur },
     cuts,
@@ -1592,7 +1676,7 @@ export async function runStoryboard(opts) {
     } : {}),
   };
 
-  // 记下"这一格 = 这段**绝对**时间"，供 video_zoom({ cellId }) 直接寻址。
+  // Record "this cell = this absolute time span" so video_zoom({ cellId }) can address cells directly.
   if (!textOnly) {
     const cellTimes = [];
     for (const sheet of out) {
@@ -1604,10 +1688,11 @@ export async function runStoryboard(opts) {
   return result;
 }
 
-/* ---- 兼容入口 ---------------------------------------------------------------
- * `./pipeline` 是 package.json 里公开的子路径（老版本把清单渲染也放在这里）。
- * 内部代码一律直接从 format.js / scan.js 取；这一段只为不让已经
- * `import { formatManifest } from 'dsh-video-storyboard/pipeline'` 的调用方断掉。
+/* ---- Compatibility entry ----------------------------------------------------
+ * `./pipeline` is a public subpath in package.json (older versions also rendered
+ * the manifest here). Internal code imports directly from format.js / scan.js;
+ * this section only keeps existing callers of
+ * `import { formatManifest } from 'dsh-video-storyboard/pipeline'` working.
  */
 export {
   DETAIL_CHARS, buildEvidence, compressRanges, countTextInSilence, formatForDetail, formatManifest,

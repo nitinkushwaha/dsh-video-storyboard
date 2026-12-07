@@ -1,24 +1,24 @@
 /**
- * transcript-file.js — 读取一份**已有的**转写，跳过 ASR。
+ * transcript-file.js — load an **already existing** transcript and skip ASR.
  *
- * 为什么需要它：B 站视频大多带 CC / AI 字幕，`yt-dlp --write-subs` 或字幕接口能直接
- * 拿到带时间码的文本。为了这份已经存在的东西去跑一遍 ASR，是纯粹浪费——一条 10 分钟
- * 的口播要 60–120 秒，还多一次模型调用。
+ * Why it exists: most Bilibili videos carry CC / AI subtitles, and `yt-dlp --write-subs` or the subtitle API
+ * hands over timed text directly. Running ASR on something that already exists is pure waste — a 10-minute
+ * talking head costs 60–120s plus one extra model call.
  *
- * 顺带解决另一类问题：很多宿主的 ASR 走 chat/completions 方言，接不上
- * `/audio/transcriptions`。有字幕文件时，这条路根本不需要通。
+ * It also sidesteps another problem: many hosts expose ASR through the chat/completions dialect and can't
+ * reach `/audio/transcriptions`. When a subtitle file exists, that route never needs to work.
  *
- * 支持三种形态，自动识别：
+ * Supports three shapes, auto-detected:
  *   1. SRT               `00:00:01,000 --> 00:00:03,500`
- *   2. 通用 JSON 数组     `[{start,end,text}]` 或 `[{from,to,text}]`
- *   3. B 站字幕 JSON      `{"body":[{"from":0.0,"to":2.5,"content":"..."}]}`
+ *   2. generic JSON array `[{start,end,text}]` or `[{from,to,text}]`
+ *   3. Bilibili subtitle JSON `{"body":[{"from":0.0,"to":2.5,"content":"..."}]}`
  *
- * 统一输出 `[{from, to, text}]` —— 和 asr.js 的 segments 同构，下游 alignCells 不用改。
+ * Unified output `[{from, to, text}]` — isomorphic to asr.js's segments, so the downstream alignCells needs no change.
  */
 
 import { readFile } from 'node:fs/promises';
 
-/** `00:01:02,500` / `00:01:02.500` / `1:02,5` → 秒 */
+/** `00:01:02,500` / `00:01:02.500` / `1:02,5` → seconds */
 export function parseTimecode(raw) {
   const s = String(raw).trim().replace(',', '.');
   const parts = s.split(':');
@@ -34,7 +34,7 @@ export function parseTimecode(raw) {
   return Number.isFinite(n) ? n : NaN;
 }
 
-/** 去掉字幕里常见的标记：`<i>` `<font color=...>` `{\an8}` 和 `&nbsp;` */
+/** Strip markup common in subtitles: `<i>` `<font color=...>` `{\an8}` and `&nbsp;` */
 export function stripMarkup(text) {
   return String(text)
     .replace(/<[^>]{1,80}>/g, '')
@@ -48,13 +48,13 @@ export function stripMarkup(text) {
 }
 
 /**
- * 解析 SRT。容忍：BOM、CRLF、缺序号、时间码用 `.` 而不是 `,`、正文多行。
+ * Parse SRT. Tolerates: BOM, CRLF, missing sequence numbers, timecodes using `.` instead of `,`, multi-line body text.
  * @returns {{from:number,to:number,text:string}[]}
  */
 export function parseSrt(source) {
   const text = String(source).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const segments = [];
-  // 以空行分块，比逐行状态机更耐受"最后一块没有尾随空行"的畸形文件
+  // Chunk by blank lines — more forgiving than a line-by-line state machine for malformed files whose "last block has no trailing blank line"
   for (const block of text.split(/\n{2,}/)) {
     const lines = block.split('\n').filter((line) => line.trim() !== '');
     if (lines.length === 0) continue;
@@ -62,7 +62,7 @@ export function parseSrt(source) {
     if (arrowAt === -1) continue;
     const [left, right] = lines[arrowAt].split('-->');
     const from = parseTimecode(left);
-    // 右侧可能带坐标后缀：`00:00:03,500 X1:100 X2:200 Y1:...`
+    // The right side may carry a coordinate suffix: `00:00:03,500 X1:100 X2:200 Y1:...`
     const to = parseTimecode(String(right).trim().split(/\s+/)[0]);
     if (!Number.isFinite(from) || !Number.isFinite(to)) continue;
     const body = stripMarkup(lines.slice(arrowAt + 1).join(' '));
@@ -80,9 +80,9 @@ const pick = (obj, keys) => {
 };
 
 /**
- * 解析 JSON 形态。不假设固定 schema —— 三种常见布局都认：
- *   数组 + {start,end,text} / {from,to,text} / {from,to,content}
- *   {body:[...]}（B 站）   {segments:[...]}（OpenAI verbose_json / whisper）
+ * Parse the JSON shapes. No fixed schema assumed — all three common layouts are recognized:
+ *   array + {start,end,text} / {from,to,text} / {from,to,content}
+ *   {body:[...]} (Bilibili)   {segments:[...]} (OpenAI verbose_json / whisper)
  */
 export function parseJsonTranscript(payload) {
   let list = null;
@@ -109,7 +109,7 @@ export function parseJsonTranscript(payload) {
   return segments;
 }
 
-/** 猜格式：先看内容，再看扩展名。JSON 解析失败就退回 SRT，让错误信息更具体。 */
+/** Guess the format: inspect content first, then the extension. A failed JSON parse falls back to SRT so error messages stay specific. */
 export function parseTranscript(source, filename = '') {
   const text = String(source).replace(/^\uFEFF/, '');
   const head = text.trimStart().slice(0, 1);
@@ -133,14 +133,14 @@ export function parseTranscript(source, filename = '') {
 }
 
 /**
- * 读文件并解析。时间轴统一成**相对整段视频**的秒数；窗口偏移由 pipeline 负责减。
+ * Read and parse a file. Timelines are unified into seconds **relative to the whole video**; window offsets are subtracted by pipeline.
  * @param {string} path
  * @returns {Promise<{segments:{from:number,to:number,text:string}[], format:string}>}
  */
 export async function loadTranscriptFile(path) {
   const text = await readFile(path, 'utf8');
   const { segments, format } = parseTranscript(text, path);
-  // 按起点排序：手工编辑过的 SRT 时常出现顺序错乱，alignCells 假设递增
+  // Sort by start: hand-edited SRTs often come out of order, and alignCells assumes increasing times
   segments.sort((a, b) => a.from - b.from || a.to - b.to);
   return { segments, format };
 }

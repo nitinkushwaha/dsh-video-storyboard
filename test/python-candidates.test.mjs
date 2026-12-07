@@ -10,23 +10,23 @@ import { pythonStatus } from '../src/settings/deps.js';
 const tmp = (prefix = 'storyboard-py-') => mkdtempSync(join(tmpdir(), prefix));
 const only = (paths) => (path) => paths.includes(path);
 
-test('pythonInstallDirs: macOS 先 Homebrew，系统 Python 最后兜底', () => {
+test('pythonInstallDirs: macOS puts Homebrew first, system Python last as fallback', () => {
   const dirs = pythonInstallDirs({ env: { HOME: '/Users/me' }, platform: 'darwin' });
-  assert.equal(dirs[0], '/opt/homebrew/bin', 'Apple Silicon 的 Homebrew 必须排第一');
-  assert.ok(dirs.includes('/usr/local/bin'), 'Intel Homebrew / python.org 符号链接');
+  assert.equal(dirs[0], '/opt/homebrew/bin', 'Homebrew on Apple Silicon must come first');
+  assert.ok(dirs.includes('/usr/local/bin'), 'Intel Homebrew / python.org symlinks');
   assert.ok(dirs.includes('/Users/me/.pyenv/shims'));
   assert.ok(dirs.includes('/Users/me/miniconda3/bin'));
-  assert.equal(dirs.at(-1), '/usr/bin', '系统自带的那份只当兜底');
-  assert.equal(new Set(dirs).size, dirs.length, '不能有重复目录');
+  assert.equal(dirs.at(-1), '/usr/bin', 'the system copy is only a fallback');
+  assert.equal(new Set(dirs).size, dirs.length, 'no duplicate dirs allowed');
 });
 
-test('pythonInstallDirs: Linux 覆盖 /usr/local/bin、/usr/bin 和 ~/.local/bin', () => {
+test('pythonInstallDirs: Linux covers /usr/local/bin, /usr/bin and ~/.local/bin', () => {
   const dirs = pythonInstallDirs({ env: { HOME: '/home/me' }, platform: 'linux' });
   assert.deepEqual(dirs.slice(0, 3), ['/usr/local/bin', '/usr/bin', '/home/me/.local/bin']);
   assert.ok(dirs.includes('/home/me/.pyenv/shims'));
 });
 
-test('pythonInstallDirs: Windows 扫版本目录，按版本号从新到旧', () => {
+test('pythonInstallDirs: Windows scans version dirs, newest first by version number', () => {
   const root = tmp();
   const programs = join(root, 'Programs', 'Python');
   for (const name of ['Python38', 'Python312', 'Python27', 'not-python']) {
@@ -34,10 +34,10 @@ test('pythonInstallDirs: Windows 扫版本目录，按版本号从新到旧', ()
   }
   const dirs = pythonInstallDirs({ env: { LOCALAPPDATA: root }, platform: 'win32' });
   assert.deepEqual(dirs, [join(programs, 'Python312'), join(programs, 'Python38')],
-    '3.12 要排在 3.8 前面，且 Python2 不算');
+    '3.12 must rank ahead of 3.8, and Python2 does not count');
 });
 
-test('pythonCandidates: 显式配置 > 环境变量 > asr.json > 常见目录 > PATH', () => {
+test('pythonCandidates: explicit config > env vars > asr.json > common dirs > PATH', () => {
   const home = tmp();
   const asr = join(home, 'asr-python');
   writeFileSync(asr, '');
@@ -55,23 +55,24 @@ test('pythonCandidates: 显式配置 > 环境变量 > asr.json > 常见目录 > 
   assert.deepEqual(cands, ['/custom/python3', '/env/python3', asr, brew, intel, 'python3', 'python']);
 });
 
-test('pythonCandidates: 只收真实存在的绝对路径，PATH 名字始终保留', () => {
+test('pythonCandidates: only real existing absolute paths; PATH names always kept', () => {
   const cands = pythonCandidates({
     env: { HOME: '/Users/me' },
     platform: 'darwin',
     probe: () => false,
   });
-  assert.deepEqual(cands, ['python3', 'python'], '一个都不存在时只剩 PATH 候选，不该塞一堆 ENOENT');
+  assert.deepEqual(cands, ['python3', 'python'], 'when nothing exists only the PATH candidates remain; no pile of guaranteed ENOENTs');
 });
 
-test('pythonCandidates: Windows 用 python.exe，PATH 上保留 python 和 py', () => {
+test('pythonCandidates: Windows uses python.exe; PATH keeps python and py', () => {
   const root = tmp();
   const dir = join(root, 'Programs', 'Python', 'Python312');
   mkdirSync(dir, { recursive: true });
   const exe = join(dir, 'python.exe');
   const cands = pythonCandidates({
-    // DSH_HOME 必须钉在临时目录：不给的话 asrPython() 会退回真实家目录，
-    // 读到开发机上那份 ~/.dsh/asr.json，凭空多出一个候选（本机是 D:/asr-local 那个 venv）。
+    // DSH_HOME must be pinned to the temp dir: otherwise asrPython() falls back to the real
+    // home, reads the dev machine's ~/.dsh/asr.json and invents an extra candidate
+    // (here: the D:/asr-local venv).
     env: { LOCALAPPDATA: root, DSH_HOME: join(root, 'no-dsh') },
     platform: 'win32',
     probe: only([exe]),
@@ -79,7 +80,7 @@ test('pythonCandidates: Windows 用 python.exe，PATH 上保留 python 和 py', 
   assert.deepEqual(cands, [exe, 'python', 'py']);
 });
 
-test('pythonStatus: 找到 python3 时带上版本和路径', { skip: process.platform === 'win32' }, async () => {
+test('pythonStatus: reports version and path when python3 is found', { skip: process.platform === 'win32' }, async () => {
   const dir = tmp();
   const fake = join(dir, 'python3');
   writeFileSync(fake, '#!/bin/sh\necho "Python 3.12.4"\n');
@@ -91,19 +92,19 @@ test('pythonStatus: 找到 python3 时带上版本和路径', { skip: process.pl
   assert.equal(status.command, fake);
 });
 
-test('pythonStatus: Python 2 不算"装好了"', { skip: process.platform === 'win32' }, async () => {
+test('pythonStatus: Python 2 does not count as installed', { skip: process.platform === 'win32' }, async () => {
   const dir = tmp();
   const fake = join(dir, 'python');
   writeFileSync(fake, '#!/bin/sh\necho "Python 2.7.18"\n');
   chmodSync(fake, 0o755);
 
   const status = await pythonStatus({}, { candidates: [fake] });
-  assert.equal(status.ok, false, 'rapidocr 只支持 3.8+，把 python2 当成可用会误导用户');
+  assert.equal(status.ok, false, 'rapidocr needs 3.8+; treating python2 as usable would mislead users');
 });
 
-test('pythonStatus: 一个都没有时报未找到，并说明试过几个', async () => {
+test('pythonStatus: reports not found when nothing matches, stating how many were tried', async () => {
   const status = await pythonStatus({}, { candidates: ['definitely-not-a-python-xyz', 'nope-python-xyz'] });
   assert.equal(status.ok, false);
-  assert.match(status.detail, /未找到/);
-  assert.match(status.detail, /2 个解释器/);
+  assert.match(status.detail, /not found/);
+  assert.match(status.detail, /2 interpreters/);
 });

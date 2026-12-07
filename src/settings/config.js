@@ -1,10 +1,12 @@
 /**
- * settings/config.js — 设置页读写的那几个 JSON 文件。
+ * settings/config.js - the JSON files the settings page reads and writes.
  *
- * 这里刻意不碰 ASR 的运行逻辑：asr.json 本来就会被 asr.js 按 mtime 热读，
- * video.json 也已经被 browser-time.js 读取。设置页只负责“把用户填的值安全地写进去”。
+ * This deliberately avoids ASR runtime logic: asr.js already hot-reloads asr.json by
+ * mtime, and browser-time.js already reads video.json. The settings page only has to
+ * "write the user's values in safely".
  *
- * key 只写不读：GET 永远不返回明文，POST 里空字符串表示“保持原值”。
+ * key is write-only: GET never returns the plaintext, and an empty string in a POST
+ * means "keep the existing value".
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -16,7 +18,7 @@ import { FEATURE_VERSION } from '../storyboard/features.js';
 
 const MAX_TEXT = 200;
 
-/** $DSH_HOME 或 ~/.dsh（与 asr.js 的约定一致） */
+/** $DSH_HOME or ~/.dsh (same convention as asr.js) */
 export function dshHome(env = process.env) {
   return env.DSH_HOME || join(env.USERPROFILE || env.HOME || homedir(), '.dsh');
 }
@@ -29,27 +31,28 @@ export function videoConfigPath(env = process.env) {
   return join(dshHome(env), 'video.json');
 }
 
-/** 读一个 JSON 对象；坏文件返回 {} 并留下人话错误。 */
+/** Read a JSON object; a broken file returns {} plus a plain-language error. */
 function readObject(path) {
   if (!existsSync(path)) return { data: {}, error: null, exists: false };
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8'));
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return { data: {}, error: '配置文件不是 JSON 对象', exists: true };
+      return { data: {}, error: 'config file is not a JSON object', exists: true };
     }
     return { data: raw, error: null, exists: true };
   } catch (e) {
-    return { data: {}, error: `JSON 解析失败：${e?.message ?? e}`, exists: true };
+    return { data: {}, error: `failed to parse JSON: ${e?.message ?? e}`, exists: true };
   }
 }
 
-/** 原子写；父目录不存在就建。0o600 在 Windows 上不保证 ACL，但至少不是可执行位。 */
+/** Atomic write; creates parent directories when missing. 0o600 does not guarantee ACLs
+ * on Windows, but at least never sets the executable bit. */
 function writeObject(path, data) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   try {
-    // 用 mode 0o600；Windows 会忽略一部分位，但不会把文件变成可执行。
+    // mode 0o600; Windows ignores some of the bits but never makes the file executable.
     writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
     renameSync(tmp, path);
   } finally {
@@ -59,27 +62,27 @@ function writeObject(path, data) {
 
 function text(value, field) {
   if (value === undefined) return undefined;
-  if (typeof value !== 'string') throw new Error(`${field} 必须是字符串`);
+  if (typeof value !== 'string') throw new Error(`${field} must be a string`);
   const v = value.trim();
-  if (v.length > MAX_TEXT) throw new Error(`${field} 太长（最多 ${MAX_TEXT} 字）`);
+  if (v.length > MAX_TEXT) throw new Error(`${field} is too long (max ${MAX_TEXT} characters)`);
   return v;
 }
 
 function bool(value, field) {
   if (value === undefined) return undefined;
-  if (typeof value !== 'boolean') throw new Error(`${field} 必须是布尔值`);
+  if (typeof value !== 'boolean') throw new Error(`${field} must be a boolean`);
   return value;
 }
 
 function validBaseUrl(value) {
   if (!value) return '';
   let u;
-  try { u = new URL(value); } catch { throw new Error('baseUrl 不是合法 URL'); }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('baseUrl 只支持 http/https');
+  try { u = new URL(value); } catch { throw new Error('baseUrl is not a valid URL'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('baseUrl only supports http/https');
   return value.replace(/\/+$/, '');
 }
 
-/** 设置页需要的 ASR 状态；绝不返回 key 明文。 */
+/** The ASR state the settings page needs; never returns the plaintext key. */
 export function readAsrSettings(env = process.env) {
   const path = asrConfigPath(env);
   const raw = readObject(path);
@@ -107,7 +110,7 @@ export function readAsrSettings(env = process.env) {
   };
 }
 
-/** 写入设置页字段；未知字段原样保留。 */
+/** Writes settings-page fields; unknown fields are kept as-is. */
 export function writeAsrSettings(patch = {}, env = process.env) {
   const path = asrConfigPath(env);
   const { data } = readObject(path);
@@ -129,14 +132,15 @@ export function writeAsrSettings(patch = {}, env = process.env) {
 let lnnCache = null;
 
 /**
- * 内置 LNN 模型到底能不能用。**设置页要能说实话。**
+ * Whether the bundled LNN model is actually usable. **The settings page must tell the truth.**
  *
- * 用户勾了 `lnn`、但包里模型缺失或版本对不上时，`liquid` 模式会安静地退回 hsv
- * （只写一行 `ok:false` 到日志）—— 界面上看着"已开启"，实际跑的还是 hsv。
- * 那是这个项目最恨的那类错，所以这里直接查一遍告诉界面。
+ * When the user picked `lnn` but the bundled model is missing or its version mismatches,
+ * `liquid` mode silently falls back to hsv (one `ok:false` line in the log only) - the UI
+ * shows "enabled" while hsv is what actually runs. That is exactly the class of silent
+ * mismatch this project hates most, so we probe it here and tell the UI.
  *
- * 按 mtime 缓存：设置页每改一个字段都会回一次 `/state`，而模型有 210 KB ——
- * 每次都 `JSON.parse` 一遍会让自动保存明显发涩。
+ * Cached by mtime: the settings page hits `/state` again on every field change, and the
+ * model is 210 KB - re-`JSON.parse`ing it each time makes autosave noticeably sluggish.
  *
  * @returns {{ready:boolean, reason:string|null, path:string}}
  */
@@ -146,21 +150,21 @@ export function lnnModelStatus() {
   try {
     mtime = statSync(path).mtimeMs;
   } catch {
-    return { ready: false, reason: '内置模型缺失（安装包不完整）', path };
+    return { ready: false, reason: 'bundled model missing (incomplete install)', path };
   }
   if (lnnCache && lnnCache.path === path && lnnCache.mtime === mtime) return lnnCache.value;
   let value;
   try {
     const j = JSON.parse(readFileSync(path, 'utf8'));
     if (j.featureVersion !== FEATURE_VERSION) {
-      value = { ready: false, reason: `模型特征版本 ${j.featureVersion} ≠ 当前 ${FEATURE_VERSION}`, path };
+      value = { ready: false, reason: `model feature version ${j.featureVersion} != current ${FEATURE_VERSION}`, path };
     } else if (!Array.isArray(j.heads) || !j.heads.includes('cut')) {
-      value = { ready: false, reason: '模型里没有 cut 头', path };
+      value = { ready: false, reason: "model has no 'cut' head", path };
     } else {
       value = { ready: true, reason: null, path };
     }
   } catch (e) {
-    value = { ready: false, reason: `模型读不了：${String(e?.message ?? e).slice(0, 120)}`, path };
+    value = { ready: false, reason: `failed to read model: ${String(e?.message ?? e).slice(0, 120)}`, path };
   }
   lnnCache = { path, mtime, value };
   return value;
@@ -180,14 +184,15 @@ export function readVideoSettings(env = process.env) {
     cookies: typeof raw.data.cookies === 'string' ? raw.data.cookies : '',
     storyboardAuto: !(storyboard && typeof storyboard === 'object' && storyboard.auto === false),
     /**
-     * **取帧算法**（设置页上那一个下拉）。
+     * **Frame-extraction algorithm** (the single dropdown on the settings page).
      *
-     * 面向用户只有 `hsv` / `lnn` 两个值；`shadow` 是调试档（只记日志、不改边界），
-     * 手动改过配置的人还能看到它，但设置页不主动提供 —— 它不解决问题，只攒证据。
+     * User-facing values are only `hsv` / `lnn`; `shadow` is a debug tier (log-only, never
+     * changes boundaries). Anyone who hand-edited the config still sees it, but the settings
+     * page does not offer it - it solves nothing, it only collects evidence.
      *
-     * 内部实现把这个模式叫 `liquid`（见 `shadow.js:SCENE_ALIASES`）；这里统一
-     * **对外说 lnn**，落盘也写 `lnn`，免得用户看到两个名字。
-     * 没配 = 默认 `lnn`（`shadow.js:DEFAULT_SCENE_DETECTOR`）。
+     * Internally the mode is called `liquid` (see `shadow.js:SCENE_ALIASES`); here we
+     * uniformly **call it lnn outward** and persist `lnn` too, so users never see two names.
+     * Unset = default `lnn` (`shadow.js:DEFAULT_SCENE_DETECTOR`).
      */
     sceneDetector: (() => {
       const v = String(raw.data.sceneDetector ?? '').trim().toLowerCase();
@@ -195,22 +200,24 @@ export function readVideoSettings(env = process.env) {
       if (v === 'shadow') return 'shadow';
       return 'lnn';
     })(),
-    /** 内置模型能不能用；界面据此决定要不要黄字提示。 */
+    /** Whether the bundled model is usable; the UI uses this to decide on a warning. */
     lnnModel: lnnModelStatus(),
-    // 全局默认切点门槛；null = 没设，走内核默认（mc:80）
+    // Global default cut-point threshold; null = unset, use the kernel default (mc:80)
     cutFloor: (() => {
       const n = Number(storyboard && typeof storyboard === 'object' ? storyboard.cutFloor : NaN);
       return Number.isInteger(n) && n >= 1 && n <= 255 ? n : null;
     })(),
-    /** 默认档位策略；null = 没设，走内核默认（自动选档或 compact）。 */
+    /** Default tier strategy; null = unset, use the kernel default (auto-pick or compact). */
     strategy: (() => {
       const v = storyboard && typeof storyboard === 'object' ? String(storyboard.strategy ?? '').trim() : '';
       return v || null;
     })(),
     /**
-     * 逐档映射：`{ 1: 3, 5: 4 }` 这种**只写非恒等项**的对象。
+     * Per-tier mapping: an object like `{ 1: 3, 5: 4 }` that **stores only non-identity
+     * entries**.
      *
-     * 恒等（`3: 3`）不写进文件 —— 写了也没用，只是让用户下次打开看不懂自己上次改了什么。
+     * Identity entries (`3: 3`) are not written to the file - writing them is pointless and
+     * only leaves the user unable to read their own last edit on the next visit.
      */
     tierMap: (() => {
       const m = storyboard && typeof storyboard === 'object' ? storyboard.tierMap : null;
@@ -227,9 +234,10 @@ export function readVideoSettings(env = process.env) {
       return out;
     })(),
     /**
-     * 会话里最多留多少张图 / 多少 MB（`image/offload` 的两个上限）。
-     * null = 没设，走插件默认（200 张 / 300 MB）；0 = 这一维不限。
-     * 这是**省完之后停在哪**，不是"一到就省"—— 实际会涨到 1.5 倍才动手（见 src/index.js）。
+     * How many images / how many MB may stay in the session (the two `image/offload`
+     * ceilings). null = unset, use plugin defaults (200 images / 300 MB); 0 = unlimited on
+     * that axis. This is **where eliding stops**, not "elide the moment it hits" - in
+     * practice usage grows to 1.5x before anything happens (see src/index.js).
      */
     imageTrigger: (() => {
       const n = Number(raw.data.imageTrigger);
@@ -253,7 +261,7 @@ export function writeVideoSettings(patch = {}, env = process.env) {
       next.browserPort = false;
     } else {
       const port = Number(patch.browserPort);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('browserPort 必须是 1-65535 的整数');
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('browserPort must be an integer between 1 and 65535');
       next.browserPort = port;
     }
   }
@@ -266,9 +274,10 @@ export function writeVideoSettings(patch = {}, env = process.env) {
   }
   const storyboardAuto = bool(patch.storyboardAuto, 'storyboardAuto');
   /**
-   * **取帧算法**。默认是 `lnn`，所以写 `lnn` = **删键**（文件里不留冗余默认值）；
-   * 写 `hsv` 才是显式落盘（那是要从默认退回去的选项，必须能读出来）。
-   * `liquid` 是内部老名字，收到就存成 `lnn`。
+   * **Frame-extraction algorithm**. The default is `lnn`, so writing `lnn` = **delete the
+   * key** (no redundant default left in the file); only writing `hsv` persists explicitly
+   * (it is the opt-out from the default, so it must stay readable). `liquid` is the old
+   * internal name and gets stored as `lnn`.
    */
   if (patch.sceneDetector !== undefined) {
     const v = String(patch.sceneDetector ?? '').trim().toLowerCase();
@@ -279,7 +288,7 @@ export function writeVideoSettings(patch = {}, env = process.env) {
     } else if (v === 'shadow') {
       next.sceneDetector = 'shadow';
     } else {
-      throw new Error(`取帧算法只能是 lnn 或 hsv（收到 ${v}）`);
+      throw new Error(`sceneDetector must be lnn or hsv (got ${v})`);
     }
   }
   const sbPrev = next.storyboard && typeof next.storyboard === 'object' && !Array.isArray(next.storyboard)
@@ -290,22 +299,23 @@ export function writeVideoSettings(patch = {}, env = process.env) {
     const base = next.storyboard && typeof next.storyboard === 'object' && !Array.isArray(next.storyboard)
       ? next.storyboard
       : {};
-    // 空 / 0 = 清掉这项，恢复内核默认
+    // empty / 0 = clear this entry and restore the kernel default
     if (patch.cutFloor === '' || patch.cutFloor === null || Number(patch.cutFloor) === 0) {
       const { cutFloor: _drop, ...rest } = base;
       next.storyboard = rest;
     } else {
       const n = Number(patch.cutFloor);
-      if (!Number.isInteger(n) || n < 1 || n > 255) throw new Error('cutFloor 必须是 1-255 的整数');
+      if (!Number.isInteger(n) || n < 1 || n > 255) throw new Error('cutFloor must be an integer between 1 and 255');
       next.storyboard = { ...base, cutFloor: n };
     }
   }
 
   /**
-   * 会话图片省略的两个上限（顶层键，和 `mediaMaxMb` 同级）。
+   * The two session image-elision ceilings (top-level keys, siblings of `mediaMaxMb`).
    *
-   * `0` 是**有意义的取值**（这一维不限），所以不能像 cutFloor 那样把 0 当"清掉"；
-   * 空串 / null 才是"恢复默认"（删键，走插件默认 200 张 / 300 MB）。
+   * `0` is a **meaningful value** (unlimited on that axis), so unlike cutFloor it must not
+   * be treated as "clear"; an empty string / null means "restore default" (delete the key,
+   * fall back to plugin defaults 200 images / 300 MB).
    */
   for (const key of ['imageTrigger', 'imageKeep']) {
     if (patch[key] === undefined) continue;
@@ -314,27 +324,30 @@ export function writeVideoSettings(patch = {}, env = process.env) {
       continue;
     }
     const n = Number(patch[key]);
-    if (!Number.isInteger(n) || n < 0 || n > 2000) throw new Error(`${key} 必须是 0-2000 的整数`);
+    if (!Number.isInteger(n) || n < 0 || n > 2000) throw new Error(`${key} must be an integer between 0 and 2000`);
     next[key] = n;
   }
 
   /**
-   * 触发线必须大于留底 —— 否则一到线就想省，结果发现"本来就不该省"。
-   * 这里**直接拒绝**而不是自动夹住：设置页正在编辑，用户需要知道是哪两个数打架。
-   * （插件加载时的 tuning.js 那条路是"夹住 + warn"，因为那时用户不在场。）
+   * The trigger must exceed the keep floor - otherwise eliding fires at the line only to
+   * discover there was nothing worth eliding. Here we **reject outright** instead of
+   * clamping: the settings page is mid-edit, and the user needs to know which two numbers
+   * conflict. (The tuning.js path at plugin load time clamps + warns, because no user is
+   * present then.)
    */
   {
     const t = next.imageTrigger === undefined ? 300 : Number(next.imageTrigger);
     const k = next.imageKeep === undefined ? 100 : Number(next.imageKeep);
     if (Number.isInteger(t) && Number.isInteger(k) && t > 0 && k >= t) {
-      throw new Error(`保留张数（${k}）必须小于触发线（${t}）`);
+      throw new Error(`imageKeep (${k}) must be smaller than imageTrigger (${t})`);
     }
   }
   /**
-   * 默认档位策略 / 逐档映射。
+   * Default tier strategy / per-tier mapping.
    *
-   * 空值（`''` / `{}`）是**清掉这一项**：设置页把它切回"不指定"时要能真的删掉，
-   * 否则文件里留一个空对象，下次读出来还得再判一次。
+   * Empty values (`''` / `{}`) mean **clear this entry**: when the settings page switches
+   * back to "not specified" it must actually be deleted, otherwise an empty object lingers
+   * in the file and every later read has to re-handle it.
    */
   if (patch.strategy !== undefined) {
     const base = next.storyboard && typeof next.storyboard === 'object' && !Array.isArray(next.storyboard)
@@ -357,10 +370,10 @@ export function writeVideoSettings(patch = {}, env = process.env) {
         const from = Number(k);
         const to = Number(v);
         if (!Number.isInteger(from) || from < 1 || from > 8) {
-          throw new Error(`tierMap 的档位必须是 1-8 的整数（收到 ${k}）`);
+          throw new Error(`tierMap keys must be integers between 1 and 8 (got ${k})`);
         }
         if (!Number.isInteger(to) || to < 1 || to > 8) {
-          throw new Error(`tierMap 的目标档位必须是 1-8 的整数（收到 ${v}）`);
+          throw new Error(`tierMap values must be integers between 1 and 8 (got ${v})`);
         }
         if (from !== to) clean[from] = to;
       }
@@ -377,7 +390,7 @@ export function writeVideoSettings(patch = {}, env = process.env) {
   return readVideoSettings(env);
 }
 
-/** 页面展示文件路径，但不把整个文件内容送给浏览器。 */
+/** The page shows file paths but never ships whole file contents to the browser. */
 export function configPaths(env = process.env) {
   return { asr: asrConfigPath(env), video: videoConfigPath(env), home: dshHome(env) };
 }

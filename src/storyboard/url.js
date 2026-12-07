@@ -1,12 +1,15 @@
 /**
- * url.js — 链接的判别、白名单与归一化。**零依赖叶子**，谁都能用。
+ * url.js — link validation, allowlist, and normalization. **Zero-dependency leaf**, safe
+ * for anyone to import.
  *
- * 从 fetch.js 拆出来的：`direct-url.js` 和 `fetch.js` 都要用，放在任何一边都会成环。
- * 三个函数看起来琐碎，但每一条规则都有事故背景（见各自的注释），所以它们值得单独一个文件
- * —— 改这里的规则等于改"什么算同一条视频"，不该埋在取流代码中间。
+ * Split out of fetch.js: both `direct-url.js` and `fetch.js` need it, and keeping it on
+ * either side would create a cycle. The three functions look trivial, but every rule has
+ * an incident behind it (see the per-function comments), so they deserve a file of their
+ * own — changing rules here means changing "what counts as the same video", which should
+ * not be buried in stream-fetching code.
  */
 
-/** 是不是 http(s) 链接。其它一切（含 file://、裸路径）都按本地文件处理。 */
+/** Is this an http(s) URL? Everything else (including file:// and bare paths) is treated as a local file. */
 export function isHttpUrl(value) {
   if (typeof value !== 'string') return false;
   if (!/^https?:\/\//i.test(value.trim())) return false;
@@ -18,26 +21,26 @@ export function isHttpUrl(value) {
   }
 }
 
-/** 内网/保留网段：v4 用 [基址, 前缀长度]，v6 单独判（见 `v6IsPrivate`）。 */
+/** Private/reserved ranges: v4 as [base, prefix length]; v6 judged separately (see `v6IsPrivate`). */
 const V4_BLOCKS = [
-  [0x00000000, 8],    // 0.0.0.0/8      "本网络"
+  [0x00000000, 8],    // 0.0.0.0/8      "this network"
   [0x0a000000, 8],    // 10.0.0.0/8
   [0x64400000, 10],   // 100.64.0.0/10  CGNAT
   [0x7f000000, 8],    // 127.0.0.0/8
-  [0xa9fe0000, 16],   // 169.254.0.0/16 链路本地 + 云元数据
+  [0xa9fe0000, 16],   // 169.254.0.0/16 link-local + cloud metadata
   [0xac100000, 12],   // 172.16.0.0/12
   [0xc0000000, 24],   // 192.0.0.0/24
   [0xc0000200, 24],   // 192.0.2.0/24   TEST-NET-1
-  [0xc0586300, 24],   // 192.88.99.0/24 6to4 中继
+  [0xc0586300, 24],   // 192.88.99.0/24 6to4 relay
   [0xc0a80000, 16],   // 192.168.0.0/16
-  [0xc6120000, 15],   // 198.18.0.0/15  基准测试网段
+  [0xc6120000, 15],   // 198.18.0.0/15  benchmarking range
   [0xc6336400, 24],   // 198.51.100.0/24 TEST-NET-2
   [0xcb007100, 24],   // 203.0.113.0/24 TEST-NET-3
-  [0xe0000000, 4],    // 224.0.0.0/4    组播
-  [0xf0000000, 4],    // 240.0.0.0/4    保留 + 广播
+  [0xe0000000, 4],    // 224.0.0.0/4    multicast
+  [0xf0000000, 4],    // 240.0.0.0/4    reserved + broadcast
 ];
 
-/** 单标签主机名（`nas`、`router`、`intranet`）只可能解析到内网 —— 公网没有这种名字。 */
+/** Single-label hostnames (`nas`, `router`, `intranet`) can only resolve to an intranet — the public internet has no such names. */
 const PRIVATE_NAME = [
   /^localhost$/i,
   /\.localhost$/i,
@@ -47,8 +50,8 @@ const PRIVATE_NAME = [
 ];
 
 /**
- * 归一化主机名：去方括号、去**尾随点**（`localhost.` 是合法写法，也是绕过点）。
- * 归到小写后再判，否则 `LOCALHOST` 又是一条漏网的。
+ * Normalize a hostname: strip brackets and **trailing dots** (`localhost.` is legal syntax,
+ * and also a bypass). Lowercase before judging, otherwise `LOCALHOST` slips through.
  */
 export function normalizeHost(hostname) {
   return String(hostname).trim().toLowerCase()
@@ -62,12 +65,14 @@ function v4IsPrivate(ip) {
 }
 
 /**
- * 把 `::ffff:7f00:1` 这类展开成 8 个 16 位组；带点分尾（`::ffff:127.0.0.1`）也吃。
+ * Expand things like `::ffff:7f00:1` into 8 16-bit groups; a dotted tail
+ * (`::ffff:127.0.0.1`) is accepted too.
  *
- * ⚠️ 点分尾永远落在**最后两组**。`[::ffff:127.0.0.1]` 走 URL 会被 WHATWG 归一成
- * `[::ffff:7f00:1]`，所以走链接这条路不暴露这个顺序问题；但 `dns.lookup()` 回来的
- * AAAA 原文就是带点的（`family:6, address:'::ffff:127.0.0.1'`），那是**解析层**
- * —— 恰是这层要拦的地方，所以顺序必须对。
+ * ⚠️ The dotted tail always lands in the **last two groups**. `[::ffff:127.0.0.1]` passed
+ * through a URL is WHATWG-normalized to `[::ffff:7f00:1]`, so the link path never exposes
+ * this ordering problem; but the raw AAAA from `dns.lookup()` comes back dotted
+ * (`family:6, address:'::ffff:127.0.0.1'`) — that is the **resolution layer**, exactly
+ * where this must block, so the ordering has to be right.
  */
 function expandV6(raw) {
   let ip = String(raw).replace(/^\[|\]$/g, '');
@@ -77,11 +82,11 @@ function expandV6(raw) {
     const oct = tail[1].split('.').map(Number);
     if (!oct.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return null;
     tailGroups = [(oct[0] << 8) | oct[1], (oct[2] << 8) | oct[3]];
-    // 去掉点分那一段后只剩一个尾随冒号，它属于 `::`，不是分隔符
+    // After removing the dotted segment one trailing colon remains; it belongs to `::`, not a separator
     ip = ip.slice(0, -tail[1].length).replace(/:$/, '');
   }
   const parts = ip.split('::');
-  if (parts.length > 2) return null; // 两个以上 `::` 是非法写法
+  if (parts.length > 2) return null; // more than one `::` is invalid syntax
   const [head, rest] = parts;
   const toGroups = (s) => s.split(':').filter(Boolean)
     .map((g) => (/^[0-9a-f]{1,4}$/i.test(g) ? parseInt(g, 16) : NaN));
@@ -89,7 +94,7 @@ function expandV6(raw) {
   const right = rest === undefined ? [] : toGroups(rest);
   if ([...left, ...right].some((n) => Number.isNaN(n))) return null;
   if (rest === undefined) {
-    // 没有 `::`：组数必须正好凑满 8（点分尾算两组）
+    // No `::`: the group count must fill exactly 8 (dotted tail counts as two groups)
     return left.length + tailGroups.length === 8 ? [...left, ...tailGroups] : null;
   }
   const fill = 8 - left.length - right.length - tailGroups.length;
@@ -98,23 +103,25 @@ function expandV6(raw) {
 }
 
 /**
- * v6 私有判据：`::`、`::1`、fe80::/10、fc00::/7，以及**IPv4 映射/兼容地址**。
- * 最后一条是本轮事故的主角：`http://[::ffff:127.0.0.1]/` 的 hostname 是 `[::ffff:7f00:1]`，
- * 正则白名单看它就是个普通 v6，于是回环被放过去了（AploSec 2026-12-03 报告）。
+ * v6 private criteria: `::`, `::1`, fe80::/10, fc00::/7, plus **IPv4-mapped/compatible
+ * addresses**. The last one starred in this round's incident: `http://[::ffff:127.0.0.1]/`
+ * has hostname `[::ffff:7f00:1]`, which the regex allowlist reads as an ordinary v6, so
+ * loopback slipped through (AploSec 2026-12-03 report).
  */
 function v6IsPrivate(raw) {
   const g = expandV6(raw);
   if (!g) return false;
   if (g.every((x) => x === 0)) return true;                       // ::
   if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1
-  if ((g[0] & 0xffc0) === 0xfe80) return true;                    // fe80::/10 链路本地
+  if ((g[0] & 0xffc0) === 0xfe80) return true;                    // fe80::/10 link-local
   if ((g[0] & 0xfe00) === 0xfc00) return true;                    // fc00::/7 ULA
   if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0xffff || g[5] === 0)) {
-    // ::ffff:a.b.c.d（映射）与 ::a.b.c.d（兼容）
+    // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible)
     const v4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
     return v4IsPrivate(v4);
   }
-  // 64:ff9b::/96（NAT64）与 2002::/16（6to4）：地址里嵌着一段 v4，内嵌的 v4 是内网就一起拒
+  // 64:ff9b::/96 (NAT64) and 2002::/16 (6to4): the address embeds a v4 segment; if that
+  // embedded v4 is private, reject it too
   if (g[0] === 0x0064 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) {
     return v4IsPrivate(`${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
   }
@@ -124,7 +131,7 @@ function v6IsPrivate(raw) {
   return false;
 }
 
-/** 一个字面地址是不是内网（v4 / v6 都吃，非 IP 一律 false）。 */
+/** Is a literal address private (handles v4 / v6; anything not an IP is false). */
 export function isPrivateAddress(raw) {
   const host = normalizeHost(raw);
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return v4IsPrivate(host);
@@ -137,17 +144,19 @@ function hostIsPrivateLiteral(hostname) {
   if (!host) return true;
   if (isPrivateAddress(host)) return true;
   if (PRIVATE_NAME.some((re) => re.test(host))) return true;
-  // 没有点、又不是 IP ⇒ 单标签内网名
+  // No dot and not an IP ⇒ single-label intranet name
   if (!host.includes('.') && !/:/.test(host)) return true;
   return false;
 }
 
 /**
- * 允许的链接：只放 http(s)，且**拒绝内网地址**。
- * 理由不是洁癖 —— yt-dlp 会把链接交给 ffmpeg，一个 169.254.169.254 就能把云元数据读出来。
+ * Allowed links: http(s) only, and **private addresses are refused**.
+ * The reason is not fastidiousness — yt-dlp hands the URL to ffmpeg, and one
+ * 169.254.169.254 is enough to read cloud metadata.
  *
- * 这里只判**字面量**（同步、无 IO）。域名解析出来是内网的（`nas.example.com → 10.0.0.5`）
- * 得用 `assertFetchableUrlResolved`，异步那版才是给真正要发请求的地方用的。
+ * This checks the **literal** only (sync, no IO). Hostnames that resolve to a private
+ * address (`nas.example.com → 10.0.0.5`) need `assertFetchableUrlResolved`; the async
+ * version is what truly request-sending call sites must use.
  */
 export function assertFetchableUrl(raw) {
   const value = String(raw).trim();
@@ -162,13 +171,16 @@ export function assertFetchableUrl(raw) {
 }
 
 /**
- * 同上，但**把域名解析出来再判一遍**。
+ * Same as above, but **resolves the hostname and judges that too**.
  *
- * 为什么必须有这一版：字面量检查挡不住 `http://evil.example/`（A 记录指向 127.0.0.1）。
- * 发给 yt-dlp 之前必须走这里 —— 否则"守卫生效"只是错觉。
+ * Why this version must exist: the literal check cannot catch `http://evil.example/`
+ * (an A record pointing at 127.0.0.1). Anything handed to yt-dlp must go through here —
+ * otherwise "the guard is active" is an illusion.
  *
- * 残留风险（已写进 SECURITY.md）：DNS rebinding（解析时公网、连接时内网）和 yt-dlp
- * 自己跟随的 30x 跳转，本层看不到。要彻底堵得在连接层过滤，成本远大于收益。
+ * Residual risk (documented in SECURITY.md): DNS rebinding (public at resolution time,
+ * private at connection time) and the 30x redirects yt-dlp follows on its own are invisible
+ * to this layer. Closing them fully means filtering at the connection layer — cost far
+ * above benefit.
  */
 export async function assertFetchableUrlResolved(raw, { lookup } = {}) {
   const value = assertFetchableUrl(raw);
@@ -181,7 +193,8 @@ export async function assertFetchableUrlResolved(raw, { lookup } = {}) {
   try {
     addrs = await resolve(host, { all: true, verbatim: true });
   } catch {
-    return value; // 解析不了 ⇒ 握手也失败，交给 yt-dlp 报原始错误，别在这里编个假错
+    return value; // unresolvable ⇒ the handshake would fail too; let yt-dlp report the
+                  // original error instead of inventing a fake one here
   }
   for (const a of Array.isArray(addrs) ? addrs : [addrs]) {
     if (a?.address && isPrivateAddress(a.address)) {
@@ -192,8 +205,9 @@ export async function assertFetchableUrlResolved(raw, { lookup } = {}) {
 }
 
 /**
- * 归一化链接，用来做缓存键。
- * 去掉站外跟踪参数（B 站会带一长串 spm_id_from），但**保留 `p`**（分P），否则不同 P 会撞同一个键。
+ * Normalize a URL for use as a cache key.
+ * Drops off-site tracking params (Bilibili appends a long spm_id_from tail), but **keeps
+ * `p`** (the part number) — otherwise different parts would collide on one key.
  */
 export function normalizeUrl(raw) {
   try {

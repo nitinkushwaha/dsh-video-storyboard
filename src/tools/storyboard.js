@@ -1,8 +1,8 @@
 /**
- * tools/storyboard.js — `video_storyboard` 的 execute。
+ * tools/storyboard.js - execute for `video_storyboard`.
  *
- * 参数 → runStoryboard 选项全在 board.js 的 `boardOptions(args, {kind:'board'})` 里，
- * 这里只补一个"清单分页"的 cellRange。
+ * args -> runStoryboard options all live in board.js's `boardOptions(args, {kind:'board'})`;
+ * this wrapper only adds a "sheet pagination" cellRange.
  */
 
 import { boardOptions } from '../storyboard/board.js';
@@ -17,4 +17,3 @@ export function execute(ctx, args) {
     args.cellRange ?? null,
   );
 }
-

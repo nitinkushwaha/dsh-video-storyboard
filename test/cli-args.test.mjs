@@ -1,9 +1,10 @@
 /**
- * cli-args.test.mjs —— 参数解析必须把「不认识的开关」交出来。
+ * cli-args.test.mjs — the argument parser must hand over "unknown switches".
  *
- * 背景：0.6 删掉了 `--cells` / `--sheets` / `--need`，但教程和用户脚本里还留着老写法。
- * 解析器照收不误、谁都不看，于是 `--cells 9` 静默变成「参数没生效」，用户只会觉得
- * 「格子数怎么不受控」。这里钉住 `$unknown`，让 CLI 能当场喊一声。
+ * Background: 0.6 removed `--cells` / `--sheets` / `--need`, but tutorials and user scripts
+ * still carry the old spellings. The parser accepts them all and nobody reads them, so
+ * `--cells 9` silently becomes "the flag did nothing" and users just wonder why the cell
+ * count is out of control. This test pins `$unknown` so the CLI can call it out on the spot.
  */
 
 import test from 'node:test';
@@ -13,7 +14,7 @@ import { args } from '../bin/_args.mjs';
 
 const DEFAULTS = { frames: 0, strategy: null, 'dry-run': false };
 
-test('args: 认识的长在 defaults 上，不进 $unknown', () => {
+test('args: known keys live on defaults, never enter $unknown', () => {
   const o = args(['a.mp4', '--frames', '16', '--dry-run'], DEFAULTS);
   assert.deepEqual(o._, ['a.mp4']);
   assert.equal(o.frames, '16');
@@ -21,20 +22,20 @@ test('args: 认识的长在 defaults 上，不进 $unknown', () => {
   assert.deepEqual(o.$unknown, []);
 });
 
-test('args: 0.6 已删的 --cells 要被记下来', () => {
+test('args: --cells, removed in 0.6, must be recorded', () => {
   const o = args(['a.mp4', '--cells', '9'], DEFAULTS);
   assert.deepEqual(o.$unknown, ['cells']);
-  // 照收但不该被任何下游当真：值还在，只是没人读
+  // accepted, but no downstream should treat it as real: the value is there, nobody reads it
   assert.equal(o.cells, '9');
 });
 
-test('args: 多个未知开关全部列出，裸参不影响判断', () => {
+test('args: all unknown switches are listed; bare positionals do not affect the check', () => {
   const o = args(['--cells', '9', 'a.mp4', '--need', '5', '--frames', '16'], DEFAULTS);
   assert.deepEqual(o.$unknown, ['cells', 'need']);
   assert.deepEqual(o._, ['a.mp4']);
 });
 
-test('args: 带 = 的写法不在支持范围内（会当成值），至少不能崩', () => {
+test('args: the = syntax is unsupported (treated as a value); it must at least not crash', () => {
   const o = args(['--frames=16'], DEFAULTS);
   assert.deepEqual(o.$unknown, ['frames=16']);
 });

@@ -1,35 +1,40 @@
 /**
- * danmaku.js — `video_danmaku`：把上千条弹幕**整理成可读的一张表**（issue #98）。
+ * danmaku.js — `video_danmaku`: turns thousands of danmaku into **one readable table** (issue #98).
  *
- * ## 为什么不是"只留出现 ≥2 次的"
+ * ## Why not "keep only lines seen >= 2 times"
  *
- * 提议者给的默认策略是「≥2 次的组进正文，单次出现的只挑几条」。在三种片子上实测之后，
- * 这条策略只对**一类**片子成立：
+ * The proposer's default policy was "groups seen >=2 times go into the body; single occurrences only
+ * a hand-picked few". Measured on three kinds of videos, that policy holds for **one class** only:
  *
- * | 片子 | 条数 | 组数 | Top10 组覆盖率 | ≥6 次组平均字数 |
+ * | Video | Rows | Groups | Top-10 group coverage | Avg chars of >=6-hit groups |
  * |---|---|---|---|---|
- * | 知识/评测 | 733 | 579 | **16%** | 3.7 字 |
- * | 应援 PV | 1200 | 171 | **80%** | 9.9 字 |
- * | 饭圈纪录片 | 9600 | 3561 | 16% | 61.2 字 |
+ * | Knowledge/review | 733 | 579 | **16%** | 3.7 |
+ * | Fan-support PV | 1200 | 171 | **80%** | 9.9 |
+ * | Fandom documentary | 9600 | 3561 | 16% | 61.2 |
  *
- * - **知识/评测（分散型）**：高频全是「？」「吓哭了」「借过一下」这种零信息噪声，
- *   真正的信息在长尾 —— 几十字的真实讨论，每条只出现一次；
- * - **应援/打榜（集中型）**：高频就是正文本体（「阳之力鸣人」×395），长尾反而是复读残渣。
+ * - **Knowledge/review (scattered)**: the high-frequency end is pure zero-information noise —
+ *   lone "?" marks, "I'm crying", "'scuse me" — while the real information sits in the long tail:
+ *   genuine discussions tens of chars long, each appearing exactly once;
+ * - **Fan support / chart-running (concentrated)**: the high-frequency end IS the body (one fan
+ *   chant alone hit ×395); the long tail is just chant residue.
  *
- * 所以排序键不能是单一的。这里先算 **Top10 组覆盖率**（一次 Counter 就有），
- * >50% 判集中型、否则判分散型，两种形态给不同的正文。
+ * So a single sort key cannot work. Compute **top-10 group coverage** first (one Counter pass),
+ * judge concentrated when >50% and scattered otherwise, and give the two shapes different bodies.
  *
- * ## 「出现 2–5 次」这一层为什么要单独说出来
+ * ## Why the "seen 2–5 times" layer is called out separately
  *
- * 它在三种片子上都只是中间地带（占 8%–18% 条数、4.5–47 字）：既不是「大家都在喊」，
- * 也不是「有个人认真说了一句」。留它只会把一句 4.5 字的「哈哈」请进正文 ——
- * 所以默认不列，但**报出条数**，别让它悄悄消失。
+ * On all three videos it is only middle ground (8%–18% of rows, 4.5–47 chars): neither "everyone
+ * is shouting it" nor "one person said something earnest". Keeping it would just usher a 4.5-char
+ * "haha" into the body — so by default it is not listed, but its **row count is reported**; never
+ * let it vanish silently.
  *
- * ## 和 `video_index` 一样，这是"不解码的旁路数据"
+ * ## Like `video_index`, this is "side-channel data, no decoding needed"
  *
- * 走 `comment.bilibili.com/<cid>.xml`（十几年的老接口，免登录），不需要下载视频。
- * ⚠️ 它**不是全量**：122,756 条弹幕的视频只给到 9,600 条（7.8%）。所以返回里必须
- * 报「站上 N 条 / 取到 M 条」，M/N 太小时提示这是抽样 —— 否则会被当成"这部片子没人聊"。
+ * It reads `comment.bilibili.com/<cid>.xml` (an endpoint over a decade old, no login), so the video
+ * itself never needs downloading.
+ * ⚠️ It is **not the full set**: a video with 122,756 danmaku yields only 9,600 (7.8%). So the
+ * result must report "N on site / M fetched", and when M/N is small say this is a sample —
+ * otherwise it gets read as "nobody talked about this video".
  */
 
 import { parseBvid } from './sprite-index.js';
@@ -39,10 +44,10 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const REFERER = 'https://www.bilibili.com/';
 const TIMEOUT_MS = 30_000;
 
-/** 集中型 / 分散型的分界：Top10 组占了全片多少条。实测 16% / 80% 分得很开。 */
+/** Concentrated/scattered threshold: how much of the video the top-10 groups cover. Measured 16% / 80% — cleanly separated. */
 export const CONCENTRATED_AT = 0.5;
 
-/** XML 实体。弹幕正文里 `&lt;` `&amp;` 很常见（表情、颜文字），不还原会原样显示成 `&lt;`。 */
+/** XML entities. Danmaku bodies are full of `&lt;` / `&amp;` (emoticons, kaomoji); undecoded they display literally as `&lt;`. */
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 
 function decodeXml(text) {
@@ -58,10 +63,11 @@ function decodeXml(text) {
 }
 
 /**
- * 解析 B 站弹幕 XML。
+ * Parse Bilibili danmaku XML.
  *
- * `p` 字段是逗号分隔的一串，位置**不能按名字取**（接口不给字段名）：
- * `[0]=秒 [1]=模式 [2]=字号 [3]=色 [4]=时间戳 [5]=池 [6]=用户hash [7]=dmid [8]=权重`。
+ * The `p` field is a comma-separated list whose positions must be read **by index** (the API gives
+ * no field names):
+ * `[0]=seconds [1]=mode [2]=font size [3]=color [4]=timestamp [5]=pool [6]=user hash [7]=dmid [8]=weight`.
  *
  * @returns {{t:number, mode:number, pool:number, text:string}[]}
  */
@@ -82,11 +88,12 @@ export function parseDanmakuXml(xml) {
 }
 
 /**
- * 归一化：**NFKC → 去空白 → 小写**。
+ * Normalization: **NFKC → strip whitespace → lowercase**.
  *
- * 顺序和"必须做 NFKC"这两点都是实测来的：`？`(17 次) 与 `?`(7 次) 不做 NFKC 就是两个组，
- * 各进各的档，两个都进不了高频榜；做了 NFKC 合并成 24 次直接进第一。
- * `man！` / `man` / `man?` 同理。
+ * Both the order and "NFKC is mandatory" come from measurement: without NFKC, a fullwidth question
+ * mark (17 hits) and the ASCII "?" (7 hits) are two separate groups, each missing the high-frequency
+ * list; with NFKC they merge into 24 hits and land first. Same for "man" typed with a fullwidth
+ * exclamation mark vs ASCII: all normalize to `man!`.
  */
 export function normalizeDanmaku(text) {
   return String(text ?? '')
@@ -95,16 +102,23 @@ export function normalizeDanmaku(text) {
     .toLowerCase();
 }
 
-/** 强特征：出现就该剔（联系方式 / 引流业务词）。 */
-const AD_STRONG = /1[3-9]\d{9}|(绿泡|微信|vx|v信|企鹅|qq)\s*[:：]?\s*[0-9a-z_-]{5,}|直充|代充|接单|代刷|包过|代练|接单群/i;
+/** Strong signals: drop the row on sight (contact info / promo business terms). */
+// Gloss for the \u-escaped pattern literals: lv-pao (green-bubble) | weixin (WeChat) | vx | v-xin |
+// qi-e (penguin/QQ) | qq — zhi-chong (top-up) | dai-chong (proxy top-up) | jie-dan (take orders) |
+// dai-shua (paid boosting) | bao-guo (guaranteed pass) | dai-lian (rank boosting) | jie-dan-qun
+// (order-taking group). The fullwidth colon matches ad lines like "WeChat: abc123".
+const AD_STRONG = /1[3-9]\d{9}|(\u7eff\u6ce1|\u5fae\u4fe1|vx|v\u4fe1|\u4f01\u9e45|qq)\s*[:\uff1a]?\s*[0-9a-z_-]{5,}|\u76f4\u5145|\u4ee3\u5145|\u63a5\u5355|\u4ee3\u5237|\u5305\u8fc7|\u4ee3\u7ec3|\u63a5\u5355\u7fa4/i;
 /**
- * 弱特征：**单独命中不算**。实测教训：裸匹配「主页」会把
- * 「我去居然是重返未来1999的**主页**背景音乐」判成广告。
- * 只有同一句里还有长数字串/联系方式形状时才算。
+ * Weak signals: **a hit alone never kills a row**. Measured lesson: naively matching the "home
+ * page" keyword flagged the innocent line about "the background music of that game's home page"
+ * as an ad.
+ * A weak signal only counts when the same line also carries a long digit run / contact-info shape.
  */
-const AD_WEAK = /私信|加我|加微|看我主页|主页有|关注我/;
+// Gloss for the \u-escaped pattern literals: si-xin (DM me) | jia-wo (add me) | jia-wei (add WeChat)
+// | kan-wo-zhu-ye (see my home page) | zhu-ye-you (home page has) | guan-zhu-wo (follow me).
+const AD_WEAK = /\u79c1\u4fe1|\u52a0\u6211|\u52a0\u5fae|\u770b\u6211\u4e3b\u9875|\u4e3b\u9875\u6709|\u5173\u6ce8\u6211/;
 
-/** 这一条算不算引流。两级判据，弱特征必须有"号码形状"陪跑。 */
+/** Is this row promo spam? Two-level test; a weak signal must come with a "phone-number shape". */
 export function isAd(text) {
   const s = String(text ?? '');
   if (AD_STRONG.test(s)) return true;
@@ -119,7 +133,8 @@ const fmtTime = (sec) => {
 };
 
 /**
- * 合并 + 判型 + 挑正文。**纯函数**（输入已经解析好的弹幕，不碰网络），好测。
+ * Merge + verdict + body selection. **Pure function** (takes already-parsed danmaku rows, never
+ * touches the network), which keeps it easy to test.
  *
  * @param {{t:number,mode:number,pool:number,text:string}[]} rows
  * @param {{topShort?:number, minChars?:number, maxLong?:number, filterAds?:boolean}} [o]
@@ -133,7 +148,7 @@ export function summarizeDanmaku(rows, { topShort = 20, minChars = 10, maxLong =
     else kept.push(r);
   }
 
-  /** key = 归一化后的文本；值带上首末时间与代表文本（取最长的那条，它最完整） */
+  /** key = normalized text; the value carries first/last times and a representative text (the longest row, as the most complete) */
   const groups = new Map();
   for (const r of kept) {
     const key = normalizeDanmaku(r.text);
@@ -154,20 +169,23 @@ export function summarizeDanmaku(rows, { topShort = 20, minChars = 10, maxLong =
   const top10 = list.slice(0, 10).reduce((n, g) => n + g.count, 0);
   const coverage = total > 0 ? top10 / total : 0;
 
-  // 集中型：高频就是正文（应援/打榜）；分散型：长尾长句才是正文（知识/评测）
+  // Concentrated: high frequency IS the body (fan support / chart-running); scattered: long-tail
+  // long lines are the body (knowledge / review)
   const concentrated = coverage > CONCENTRATED_AT;
   const shortGroups = list.filter((g) => g.count >= 2).slice(0, Math.max(0, topShort));
-  // 长句：**只出现一次也留** —— 这正是"那条认真说的话"
+  // Long lines: **kept even when seen only once** — that is exactly "the one earnest remark"
   const longAll = [...groups.values()]
     .filter((g) => g.count === 1 && [...g.key].length >= minChars)
     .sort((a, b) => a.first - b.first);
 
   /**
-   * 长句**必须封顶**：实测一条饭圈纪录片（9600 条样本）有 1173 条长句，
-   * 全列出来是 5.2 万字 —— 一次工具调用就把上下文干掉一半，而且后半段没人会读。
+   * Long lines **must be capped**: a measured fandom documentary (9,600-row sample) had 1,173 long
+   * lines — listing them all is ~52k chars; one tool call burns half the context window and nobody
+   * reads the second half anyway.
    *
-   * 超出时**按时间等间隔抽**，不是取前 N 条：取前 N 只能看到开头那几分钟，
-   * 对"这片子后面在聊什么"一无所知。抽样要说出来，别让人以为那就是全部。
+   * Past the cap, **sample at even time intervals** — never "first N": first-N only shows the
+   * opening minutes and says nothing about what the rest of the video discusses. Disclose the
+   * sampling so nobody mistakes it for the whole.
    */
   const capped = Math.max(0, Math.min(Number(maxLong) || 0, longAll.length));
   const longTail = capped === longAll.length
@@ -195,50 +213,51 @@ export function summarizeDanmaku(rows, { topShort = 20, minChars = 10, maxLong =
 }
 
 /**
- * 印成给模型看的文本。
+ * Render as text for the model.
  *
- * 不同形态**正文顺序不同**：集中型先说高频（那是内容），分散型先说长句（那是信息）。
- * 硬套一个顺序等于每次都让模型读一半噪声。
+ * Body order differs by shape: concentrated leads with high frequency (that is the content),
+ * scattered leads with long lines (that is the information). Forcing one fixed order makes the
+ * model read half noise every time.
  */
 export function formatDanmaku(report, meta = {}) {
   const lines = [];
   const { stats = null } = meta;
   /**
-   * 抽样比例只在**真的少了**的时候报。
+   * Report the sampling ratio only when **it is really short**.
    *
-   * 实测有个反例：站上 `stat.danmaku` 是 730，XML 取到 733（100.4%）—— 那个字段
-   * 不是"总条数"，是"当前可见/过审的条数"。所以比例 ≥ 98% 时不提这件事，
-   * 免得输出一个"102%"让人以为算错了。
+   * Measured counterexample: `stat.danmaku` said 730 on site while XML yielded 733 (100.4%) — that
+   * field is not "total rows", it is "currently visible/approved rows". So at >= 98% say nothing,
+   * lest the output show a "102%" that looks like a computation bug.
    */
   const sampling = stats && stats.danmaku > 0 ? report.rawTotal / stats.danmaku : null;
   const sampled = sampling !== null && sampling < 0.98;
 
-  lines.push(`弹幕：取到 ${report.rawTotal} 条`
-    + (sampled ? `（站上 ${stats.danmaku} 条，本次 ${(sampling * 100).toFixed(1)}%）` : '')
-    + `，去重后 ${report.groupCount} 组。`);
-  lines.push(`Top10 组覆盖 ${(report.coverage * 100).toFixed(0)}% 的条数 → `
+  lines.push(`Danmaku: fetched ${report.rawTotal} rows`
+    + (sampled ? ` (site shows ${stats.danmaku}, this fetch ${(sampling * 100).toFixed(1)}%)` : '')
+    + `; ${report.groupCount} groups after dedup.`);
+  lines.push(`Top-10 groups cover ${(report.coverage * 100).toFixed(0)}% of rows → `
     + (report.concentrated
-      ? '**集中型**（打榜/应援/刷屏）：高频就是内容本身。'
-      : '**分散型**（知识/评测/讨论）：高频多是情绪噪声，长句才是信息。'));
+      ? '**Concentrated** (chart-runs / fan support / spam): the high-frequency lines ARE the content.'
+      : '**Scattered** (knowledge / review / discussion): high frequency is mostly emotional noise; the long lines carry the information.'));
 
   /**
-   * 抽样提示：122,756 条只给到 9,600 条（7.8%）是实测过的。
-   * 不说这句，模型会把"取到的这些"当成"全部观众在说什么"。
+   * Sampling note: 122,756 on site yielding only 9,600 (7.8%) is a measured case.
+   * Without it the model takes "what was fetched" as "everything the audience said".
    */
   if (sampling !== null && sampled) {
-    lines.push(`⚠ 这是**接口抽样**，不是全量：站上 ${stats.danmaku} 条只取到 ${report.rawTotal} 条`
-      + `（${(sampling * 100).toFixed(1)}%）。别拿它做"多少人在说 X"这类统计。`);
+    lines.push(`⚠ This is an **API sample**, not the full set: only fetched ${report.rawTotal} of the ${stats.danmaku} on site`
+      + ` (${(sampling * 100).toFixed(1)}%). Don't use it for "how many viewers said X" statistics.`);
   }
 
   const table = (groups, title) => {
     if (groups.length === 0) return;
     lines.push('');
     lines.push(`## ${title}`);
-    lines.push('| 次数 | 内容 | 时间 |');
+    lines.push('| Count | Text | Time |');
     lines.push('|---|---|---|');
     for (const g of groups) {
       const span = g.count > 1 ? `${fmtTime(g.first)}–${fmtTime(g.last)}` : fmtTime(g.first);
-      // 表格里的竖线会把列撑歪，换成全角
+      // a pipe inside the text would skew the columns; swap in the fullwidth variant
       lines.push(`| ${g.count} | ${g.text.replace(/\|/g, '｜')} | ${span} |`);
     }
   };
@@ -247,36 +266,36 @@ export function formatDanmaku(report, meta = {}) {
     if (report.longTail.length === 0) return;
     const capped = report.longTail.length < report.longAllCount;
     lines.push('');
-    lines.push(`## 长句（≥${report.params.minChars} 字，只出现 1 次也留）`);
+    lines.push(`## Long lines (>=${report.params.minChars} chars, kept even when seen once)`);
     if (capped) {
-      // 抽样要自报，否则"只有 60 条长句"会被当成事实
-      lines.push(`共 ${report.longAllCount} 条，这里按**时间均匀抽了 ${report.longTail.length} 条**`
-        + `（全列会把上下文占满）。要看更多就调 \`maxLong\`，或把 \`minChars\` 调高些挑重点。`);
+      // disclose the sampling, or "there are only 60 long lines" gets taken as fact
+      lines.push(`${report.longAllCount} in total; evenly sampled by **time** down to ${report.longTail.length} here`
+        + ` (listing all would eat the context window). Raise \`maxLong\` for more, or raise \`minChars\` to keep only the highlights.`);
     }
     for (const g of report.longTail) lines.push(`- ${fmtTime(g.first)}　${g.text}`);
   };
 
   if (report.concentrated) {
-    table(report.shortGroups, `高频（前 ${report.shortGroups.length} 组，占 ${(report.coverage * 100).toFixed(0)}% 条数）`);
+    table(report.shortGroups, `High frequency (top ${report.shortGroups.length} groups, ${(report.coverage * 100).toFixed(0)}% of rows)`);
     longSection();
   } else {
     longSection();
-    table(report.shortGroups, `高频（前 ${report.shortGroups.length} 组，多半是情绪噪声，当"气氛"看）`);
+    table(report.shortGroups, `High frequency (top ${report.shortGroups.length} groups — mostly emotional noise; read it as "atmosphere")`);
   }
 
   lines.push('');
-  lines.push('## 没列的');
-  lines.push(`- 出现 2–5 次的 ${report.mid.groups} 组（${report.mid.rows} 条）：`
-    + '这一层三种片子上实测都没有独立价值，中间地带。');
-  lines.push(`- 单次短句 ${report.onceShort.groups} 组 / ${report.onceShort.rows} 条（"哈哈""+1"这类）。`);
+  lines.push('## Not listed');
+  lines.push(`- Seen 2–5 times, ${report.mid.groups} group(s) (${report.mid.rows} rows): `
+    + 'measured on all three video types, this layer has no standalone value — middle ground.');
+  lines.push(`- One-off short lines: ${report.onceShort.groups} group(s) / ${report.onceShort.rows} rows ("haha", "+1" and the like).`);
   if (report.ads.rows > 0) {
-    lines.push(`- 已剔除疑似引流 ${report.ads.rows} 条`
-      + `（例：${report.ads.samples.map((s) => s.slice(0, 24)).join(' / ')}）。`);
+    lines.push(`- Removed ${report.ads.rows} suspected promo row(s)`
+      + ` (e.g.: ${report.ads.samples.map((s) => s.slice(0, 24)).join(' / ')}).`);
   }
 
   lines.push('');
-  lines.push('**这只是弹幕本身**：它反映的是"观众在敲什么"，不是片子讲了什么。'
-    + '要画面用 `video_storyboard` / `video_index`，要台词用 `video_locate`。');
+  lines.push('**This is the danmaku itself**: it reflects what viewers were typing, not what the video says.'
+    + ' For visuals use `video_storyboard` / `video_index`; for spoken lines use `video_locate`.');
   return lines.join('\n');
 }
 
@@ -299,10 +318,11 @@ async function getText(fetchImpl, url) {
 }
 
 /**
- * 取一集的弹幕（XML 是十几年的老接口，比 videoshot 稳；但**不是全量**）。
+ * Fetch danmaku for one part (the XML endpoint is over a decade old and steadier than videoshot;
+ * but it is **not the full set**).
  *
- * 站上总数从 `x/web-interface/view` 的 `stat.danmaku` 拿 —— 多一个很便宜的请求，
- * 换"这次是不是抽样"这个必须说清楚的判断。
+ * The on-site total comes from `stat.danmaku` of `x/web-interface/view` — one cheap extra request
+ * in exchange for the "is this a sample?" judgment that must be stated clearly.
  */
 export async function fetchDanmaku({ input, page = 1, fetchImpl = globalThis.fetch }) {
   const { bvid, page: pageFromUrl } = parseBvid(input, 'video_danmaku');
@@ -323,17 +343,17 @@ export async function fetchDanmaku({ input, page = 1, fetchImpl = globalThis.fet
   const xml = await getText(fetchImpl, `https://comment.bilibili.com/${part.cid}.xml`);
   const rows = parseDanmakuXml(xml);
 
-  // 站上总数：拿不到不影响主流程（只是少一句"这是抽样"的提示）
+  // on-site total: failing to get it does not break the main flow (the report just loses its "this is a sample" note)
   let stats = null;
   try {
     const view = await getJson(fetchImpl, `${API}/x/web-interface/view?bvid=${bvid}`);
     const d = view?.data;
     if (view?.code === 0 && d) {
-      // 多 P 时 `stat` 是整稿合计，`pages[].danmaku` 才是单集
+      // for multi-part videos `stat` is the whole-video sum; `pages[].danmaku` is per-part
       const byPage = Array.isArray(d.pages) ? d.pages.find((p) => p.page === want) : null;
       stats = { danmaku: byPage?.danmaku ?? d.stat?.danmaku ?? null, title: d.title ?? null };
     }
-  } catch { /* 拿不到就算了 */ }
+  } catch { /* unavailable — move on */ }
 
   return { bvid, part, totalParts: parts.length, rows, stats };
 }

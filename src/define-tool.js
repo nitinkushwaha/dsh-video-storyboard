@@ -1,53 +1,60 @@
 /**
- * define-tool.js — `@deepseek-ai/dsh-tools` 的**离线兜底**。
+ * define-tool.js - the **offline fallback** for `@deepseek-ai/dsh-tools`.
  *
- * ## 为什么需要它（2026-11-06 社区实报）
+ * ## Why it exists (community report, 2026-11-06)
  *
- * 插件的工具定义要用宿主的 `defineTool()`：它把 author spec 编译成 JSON Schema、
- * 给 execute 包一层参数校验。但 `@deepseek-ai/dsh-tools` **被打包进宿主的 `app.asar`**，
- * 插件从自己的 `node_modules` 往上解析时**找不到这个包** →
- * `import()` 抛 → `apply()` 被 catch 吞掉 → **整个插件静默不注册任何工具**。
+ * The plugin's tool definitions need the host's `defineTool()`: it compiles the author spec
+ * into JSON Schema and wraps execute with args validation. But `@deepseek-ai/dsh-tools`
+ * **is packed into the host's `app.asar`**, and when the plugin resolves upward from its own
+ * `node_modules` it **cannot find that package** -> `import()` throws -> the throw is
+ * swallowed by apply()'s catch -> **the whole plugin silently registers zero tools**.
  *
- * 社区原话：「根源没变：它 `import('@deepseek-ai/dsh-tools')`，宿主的这份被打进 `app.asar`，
- * plugins 侧解析不到，加载时就在注册工具之前抛了」。
+ * Community report, verbatim: "the root cause is unchanged - it calls
+ * `import('@deepseek-ai/dsh-tools')`, the host's copy is packed into `app.asar`, the plugins
+ * side cannot resolve it, and loading throws before any tool is registered".
  *
- * ## 兜底做什么、不做什么
+ * ## What the fallback does and does not do
  *
- * **做**：把 author spec 编译成宿主 `register()` 认的 JSON Schema。规则逐条照抄
- * `dsh-tools/lib/index.js` 的 `runSchemaCompiler`：
- *   - `property-map`：每个属性的 `required: true` 提升到父级 `required` 数组，并从属性里删掉；
- *     没写 `required: true` 的属性 = 可选（宿主的参数**默认全是可选**）。
- *   - `type: 'json'` 是 author-only 节点 → 退化成 `{}`（任意 JSON，只保留 description 等注解）。
- *   - `properties` / `items` 递归；其余键（`description` / `enum` / `additionalProperties`）原样透传。
+ * **Does**: compile the author spec into the JSON Schema the host `register()` accepts.
+ * Rules are copied line-by-line from `runSchemaCompiler` in `dsh-tools/lib/index.js`:
+ *   - `property-map`: each property's `required: true` is hoisted into the parent `required`
+ *     array and removed from the property; a property without `required: true` = optional
+ *     (the host treats **all params as optional by default**).
+ *   - `type: 'json'` is an author-only node -> degrades to `{}` (any JSON; annotations like
+ *     description are kept).
+ *   - `properties` / `items` recurse; other keys (`description` / `enum` /
+ *     `additionalProperties`) pass through verbatim.
  *
- * **不做**：运行时参数校验（宿主那层 `validateJsonSchemaValue` 拿不到）。
- * 代价是模型传错参数时不再抛 `ToolArgsError`，而是走各 handler 自己的默认值分支 ——
- * 真出问题时表现为"参数没生效"，所以 `schema-audit.test.mjs` 那套静态审计更要守住。
+ * **Does not**: runtime args validation (the host's `validateJsonSchemaValue` layer is out
+ * of reach). The cost: when the model passes bad args there is no `ToolArgsError`; instead
+ * each handler's own defaults kick in - real failures show up as "the parameter did
+ * nothing", which is why the static audits in `schema-audit.test.mjs` matter all the more.
  *
- * **首选仍然是宿主的版本**：`loadDefineTool()` 先 import、再 `DSH_TOOLS_PATH`，
- * 两个都不行才落到这里，并打一条 warn 让用户知道降级了。
+ * **The host version remains first choice**: `loadDefineTool()` tries the import, then
+ * `DSH_TOOLS_PATH`; only when both fail does it land here, emitting a warn so the user
+ * knows about the downgrade.
  */
 
 const AUTHOR_ONLY_JSON = 'json';
 
 /**
- * 编译一个属性表（`parameters` 或某个 object 节点的 `properties`）。
- * @param {object} map - 属性名 → author value spec
- * @param {string} path - 报错用的路径前缀
+ * Compile a property table (`parameters`, or the `properties` of an object node).
+ * @param {object} map - property name -> author value spec
+ * @param {string} path - path prefix used in errors
  * @returns {{properties: object, required?: string[]}}
  */
 function compilePropertyMap(map, path) {
   if (!map || typeof map !== 'object' || Array.isArray(map)) {
-    throw new Error(`${path} 必须是对象（属性名 → 值 schema）`);
+    throw new Error(`${path} must be an object (property name -> value schema)`);
   }
   const properties = {};
   const required = [];
   for (const [key, spec] of Object.entries(map)) {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
-      throw new Error(`${path}.${key} 必须是值 schema 对象`);
+      throw new Error(`${path}.${key} must be a value schema object`);
     }
     const { required: mark, ...rest } = spec;
-    if (mark !== undefined && mark !== true) throw new Error(`${path}.${key}.required 写了就只能是 true`);
+    if (mark !== undefined && mark !== true) throw new Error(`${path}.${key}.required may only be true when present`);
     if (mark === true) required.push(key);
     properties[key] = compileValue(rest, `${path}.${key}`);
   }
@@ -55,18 +62,18 @@ function compilePropertyMap(map, path) {
 }
 
 /**
- * 编译一个值 schema。`type: 'json'` 退化成注解（不写 `type`）。
+ * Compile a value schema. `type: 'json'` degrades to annotations (no `type` written).
  * @param {object} spec
  * @param {string} path
  * @returns {object}
  */
 function compileValue(spec, path) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
-    throw new Error(`${path} 必须是值 schema 对象`);
+    throw new Error(`${path} must be a value schema object`);
   }
   const out = {};
   for (const [key, value] of Object.entries(spec)) {
-    if (key === 'required') continue; // 由 compilePropertyMap 提走
+    if (key === 'required') continue; // hoisted away by compilePropertyMap
     if (key === 'properties') {
       const compiled = compilePropertyMap(value, `${path}.properties`);
       out.properties = compiled.properties;
@@ -77,7 +84,7 @@ function compileValue(spec, path) {
       out.items = compileValue(value, `${path}.items`);
       continue;
     }
-    // author-only：任意 JSON。宿主把它变成"只有注解、没有 type"的 schema
+    // author-only: any JSON. The host turns it into a schema "with annotations only, no type"
     if (key === 'type' && value === AUTHOR_ONLY_JSON) continue;
     out[key] = value;
   }
@@ -85,7 +92,8 @@ function compileValue(spec, path) {
 }
 
 /**
- * 编译 `parameters`：隐式开放对象，根上不写 `required`（除非属性显式标了）。
+ * Compile `parameters`: an implicitly open object; no root-level `required` unless a
+ * property explicitly marked it.
  * @param {object} spec
  * @returns {object}
  */
@@ -95,7 +103,7 @@ export function parametersToJsonSchema(spec) {
 }
 
 /**
- * 编译 `output.schema`。
+ * Compile `output.schema`.
  * @param {object} spec
  * @returns {object}
  */
@@ -104,20 +112,21 @@ export function outputSchemaToJsonSchema(spec) {
 }
 
 /**
- * `defineTool` 的兜底实现：**签名和返回值与宿主一致，只是不做运行时参数校验**。
- * @param {object} options - 与宿主 `defineTool` 相同的入参
+ * Fallback implementation of `defineTool`: **same signature and return shape as the host,
+ * just without runtime args validation**.
+ * @param {object} options - same inputs as the host's `defineTool`
  * @returns {object} registry-ready definition
  */
 export function defineToolCompat(options) {
-  if (!options || typeof options !== 'object') throw new Error('defineTool: options 必须是对象');
+  if (!options || typeof options !== 'object') throw new Error('defineTool: options must be an object');
   const { name, description, parameters, output, execute } = options;
-  if (typeof name !== 'string' || !name) throw new Error('defineTool: name 必须是非空字符串');
-  if (!output || typeof output !== 'object') throw new Error(`defineTool(${name}): 缺 output`);
-  if (typeof output.render !== 'function') throw new Error(`defineTool(${name}): output.render 必须是函数`);
-  if (typeof execute !== 'function') throw new Error(`defineTool(${name}): execute 必须是函数`);
+  if (typeof name !== 'string' || !name) throw new Error('defineTool: name must be a non-empty string');
+  if (!output || typeof output !== 'object') throw new Error(`defineTool(${name}): missing output`);
+  if (typeof output.render !== 'function') throw new Error(`defineTool(${name}): output.render must be a function`);
+  if (typeof execute !== 'function') throw new Error(`defineTool(${name}): execute must be a function`);
   if (options.timeoutMs !== undefined
     && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
-    throw new Error(`defineTool(${name}): timeoutMs 必须是正数`);
+    throw new Error(`defineTool(${name}): timeoutMs must be a positive number`);
   }
 
   const tool = {

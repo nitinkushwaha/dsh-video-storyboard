@@ -1,8 +1,9 @@
 /**
- * tiers.test.mjs — 档位算法（整个新架构的核心）。
+ * tiers.test.mjs — the tier algorithm (the core of the whole new architecture).
  *
- * 口径来自 `取帧分档算法.docx`：切点 → 滑动窗密度 → 平滑 → 7 阈值 + 5% 滞回的 8 档状态机。
- * 档位 k 的边长就是 1/k。这里只测纯算术，不碰 ffmpeg。
+ * Semantics from the user-supplied "frame-tiering" docx: cuts → sliding-window
+ * density → smoothing → 7 thresholds + 5% hysteresis driving an 8-tier state
+ * machine. Tier k has side length exactly 1/k. Pure arithmetic only; no ffmpeg.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,29 +18,29 @@ import {
   tierHistogram, tierSizes, tierSide,
 } from '../src/storyboard/tiers.js';
 
-/* ---------------------------------------------------------------- 密度 → 档位 */
+/* ---------------------------------------------------------------- density → tiers */
 
-test('levelCurve: 全片没有切点 → 全部 1 档（长镜头拿整幅）', () => {
+test('levelCurve: no cuts at all → everything tier 1 (long shots get the full frame)', () => {
   const c = levelCurve({ duration: 60, fps: 30, cuts: [] });
   assert.equal(c.levels.length, 1800);
   assert.ok([...c.levels].every((v) => v === 1));
   assert.equal(tierSide(1), 1);
 });
 
-test('levelCurve: 每秒 3 刀 → 8 档（1/8 豆腐块）', () => {
-  const cuts = Array.from({ length: 174 }, (_, i) => i / 3);   // 60 秒内每 1/3 秒一刀
+test('levelCurve: 3 cuts/sec → tier 8 (1/8 tiny cells)', () => {
+  const cuts = Array.from({ length: 174 }, (_, i) => i / 3);   // one cut every 1/3s over 60 seconds
   const c = levelCurve({ duration: 60, fps: 30, cuts });
   const mid = [...c.levels.slice(600, 1500)];
-  assert.ok(mid.every((v) => v >= 7), `高密度段应到 7-8 档，实得 ${[...new Set(mid)]}`);
+  assert.ok(mid.every((v) => v >= 7), `high-density stretch should reach tier 7-8, got ${[...new Set(mid)]}`);
 });
 
-test('levelCurve: 每 5 秒一刀 → 1 档（低于第一道阈值 0.0085）', () => {
+test('levelCurve: one cut per 5s → tier 1 (below the first threshold 0.0085)', () => {
   const cuts = Array.from({ length: 12 }, (_, i) => i * 5 + 2);
   const c = levelCurve({ duration: 60, fps: 30, cuts });
   assert.equal(c.levels[900], 1);
 });
 
-test('levelCurve: 档位随密度单调不降（密度越高档位不会更小）', () => {
+test('levelCurve: tiers are monotonically non-decreasing with density (denser never shrinks the tier)', () => {
   const sparse = Array.from({ length: 12 }, (_, i) => i * 5);
   const dense = Array.from({ length: 120 }, (_, i) => i * 0.5);
   const a = levelCurve({ duration: 60, fps: 30, cuts: sparse });
@@ -47,18 +48,18 @@ test('levelCurve: 档位随密度单调不降（密度越高档位不会更小�
   assert.ok(levelAt(b, 30) > levelAt(a, 30));
 });
 
-test('滞回：阈值附近 ±3% 的抖动不会来回换档', () => {
-  // 5% 滞回 → 升档要 > 阈值×1.05，降档要 < 阈值×0.95
+test('hysteresis: ±3% jitter near a threshold does not flip tiers back and forth', () => {
+  // 5% hysteresis → tier-up needs > threshold×1.05, tier-down needs < threshold×0.95
   const c = levelCurve({ duration: 40, fps: 30, cuts: [] });
   assert.equal(c.levels[0], 1);
-  assert.equal(LEVEL_THRESHOLDS.length, 7, '7 道阈值 → 8 档');
+  assert.equal(LEVEL_THRESHOLDS.length, 7, '7 thresholds → 8 tiers');
   assert.equal(TIER_MAX, 8);
   assert.equal(TIER_MIN, 1);
 });
 
-/* ---------------------------------------------------------------- 帧序列 */
+/* ---------------------------------------------------------------- frame sequence */
 
-test('framesFromBounds: 一段一帧，边界首尾相接', () => {
+test('framesFromBounds: one frame per segment, boundaries tile end to end', () => {
   const segs = framesFromBounds({ duration: 10, cuts: [2, 5, 8] });
   assert.equal(segs.length, 4);
   assert.equal(segs[0].from, 0);
@@ -67,81 +68,87 @@ test('framesFromBounds: 一段一帧，边界首尾相接', () => {
   for (const s of segs) assert.ok(s.t > s.from || s.t === s.from);
 });
 
-test('framesFromBounds: 超过 maxFrames 时合并最短的段（长镜头一格不动）', () => {
-  // 0-40 是一个长镜头，后面 20 个 0.2 秒快闪
+test('framesFromBounds: over maxFrames, shortest segments merge (long shots untouched)', () => {
+  // 0-40 is one long shot followed by twenty 0.2s flashes
   const cuts = Array.from({ length: 20 }, (_, i) => 40 + i * 0.2);
   const segs = framesFromBounds({ duration: 44, cuts, maxFrames: 6 });
   assert.equal(segs.length, 6);
   assert.equal(segs[0].from, 0);
   assert.equal(segs.at(-1).to, 44);
-  assert.ok(segs[0].to - segs[0].from >= 40 - 1e-9, '长镜头不该被合并掉');
+  assert.ok(segs[0].to - segs[0].from >= 40 - 1e-9, 'the long shot must not be merged away');
 });
 
-test('framesFromBounds: 太短的段并进前一段（0.03 秒取不出画面）', () => {
+test('framesFromBounds: too-short segments merge into the previous one (0.03s yields no picture)', () => {
   const segs = framesFromBounds({ duration: 5, cuts: [1, 1.03, 2] });
   assert.ok(segs.every((s) => s.to - s.from >= 0.08));
   assert.equal(segs.at(-1).to, 5);
 });
 
-test('framesFromBounds: 空输入也至少给一帧（不能返回空图）', () => {
+test('framesFromBounds: empty input still yields one frame (never an empty sheet)', () => {
   const segs = framesFromBounds({ duration: 3 });
   assert.equal(segs.length, 1);
   assert.equal(segs[0].t, 1.5);
   assert.equal(segs[0].via, 'start');
 });
 
-test('framesFromBounds: 默认不封顶（0 / 不传都不是"最多一帧"）', () => {
+test('framesFromBounds: uncapped by default (0 / omitted are never "at most one frame")', () => {
   const cuts = Array.from({ length: 300 }, (_, i) => i * 0.1 + 0.1);
-  assert.equal(framesFromBounds({ duration: 31, cuts }).length, 301, '不传 maxFrames 就该全给');
-  assert.equal(framesFromBounds({ duration: 31, cuts, maxFrames: 0 }).length, 301, '0 = 不限');
-  assert.equal(framesFromBounds({ duration: 31, cuts, maxFrames: 40 }).length, 40, '给了正数才收');
+  assert.equal(framesFromBounds({ duration: 31, cuts }).length, 301, 'omitting maxFrames should return everything');
+  assert.equal(framesFromBounds({ duration: 31, cuts, maxFrames: 0 }).length, 301, '0 = uncapped');
+  assert.equal(framesFromBounds({ duration: 31, cuts, maxFrames: 40 }).length, 40, 'a positive number is the only cap');
 });
 
-test('framesFromBounds: via 标出这一段是"真切点后 / 假切点后 / 片头"', () => {
+test('framesFromBounds: via marks what cut each segment ("after real cut / after pseudo-cut / opening")', () => {
   const segs = framesFromBounds({ duration: 10, cuts: [3], marks: [5, 7] });
   assert.deepEqual(segs.map((x) => x.via), ['start', 'cut', 'mark', 'mark']);
   assert.deepEqual(segs.map((x) => x.cut), [false, true, false, false]);
 });
 
-test('applyMarkBoost: 假切点的帧提三档，真切点不动，封顶 8', () => {
+test('applyMarkBoost: pseudo-cut frames rise three tiers, real cuts untouched, capped at 8', () => {
   assert.equal(MARK_BOOST, 3);
   const segs = framesFromBounds({ duration: 10, cuts: [3], marks: [5, 7] });
-  // 段序：0-3(cut 起点 3) 3-5(cut) 5-7(mark) 7-10(mark) —— 只有起点是假切点的段加成
+  // Segment order: 0-3(cut opens at 3) 3-5(cut) 5-7(mark) 7-10(mark) — only
+  // segments whose start is a pseudo-cut get the boost
   assert.deepEqual(applyMarkBoost([1, 2, 3, 8], segs), [1, 2, 6, 8]);
-  // 已经在 8 档的不会再爆
+  // Already at tier 8: no overflow
   assert.deepEqual(applyMarkBoost([8, 8, 8, 8], segs), [8, 8, 8, 8]);
-  // 缺 via 时原样返回（兼容手写的段）
+  // Missing via: returned as-is (tolerates hand-written segments)
   assert.deepEqual(applyMarkBoost([4, 4], [{}, {}]), [4, 4]);
 });
 
-/* ---------------------------------------------------------------- 积分取帧 */
+/* ---------------------------------------------------------------- integral sampling */
 
-test('integralMarks: 完全静止的片子一个点都不补', () => {
+test('integralMarks: a completely still video adds no points at all', () => {
   const series = Array.from({ length: 100 }, (_, i) => ({ t: i * 0.1, score: 0 }));
   assert.deepEqual(integralMarks({ duration: 10, series }), []);
 });
 
-test('integralMarks: 参考强度画面 → 大约每 equivSeconds 一个点', () => {
-  // score 取 INTEGRAL_REF_SCORE 才是"中等强度画面"，此时间隔才该等于 equivSeconds。
+test('integralMarks: reference-intensity footage → roughly one point per equivSeconds', () => {
+  // Only a score of INTEGRAL_REF_SCORE counts as "medium-intensity footage"; only
+  // then should the gap equal equivSeconds.
   //
-  // ⚠️ 构造必须是 **30fps**：`INTEGRAL_REF_SCORE` 就是按 30fps 素材标定的（见
-  // `INTEGRAL_BASE_FPS` 的注释），阈值为 `REF × 30 × eq`。真实素材的逐帧分与帧率
-  // 成反比（8fps 每帧 16 分、30fps 只有 4 分），所以"每帧恒 4 分"只在 30fps 下
-  // 代表中等强度画面；用 10fps + 每帧 4 分是虚构的低帧率低强度素材，攒不够是对的。
+  // ⚠️ The fixture must be **30fps**: `INTEGRAL_REF_SCORE` is calibrated on 30fps
+  // footage (see the `INTEGRAL_BASE_FPS` comment), threshold = `REF × 30 × eq`.
+  // Real footage's per-frame score scales inversely with frame rate (8fps scores
+  // ~16/frame, 30fps only ~4), so "a constant 4 per frame" represents medium
+  // intensity only at 30fps; 10fps + constant 4 would be fictional low-fps
+  // low-intensity footage, and accumulating too little is the correct behavior.
   const series = Array.from({ length: 300 }, (_, i) => ({ t: i / 30, score: INTEGRAL_REF_SCORE }));
   const marks = integralMarks({ duration: 10, series, equivSeconds: 5, fps: 30 });
-  assert.ok(marks.length >= 1 && marks.length <= 3, `实得 ${marks.length}: ${marks}`);
+  assert.ok(marks.length >= 1 && marks.length <= 3, `got ${marks.length}: ${marks}`);
   for (let i = 1; i < marks.length; i += 1) assert.ok(marks[i] > marks[i - 1]);
   if (marks.length >= 2) {
     const gap = (marks[marks.length - 1] - marks[0]) / (marks.length - 1);
-    assert.ok(Math.abs(gap - 5) < 1.2, `参考强度下间隔应≈5s，实得 ${gap.toFixed(2)}`);
+    assert.ok(Math.abs(gap - 5) < 1.2, `at reference intensity the gap should be ≈5s, got ${gap.toFixed(2)}`);
   }
 });
 
-test('integralMarks: 阈值是**绝对值** —— 画面整体越快，点越多', () => {
-  // 这是那条被修掉的病：以前阈值 = 全片平均变化量 × equivSeconds，阈值跟着画面一起涨，
-  // 两者抵消 → 不管多快都是 equivSeconds 秒一个点（实测 2/s 到 64/s 全是 19 个）。
-  // 同上：30fps 构造（`INTEGRAL_REF_SCORE` 的标定帧率）
+test('integralMarks: the threshold is an **absolute** value — faster footage overall, more points', () => {
+  // This is the bug that got fixed: the old threshold = footage-wide average
+  // change × equivSeconds, so the threshold rose along with the picture and both
+  // canceled → always one point per equivSeconds no matter the speed (measured:
+  // 2/s to 64/s all gave 19 points).
+  // Same as above: 30fps fixture (`INTEGRAL_REF_SCORE`'s calibration frame rate)
   const at = (score) => {
     const series = Array.from({ length: 3000 }, (_, i) => ({ t: i / 30, score }));
     return integralMarks({ duration: 100, series, equivSeconds: 6, fps: 30 }).length;
@@ -149,142 +156,151 @@ test('integralMarks: 阈值是**绝对值** —— 画面整体越快，点越�
   const slow = at(1);
   const ref = at(INTEGRAL_REF_SCORE);
   const fast = at(16);
-  assert.ok(slow < ref, `慢素材(${slow}) 必须少于参考强度(${ref})`);
-  assert.ok(ref < fast, `参考强度(${ref}) 必须少于快素材(${fast})`);
-  // 具体量级：慢素材攒得久（间隔 > equivSeconds），快素材攒得快（间隔 < equivSeconds）
-  assert.ok(slow <= 100 / 12, `1 分/秒的素材 100 秒内不该超过 ${Math.floor(100 / 12)} 个点，实得 ${slow}`);
-  assert.ok(fast >= 100 / 2, `16 分/秒的素材 100 秒内至少 ${50} 个点，实得 ${fast}`);
+  assert.ok(slow < ref, `slow footage (${slow}) must be fewer than reference intensity (${ref})`);
+  assert.ok(ref < fast, `reference intensity (${ref}) must be fewer than fast footage (${fast})`);
+  // Concrete magnitudes: slow footage accumulates longer (gap > equivSeconds),
+  // fast footage fills quickly (gap < equivSeconds)
+  assert.ok(slow <= 100 / 12, `1 score/sec over 100s should not exceed ${Math.floor(100 / 12)} points, got ${slow}`);
+  assert.ok(fast >= 100 / 2, `16 score/sec over 100s should have at least ${50} points, got ${fast}`);
 });
 
-test('integralMarks: 真切点附近不补点（那里已经是边界）', () => {
+test('integralMarks: no points added near real cuts (that is already a boundary)', () => {
   const series = Array.from({ length: 100 }, (_, i) => ({ t: i * 0.1, score: 10 }));
   const marks = integralMarks({ duration: 10, series, cuts: [5], equivSeconds: 5 });
   assert.ok(marks.every((t) => Math.abs(t - 5) >= 0.35));
 });
 
-/* ---------------------------------------------------------------- 策略 / 几何 */
+/* ---------------------------------------------------------------- strategy / geometry */
 
-test('applyStrategy: 六个档位的映射（旧名仍然认）', () => {
+test('applyStrategy: the six tier mappings (old names still recognized)', () => {
   const base = [1, 2, 3, 8];
-  assert.deepEqual(applyStrategy(base, 'full'), [1, 1, 2, 7], '全尺寸：升一档，1 仍是 1');
-  assert.deepEqual(applyStrategy(base, 'standard'), [2, 2, 3, 8], '标准：1 档压成 1/2');
-  assert.deepEqual(applyStrategy(base, 'compact'), [2, 3, 4, 8], '紧凑：降一档');
-  // 速览 / 一图：不看原来几档，全部压到 1/8（自由尺寸的补位帧仍是 0）
+  assert.deepEqual(applyStrategy(base, 'full'), [1, 1, 2, 7], 'full: up one tier; 1 stays 1');
+  assert.deepEqual(applyStrategy(base, 'standard'), [2, 2, 3, 8], 'standard: tier 1 squeezed to 1/2');
+  assert.deepEqual(applyStrategy(base, 'compact'), [2, 3, 4, 8], 'compact: down one tier');
+  // skim / brief: ignore computed tiers entirely, push everything to 1/8
+  // (free-size padding frames stay 0)
   assert.deepEqual(applyStrategy(base, 'skim'), [8, 8, 8, 8]);
   assert.deepEqual(applyStrategy(base, 'brief'), [8, 8, 8, 8]);
-  assert.deepEqual(applyStrategy([1, 0, 5], 'skim'), [8, 0, 8], '补位帧不参与固定档');
-  // 旧名兼容（0.6.0 之前那套玩笑名字）
+  assert.deepEqual(applyStrategy([1, 0, 5], 'skim'), [8, 0, 8], 'padding frames take no fixed tier');
+  // Old-name compatibility (the pre-0.6.0 joke names)
   assert.deepEqual(applyStrategy(base, 'quality'), applyStrategy(base, 'full'));
   assert.deepEqual(applyStrategy(base, 'balanced'), applyStrategy(base, 'standard'));
   assert.deepEqual(applyStrategy(base, 'saver'), applyStrategy(base, 'compact'));
   assert.deepEqual(applyStrategy(base, 'frugal'), applyStrategy(base, 'compact'));
   assert.deepEqual(applyStrategy(base, 'thrifty'), applyStrategy(base, 'skim'));
   assert.deepEqual(applyStrategy(base, 'ultra'), applyStrategy(base, 'brief'));
-  assert.deepEqual(applyStrategy(base, 'nope'), applyStrategy(base, DEFAULT_STRATEGY), '未知策略退回默认');
-  // 0.6.7 起多一个 `native`：**只给「逐档自定义」当底座**（bump 0、无 floor）。
-  // 没有它的话，用户设的 tierMap `1→3` 是在一个已经被策略 bump 过的档位上再挪。
-  // 数量这条断言是防误加/误删的 —— 策略名会进工具 schema，每多一个都要占 token。
+  assert.deepEqual(applyStrategy(base, 'nope'), applyStrategy(base, DEFAULT_STRATEGY), 'unknown strategy falls back to default');
+  // Since 0.6.7 there is also `native`: **base layer for per-tier customization
+  // only** (bump 0, no floor).
+  // Without it, a user's tierMap `1→3` would operate on a tier already bumped by
+  // the strategy.
+  // The count assertion guards against accidental adds/removals — strategy names
+  // enter the tool schema and each extra one costs tokens.
   assert.equal(Object.keys(STRATEGIES).length, 6);
-  assert.equal(DEFAULT_STRATEGY, 'compact', '默认是紧凑档（性价比最高）');
+  assert.equal(DEFAULT_STRATEGY, 'compact', 'default is the compact tier (best value)');
 });
 
-test('速览 / 一图：不要积分假切点；速览还带 0.35s 切点合并', () => {
+test('skim / brief: no integral pseudo-cuts; skim also merges cuts at 0.35s', () => {
   assert.equal(STRATEGIES.skim.noIntegral, true);
   assert.equal(STRATEGIES.brief.noIntegral, true);
   assert.equal(STRATEGIES.skim.defaultScanGap, 0.35);
   assert.equal(STRATEGIES.brief.fitOneSheet, true);
-  // 前三档保留假切点、不合并切点
+  // The first three keep pseudo-cuts and never merge cuts
   for (const k of ['full', 'standard', 'compact']) {
     assert.ok(!STRATEGIES[k].noIntegral);
     assert.equal(STRATEGIES[k].defaultScanGap, undefined);
   }
 });
 
-/* ---------------------------------------------------------------- 档位映射表 */
+/* ---------------------------------------------------------------- tier mapping */
 
-test('applyTierMap: 只改写了的档位，其余原样保留', () => {
+test('applyTierMap: only listed tiers change, the rest stay as-is', () => {
   assert.deepEqual(applyTierMap([1, 2, 3, 8], { 1: 3, 8: 4 }), [3, 2, 3, 4]);
   assert.deepEqual(applyTierMap([1, 2, 3], null), [1, 2, 3]);
   assert.deepEqual(applyTierMap([1, 2, 3], {}), [1, 2, 3]);
 });
 
-test('applyTierMap: 多档合并到同一档（快剪全按 1/4 算）', () => {
+test('applyTierMap: several tiers merged into one (all fast cuts treated as 1/4)', () => {
   assert.deepEqual(applyTierMap([5, 6, 7, 8], { 5: 4, 6: 4, 7: 4, 8: 4 }), [4, 4, 4, 4]);
-  // 字符串键也认（JSON 传进来就是字符串）
+  // String keys accepted too (JSON delivers keys as strings)
   assert.deepEqual(applyTierMap([1, 2], { '1': '5' }), [5, 2]);
 });
 
-test('applyTierMap: 自由尺寸帧（tier 0）不参与映射，越界的键值被忽略', () => {
+test('applyTierMap: free-size frames (tier 0) are not mapped, out-of-range keys/values ignored', () => {
   assert.deepEqual(applyTierMap([0, 3], { 3: 1 }), [0, 1]);
-  assert.deepEqual(applyTierMap([1, 2], { 9: 1 }), [1, 2], '键超出 1..8 丢掉');
-  assert.deepEqual(applyTierMap([1, 2], { 1: 9 }), [1, 2], '值超出 1..8 丢掉');
-  assert.deepEqual(applyTierMap([1, 2], 'nope'), [1, 2], '不是对象就原样返回');
+  assert.deepEqual(applyTierMap([1, 2], { 9: 1 }), [1, 2], 'keys outside 1..8 are dropped');
+  assert.deepEqual(applyTierMap([1, 2], { 1: 9 }), [1, 2], 'values outside 1..8 are dropped');
+  assert.deepEqual(applyTierMap([1, 2], 'nope'), [1, 2], 'non-object input is returned unchanged');
 });
 
-/* ---------------------------------------------------------------- 自动选档 */
+/* ---------------------------------------------------------------- auto strategy */
 
-test('autoSheetCap: 张数只按时长算，不跟切点密度走', () => {
-  // 用户口径（2026-11-01）：固定时长的一段视频应有尽量相同的张数，约 3~5 分钟一张图
-  assert.equal(autoSheetCap(90), 1, '1 分半 → 1 张');
-  assert.equal(autoSheetCap(300), 1, '5 分钟 → 1 张（240s/张 四舍五入）');
-  assert.equal(autoSheetCap(600), 3, '10 分钟 → 3 张');
-  assert.equal(autoSheetCap(1800), 8, '30 分钟 → 8 张');
-  assert.equal(autoSheetCap(9300), 39, '2 小时 35 分 → 39 张（不是几百张）');
-  // 单调：时长翻倍，张数也翻倍（这条性质就是"同样时长花同样的钱"）
+test('autoSheetCap: image count depends on duration only, not cut density', () => {
+  // User's wording (2026-11-01): a fixed-length video should have a roughly
+  // constant image count, about one per 3~5 minutes
+  assert.equal(autoSheetCap(90), 1, 'one and a half minutes → 1 image');
+  assert.equal(autoSheetCap(300), 1, '5 minutes → 1 image (240s/image rounds to it)');
+  assert.equal(autoSheetCap(600), 3, '10 minutes → 3 images');
+  assert.equal(autoSheetCap(1800), 8, '30 minutes → 8 images');
+  assert.equal(autoSheetCap(9300), 39, '2h35m → 39 images (not hundreds)');
+  // Monotonic: doubling duration roughly doubles the count — "same length, same money"
   for (const [a, b] of [[300, 600], [600, 1200], [1200, 2400]]) {
-    assert.ok(autoSheetCap(b) >= autoSheetCap(a) * 2 - 1, `${a}s→${b}s 不该少张`);
+    assert.ok(autoSheetCap(b) >= autoSheetCap(a) * 2 - 1, `${a}s→${b}s must not lose images`);
   }
-  // 极端输入不崩
+  // Extreme inputs don't crash
   assert.equal(autoSheetCap(0), 1);
   assert.equal(autoSheetCap(undefined), 1);
-  assert.equal(autoSheetCap(1e9), 64, '封顶 64 张');
-  // 可调：环境以外的调用方也能指定"每张几分钟"
+  assert.equal(autoSheetCap(1e9), 64, 'capped at 64 images');
+  // Tunable: callers without env access can still set "minutes per image"
   assert.equal(autoSheetCap(600, { secondsPerImage: 120 }), 5);
 });
 
-test('pickAutoStrategy: 挑"最小格还认得出"里最省的那档', () => {
+test('pickAutoStrategy: among "smallest cell still legible", pick the cheapest tier', () => {
   const variants = [
     { name: 'compact', bins: 2, minW: 200, minH: 112 },   // shot
     { name: 'standard', bins: 3, minW: 266, minH: 150 },  // shot
     { name: 'full', bins: 5, minW: 400, minH: 225 },      // scene
   ];
-  // 三档都够清楚 → 张数最少的（compact）
+  // All three legible → fewest images wins (compact)
   assert.equal(pickAutoStrategy(variants), 'compact');
-  // compact 掉到"色块"→ 退 standard
+  // compact drops to "color blocks" → fall back to standard
   assert.equal(pickAutoStrategy([
     { name: 'compact', bins: 1, minW: 100, minH: 56 },
     { name: 'standard', bins: 2, minW: 160, minH: 90 },
     { name: 'full', bins: 4, minW: 266, minH: 150 },
   ]), 'standard');
-  // 全都认不出 → **按钱选，不按格子大小选**。
-  // 曾经的写法是"取最小格面积最大"，等于永远选 full —— full 保留 1 档帧（一帧独占整张），
-  // 格子在数字上最大，可一张图只装得下一帧。实测一条 191 刀的 5 分钟素材：
-  // full 59 张 / standard 10 张 / compact 9 张，差 6.5 倍钱。反正都要糊，那就少花钱。
+  // Nothing legible → **choose by cost, not by cell size**.
+  // The old rule "largest smallest-cell area" always picked full — because full
+  // keeps tier-1 frames as-is (one frame owning the whole canvas), so its cells
+  // are numerically largest, yet one image fits only one frame. Measured on
+  // 5 minutes of footage with 191 cuts: full 59 images / standard 10 / compact 9,
+  // a 6.5× price difference. If it will be blurry either way, pay less.
   assert.equal(pickAutoStrategy([
     { name: 'compact', bins: 9, minW: 100, minH: 54 },
     { name: 'standard', bins: 10, minW: 100, minH: 47 },
     { name: 'full', bins: 59, minW: 133, minH: 75 },
   ]), 'compact');
-  // 张数一样时才比格子
+  // Cell size only matters when image counts tie
   assert.equal(pickAutoStrategy([
     { name: 'compact', bins: 4, minW: 80, minH: 45 },
     { name: 'standard', bins: 4, minW: 90, minH: 50 },
     { name: 'full', bins: 4, minW: 110, minH: 62 },
   ]), 'full');
-  // 空/非法输入不抛
+  // Empty/invalid input doesn't throw
   assert.equal(pickAutoStrategy([]), null);
   assert.equal(pickAutoStrategy(undefined), null);
-  assert.equal(pickAutoStrategy([{ name: 'skim', bins: 0 }]), null, 'skim 不在候选里');
+  assert.equal(pickAutoStrategy([{ name: 'skim', bins: 0 }]), null, 'skim is not a candidate');
 });
 
-test('pickAutoStrategy: 张数相同时选帧多的（同样的钱多看几个瞬间）', () => {
-  // 一场 2 秒的片子：三档都只要 1 张，但 compact 能放 4 帧、full 只能放 1 帧
+test('pickAutoStrategy: tied on images, more frames wins (same money, more moments seen)', () => {
+  // A 2-second clip: all three need just 1 image, but compact fits 4 frames and
+  // full only 1
   assert.equal(pickAutoStrategy([
     { name: 'compact', bins: 1, frames: 4, minW: 400, minH: 250 },
     { name: 'standard', bins: 1, frames: 4, minW: 400, minH: 250 },
     { name: 'full', bins: 1, frames: 1, minW: 800, minH: 500 },
   ]), 'compact');
-  // 连帧数也一样时按候选顺序（省的那档在前），保证可复现
+  // Even frame counts tie → follow candidate order (cheaper first), reproducible
   const same = [
     { name: 'full', bins: 1, frames: 2, minW: 800, minH: 500 },
     { name: 'compact', bins: 1, frames: 2, minW: 400, minH: 250 },
@@ -292,134 +308,143 @@ test('pickAutoStrategy: 张数相同时选帧多的（同样的钱多看几个�
   assert.equal(pickAutoStrategy(same), 'compact');
 });
 
-/* ---------------------------------------------------------------- 图片定价 */
+/* ---------------------------------------------------------------- image pricing */
 
-test('imageTokens: 与宿主 dsh-llm-deepseek 的计费逐值一致（patch 网格，不是"像素÷1650"）', () => {
-  // 真值来自宿主实现（14px patch 对齐 → 42px 一格 → rows×(cols+1)+2），已对拍 21 组尺寸。
-  // "像素÷1650"只是粗估：它会把 800×450 说成 218，实际是 233。
-  assert.equal(imageTokens(800, 450), 233, '默认画布');
+test('imageTokens: matches host dsh-llm-deepseek billing value-for-value (patch grid, not "pixels÷1650")', () => {
+  // Ground truth from the host implementation (14px patch alignment → 42px cell
+  // → rows×(cols+1)+2); cross-checked against 21 size pairs.
+  // "pixels÷1650" is only a rough estimate: it calls 800×450 = 218; the truth is 233.
+  assert.equal(imageTokens(800, 450), 233, 'default canvas');
   assert.equal(imageTokens(1066, 600), 407, '640k');
   assert.equal(imageTokens(1280, 720), 578);
   assert.equal(imageTokens(1600, 900), 882);
-  // patch 对齐的台阶：1300×731 和 1280×720 一个价（都被对齐到同一张网格）
+  // Patch-alignment step: 1300×731 and 1280×720 cost the same (both land on the
+  // same grid after alignment)
   assert.equal(imageTokens(1300, 731), 578);
-  // 地板：小于 544² 的图计费时被放大到 544² 面积 → 一律 192
+  // Floor: images under 544² are billed as if upscaled to 544² → always 192
   assert.equal(imageTokens(320, 180), 192);
   assert.equal(imageTokens(480, 270), 192);
   assert.equal(imageTokens(200, 113), 192);
-  assert.equal(imageTokens(640, 360), 192, '230k 也在地板区间内');
+  assert.equal(imageTokens(640, 360), 192, '230k is inside the floor range too');
   assert.equal(imageTokens(600, 338), 192);
-  assert.equal(imageTokens(544, 544), 184, '正好在地板边上（对齐后比 544 略大）');
-  // 封顶：官方说 1024，实际网格最大是 994（1300×1300 正好 994）
+  assert.equal(imageTokens(544, 544), 184, 'exactly at the floor edge (slightly over 544 after alignment)');
+  // Cap: officially 1024; the largest actual grid is 994 (1300×1300 works out to exactly 994)
   assert.equal(imageTokens(1300, 1300), 994);
-  assert.equal(imageTokens(2000, 2000), 994, '更大的图宿主自己会缩到 1302×1302');
+  assert.equal(imageTokens(2000, 2000), 994, 'larger images are shrunk by the host to 1302×1302');
   assert.equal(imageTokens(5000, 5000), 994);
   assert.equal(imageTokens(1920, 1080), 968);
-  // 边界：0/NaN 不炸
+  // Edge cases: 0/NaN don't crash
   assert.equal(imageTokens(0, 0), 0);
   assert.equal(imageTokens(undefined, 450), 0);
 });
 
-test('imageTokens: 地板区间内"把图画大"几乎不要钱（这是地板策略的依据）', () => {
-  // 400×225（90k）和 733×412（302k）同价：都在 192 这档
+test('imageTokens: inside the floor region "drawing bigger" is nearly free (the rationale for the floor)', () => {
+  // 400×225 (90k) and 733×412 (302k) cost the same: both are in the 192 band
   assert.equal(imageTokens(400, 225), imageTokens(733, 412));
-  // 出地板就按网格计价：360k 的 800×450 是 233（+21% 的钱，换 4 倍像素）
+  // Past the floor the grid prices it: 360k at 800×450 is 233 (+21% money for 4× pixels)
   assert.equal(imageTokens(800, 450), 233);
-  // 两倍面积 ≈ 两倍钱
+  // Doubled area ≈ doubled cost
   assert.equal(imageTokens(1132, 636), 450);
 });
 
-test('fitCanvas: 预算低于 544² 地板时抬到地板（画小不省钱，只会更糊）', () => {
+test('fitCanvas: budgets under the 544² floor are raised to it (smaller saves nothing, only blurs)', () => {
   const small = fitCanvas(16 / 9, { budget: 120_000 });
   const sh = headerHeight(small.width);
-  // 出图 = 格子区 + 页眉。725×402 的格子区 + 18px 页眉 = 725×420，10 行，仍在地板档（192）
-  assert.ok(small.width * (small.height + sh) >= IMAGE_UPSCALE_AREA, '含页眉的面积不能小于地板');
-  assert.equal(imageTokens(small.width, small.height + sh), 192, '实际按地板档收费');
-  assert.deepEqual([small.width, small.height], [725, 402], '16:9 的地板画布（高度压到含页眉整行）');
-  // 和"直接给地板"必须一模一样，否则说明两条路径算得不一样
+  // Output = cell area + header. Cell area 725×402 + 18px header = 725×420,
+  // 10 rows, still in the floor band (192)
+  assert.ok(small.width * (small.height + sh) >= IMAGE_UPSCALE_AREA, 'area including header must not fall under the floor');
+  assert.equal(imageTokens(small.width, small.height + sh), 192, 'actually billed in the floor band');
+  assert.deepEqual([small.width, small.height], [725, 402], '16:9 floor canvas (height snapped to whole rows including header)');
+  // Must be identical to "pass the floor directly", otherwise the two paths disagree
   assert.deepEqual(fitCanvas(16 / 9, { budget: IMAGE_UPSCALE_AREA }), small);
-  // 默认预算在地板之上，原样返回 —— 但宽度向下对齐到 42px 的计费格。
-  // 800 对齐到 patch 网格后是 812（20 列），798 只要 19 列，每行省 1 个分隔 token：
-  // 11×(20+1)+2 = 233 → 11×(19+1)+2 = 222，面积只少 0.25%。
+  // The default budget is above the floor, so it returns as computed — except
+  // width snaps down to a multiple of the 42px billing cell.
+  // After patch alignment 800 → 812 (20 cols), while 798 needs only 19, saving
+  // one separator token per row: 11×(20+1)+2 = 233 → 11×(19+1)+2 = 222, area only
+  // 0.25% smaller.
   const def = fitCanvas(16 / 9);
   const dh = headerHeight(def.width);
   assert.deepEqual([def.width, def.height], [798, 443]);
-  assert.equal(def.width % 42, 0, '宽度必须落在计费格整数倍上');
-  // **出图高度要算上页眉**：798×462 = 11 行 = 222；不压的话 798×468 是 12 行 = 242。
-  // 压掉的 6px 只占格子区 1.3%，换一整行 token 回来。
-  assert.equal(imageTokens(def.width, def.height + dh), 222, '含页眉的总高不能跨行');
-  assert.ok(def.height + dh <= 42 * 11, '总高不超过 11 行的上界');
-  // 上限仍然生效
+  assert.equal(def.width % 42, 0, 'width must land on a multiple of the billing cell');
+  // **Output height counts the header**: 798×462 = 11 rows = 222; without the
+  // snap, 798×468 is 12 rows = 242.
+  // The snapped 6px is only 1.3% of the cell area and buys a whole token row back.
+  assert.equal(imageTokens(def.width, def.height + dh), 222, 'total height including header must not cross a row');
+  assert.ok(def.height + dh <= 42 * 11, 'total height stays within the 11-row bound');
+  // The cap still applies
   const big = fitCanvas(16 / 9, { budget: 99_999_999 });
   assert.ok(Math.max(big.width, big.height) <= MAX_CANVAS_SIDE);
 });
 
-test('fitCanvas: 竖屏的长边（高）也要落在计费行上（#91）', () => {
-  // 横屏是**宽**在长边上、已经对齐 42；竖屏是**高**在长边上。
-  // 以前高度那道闸写死 8px（443px 上标出来的），747px 的竖屏溢出 9px 就放弃压缩，
-  // 于是每张白付一行：420×765=211 vs 420×756=200。
+test('fitCanvas: portrait long side (height) must land on a billing row too (#91)', () => {
+  // Landscape has **width** on the long side (already aligned to 42); portrait
+  // has **height** on the long side.
+  // The old height gate hardcoded 8px (calibrated at 443px tall); a 747px-tall
+  // portrait with 9px overflow gave up snapping, paying one wasted row per image:
+  // 420×765=211 vs 420×756=200.
   const p = fitCanvas(9 / 16);
   const ph = headerHeight(p.width);
-  assert.equal(p.width % 42, 0, '宽仍然落在计费格上');
-  assert.equal((p.height + ph) % 42, 0, '竖屏的总高（含页眉）必须正好压在行边界上');
-  assert.equal(imageTokens(p.width, p.height + ph), 200, '9:16 不能白付一行');
-  // 代价只能是"矮 1.2%"，不能为对齐多丢面积（420×747 是修之前的解）
+  assert.equal(p.width % 42, 0, 'width still lands on the billing cell');
+  assert.equal((p.height + ph) % 42, 0, 'portrait total height (with header) must snap exactly onto a row boundary');
+  assert.equal(imageTokens(p.width, p.height + ph), 200, '9:16 must not pay a wasted row');
+  // The cost is only "1.2% shorter"; alignment must not sacrifice extra area
+  // (420×747 is the pre-fix answer)
   assert.ok(p.width * p.height >= 420 * 747 * 0.98,
-    `面积掉太多：${p.width}×${p.height}`);
+    `area dropped too much: ${p.width}×${p.height}`);
 });
 
-test('fitCanvas: 横屏结果不受 #91 影响（相对闸门在 443px 上仍等于 8px）', () => {
+test('fitCanvas: landscape results are unaffected by #91 (relative gate is still 8px at 443px)', () => {
   const d = fitCanvas(16 / 9);
   const dh = headerHeight(d.width);
   assert.deepEqual([d.width, d.height], [798, 443]);
   assert.equal(imageTokens(d.width, d.height + dh), 222);
 });
 
-test('shouldForceSheetCap: 344 张算失控，60 张不算', () => {
-  assert.equal(shouldForceSheetCap(344, 12), true, '49 分钟纪录片不封顶 344 张 → 必须压');
-  assert.equal(shouldForceSheetCap(100, 12), true, '超过 max(64, 8x12)=96');
-  assert.equal(shouldForceSheetCap(60, 12), false, '5 分钟 PV 要 60 张是真实的镜头数，不算失控');
+test('shouldForceSheetCap: 344 images is runaway, 60 is not', () => {
+  assert.equal(shouldForceSheetCap(344, 12), true, 'a 49-minute documentary uncapped at 344 images → must force the cap');
+  assert.equal(shouldForceSheetCap(100, 12), true, 'above max(64, 8x12)=96');
+  assert.equal(shouldForceSheetCap(60, 12), false, 'a 5-minute PV legitimately wanting 60 images is its real shot count, not runaway');
   assert.equal(shouldForceSheetCap(44, 12), false);
   assert.equal(shouldForceSheetCap(0, 12), false);
-  assert.equal(shouldForceSheetCap(344, 0), false, '没有预算就不判');
+  assert.equal(shouldForceSheetCap(344, 0), false, 'no budget, no verdict');
   assert.equal(shouldForceSheetCap(NaN, 12), false);
 });
 
-// ── 第二套阈值：perceptual（从 see-now 0.2.0 同步过来的）───────────────────────
+// ── Second threshold set: perceptual (synced from see-now 0.2.0) ──────────────
 
-test('perceptual 表：7 道、严格递增、端点是 3 s / 0.3 s（每帧概率口径）', async () => {
+test('perceptual table: 7 entries, strictly increasing, endpoints at 3s / 0.3s (per-frame probability semantics)', async () => {
   const { PERCEPTUAL_THRESHOLDS, LEVEL_THRESHOLDS } = await import('../src/storyboard/tiers.js');
   assert.equal(PERCEPTUAL_THRESHOLDS.length, 7);
   for (let i = 1; i < 7; i += 1) {
     assert.ok(PERCEPTUAL_THRESHOLDS[i] > PERCEPTUAL_THRESHOLDS[i - 1],
-      `第 ${i + 1} 道没递增：${PERCEPTUAL_THRESHOLDS[i - 1]} → ${PERCEPTUAL_THRESHOLDS[i]}`);
+      `entry ${i + 1} not increasing: ${PERCEPTUAL_THRESHOLDS[i - 1]} → ${PERCEPTUAL_THRESHOLDS[i]}`);
   }
-  // 端点：一格最多 3 s、最少 0.3 s → 每帧概率 = 1/(30×秒)
-  assert.ok(Math.abs(PERCEPTUAL_THRESHOLDS[0] - 1 / (30 * 3)) < 0.0005, '下界应是 3 秒');
-  assert.ok(Math.abs(PERCEPTUAL_THRESHOLDS[6] - 1 / (30 * 0.3)) < 0.0005, '上界应是 0.3 秒');
-  // 和 docx 的换算关系必须一致：两边都除以 30 得到同一族的数
-  assert.ok(Math.abs(LEVEL_THRESHOLDS[6] - 3.0 / 30) < 0.0007, 'docx 上界换算对不上');
+  // Endpoints: one cell spans at most 3s, at least 0.3s → per-frame probability = 1/(30×seconds)
+  assert.ok(Math.abs(PERCEPTUAL_THRESHOLDS[0] - 1 / (30 * 3)) < 0.0005, 'the lower bound should be 3 seconds');
+  assert.ok(Math.abs(PERCEPTUAL_THRESHOLDS[6] - 1 / (30 * 0.3)) < 0.0005, 'the upper bound should be 0.3 seconds');
+  // The conversion to the docx table must hold: dividing both by 30 gives the same family of numbers
+  assert.ok(Math.abs(LEVEL_THRESHOLDS[6] - 3.0 / 30) < 0.0007, 'docx upper-bound conversion does not check out');
 });
 
-test('thresholdsFor：认名字，认不出来退回 docx（配置写错不该让分镜失败）', async () => {
+test('thresholdsFor: recognizes names, falls back to docx on unknown (bad config must not fail the storyboard)', async () => {
   const { thresholdsFor, LEVEL_THRESHOLDS, PERCEPTUAL_THRESHOLDS } = await import('../src/storyboard/tiers.js');
   assert.deepEqual(thresholdsFor('docx'), LEVEL_THRESHOLDS);
   assert.deepEqual(thresholdsFor('perceptual'), PERCEPTUAL_THRESHOLDS);
   assert.deepEqual(thresholdsFor(undefined), LEVEL_THRESHOLDS);
   assert.deepEqual(thresholdsFor('perceptua1'), LEVEL_THRESHOLDS);
-  assert.deepEqual(thresholdsFor('  perceptual  '), PERCEPTUAL_THRESHOLDS, '两边空格要能容错');
+  assert.deepEqual(thresholdsFor('  perceptual  '), PERCEPTUAL_THRESHOLDS, 'whitespace on both sides must be tolerated');
 });
 
-test('同一批切点换表：perceptual 只会把档位抬高或不变，不会反着降', async () => {
+test('same cut set under the other table: perceptual only raises tiers or keeps them, never lowers', async () => {
   const { levelCurve, LEVEL_THRESHOLDS, PERCEPTUAL_THRESHOLDS } = await import('../src/storyboard/tiers.js');
-  // 每 0.6 秒一刀（1.67 刀/秒），60 秒
+  // One cut every 0.6s (1.67 cuts/sec), 60 seconds
   const cuts = Array.from({ length: 100 }, (_, i) => i * 0.6);
   const a = levelCurve({ duration: 60, fps: 30, cuts, thresholds: LEVEL_THRESHOLDS });
   const b = levelCurve({ duration: 60, fps: 30, cuts, thresholds: PERCEPTUAL_THRESHOLDS });
   let higher = 0;
   for (let i = 0; i < a.levels.length; i += 1) {
-    assert.ok(b.levels[i] >= a.levels[i], `第 ${i} 帧反而降了：${a.levels[i]} → ${b.levels[i]}`);
+    assert.ok(b.levels[i] >= a.levels[i], `frame ${i} went down instead: ${a.levels[i]} → ${b.levels[i]}`);
     if (b.levels[i] > a.levels[i]) higher += 1;
   }
-  assert.ok(higher > a.levels.length * 0.3, `perceptual 应该明显更早升档，实际只有 ${higher} 帧变了`);
+  assert.ok(higher > a.levels.length * 0.3, `perceptual should tier up noticeably earlier; only ${higher} frames changed`);
 });

@@ -1,8 +1,9 @@
 /**
- * features.test.mjs — 14 维特征的行为对拍。
+ * features.test.mjs — behavioral checks for the 14-dim feature vector.
  *
- * 重点不是"算得对"（那是数学），是**语义对**：同一个物理事件必须落在同一维上，
- * 否则后面训练出来的东西无法解释，也没法在线上排查。
+ * The point is not "the math is right" (that's math), it's **semantic correctness**: the same
+ * physical event must land on the same dimension, otherwise whatever gets trained later is
+ * unexplainable and undiagnosable in production.
  */
 
 import test from 'node:test';
@@ -25,12 +26,13 @@ function solid(hue = 0, sat = 0, val = 100) {
   return a;
 }
 
-/** 只改一个块（6×4 网格里的第 bx,by 块）的 V。 */
+/** Change the V of exactly one block (block bx,by in the 6×4 grid). */
 function patchBlock(base, bx, by, val) {
   const a = new Float32Array(base);
-  // 必须用和 analyze() **完全相同的映射** `x*BLK_W/W`。
-  // 早先用 `bx*W/BLK_W` 反推边界，在 64/6 这种除不尽的尺寸上会跨到隔壁块，
-  // 于是"只改一块"实际改了两块，测试假失败。
+  // Must use the **exact same mapping** as analyze(): `x*BLK_W/W`.
+  // An early version back-derived boundaries via `bx*W/BLK_W`; on non-divisible sizes like
+  // 64/6 it spilled into the neighboring block, so "change one block" changed two and the
+  // test failed spuriously.
   for (let y = 0; y < H; y += 1) {
     if (Math.floor((y * BLK_H) / H) !== by) continue;
     for (let x = 0; x < W; x += 1) {
@@ -45,13 +47,14 @@ const idx = (name) => FEATURES.indexOf(name);
 const get = (x, name) => x[idx(name)];
 
 /**
- * **顺序即契约**：老权重、老缓存、报告里的列名全按它对齐。
+ * **Order is the contract**: old weights, old caches, and report column names all align to it.
  *
- * 曾经试过在末尾追加 24 维绝对块亮度（v4），想补上"此刻画面里有什么"这层静态信息，
- * 实测对切点零收益（LR 85.9→85.8，CfC 96.4→96.1），已撤。原因见 `features.js` 的注释：
- * 切点是"变化"任务，静态构图对它没有信息量。
+ * A v4 once tried appending 24 absolute block-brightness dims at the end to add the static
+ * "what is in the frame right now" layer; measured zero gain for cut detection
+ * (LR 85.9→85.8, CfC 96.4→96.1) and it was reverted. See the comment in `features.js`:
+ * cut detection is a "change" task; static composition carries no information for it.
  */
-test('特征表：14 维，顺序即契约', () => {
+test('feature table: 14 dims, order is the contract', () => {
   assert.equal(DIM, 14);
   assert.deepEqual(FEATURES, [
     's_adj', 's_long', 's_mc', 'v_mean', 'fp_dist',
@@ -60,47 +63,50 @@ test('特征表：14 维，顺序即契约', () => {
   ]);
 });
 
-test('第一帧：所有差分量都是 0，不产生 NaN', () => {
+test('first frame: every diff feature is 0, no NaN', () => {
   const f = createFeatures({ w: W, h: H, fps: 12 });
   const x = f.push(solid(0, 0, 100), 0);
   for (const name of ['s_adj', 's_long', 'fp_dist', 'blk_mean', 'blk_std', 'blk_max', 'blk_frac', 'hist_h', 'hist_sv']) {
-    assert.equal(get(x, name), 0, `${name} 应为 0`);
+    assert.equal(get(x, name), 0, `${name} should be 0`);
   }
-  // 返回的是 Float32Array，1/12 存进去会被截断到 float32 —— 必须用近似比较
+  // The return is a Float32Array; 1/12 gets truncated to float32 — must compare approximately
   assert.ok(Math.abs(get(x, 'v_mean') - 100) < 1e-6);
   assert.ok(Math.abs(get(x, 'dt') - 1 / 12) < 1e-6, `dt=${get(x, 'dt')}`);
-  assert.ok(get(x, 'age') > 5, 'age 初始应该很大，别让第一帧就被不应期压住');
+  assert.ok(get(x, 'age') > 5, 'initial age should be large so the first frame is not suppressed by the refractory period');
 });
 
-test('相同两帧：差分量全 0', () => {
+test('two identical frames: all diff features are 0', () => {
   const f = createFeatures({ w: W, h: H });
   const a = solid(30, 40, 120);
   f.push(a, 0);
   const x = f.push(a, 0.1);
   for (const name of ['s_adj', 's_long', 'fp_dist', 'blk_mean', 'blk_std', 'blk_max', 'hist_h', 'hist_sv']) {
-    assert.equal(get(x, name), 0, `${name} 应为 0`);
+    assert.equal(get(x, name), 0, `${name} should be 0`);
   }
 });
 
-test('全屏变亮：blk_frac = 1（每一块都变了）', () => {
+test('whole frame brightens: blk_frac = 1 (every block changed)', () => {
   const f = createFeatures({ w: W, h: H });
   f.push(solid(0, 0, 50), 0);
   const x = f.push(solid(0, 0, 200), 0.1);
   assert.equal(get(x, 'blk_frac'), 1);
   assert.ok(get(x, 'blk_mean') > 100);
-  assert.equal(get(x, 'blk_std'), 0, '均匀变化时各块一致，方差为 0');
+  assert.equal(get(x, 'blk_std'), 0, 'uniform change means all blocks agree; variance is 0');
 });
 
 /**
- * **这一条是补的：`s_adj` / `s_long` 曾经恒为 0，12 条单测全绿。**
+ * **This one was added to catch a real bug: `s_adj` / `s_long` were once constant 0 with all
+ * 12 unit tests green.**
  *
- * 原来只测了"第一帧"和"相同两帧"—— 两种情况本来就该是 0，于是"根本没写进数组"
- * 和"算出来正好是 0"在断言上完全无法区分。缺的是**非零**那半。
+ * The old suite only tested "the first frame" and "two identical frames" — both should
+ * legitimately be 0, so "never written into the array" and "correctly computed as 0" were
+ * indistinguishable at the assertion level. What was missing was the **non-zero** half.
  *
- * 后果不是"分数低一点"：`q` 头的 teacher 是 `acc += s_adj`，累加一列 0 得到恒定目标，
- * 整条"自涌现积分取帧"的路就是这么哑掉的。
+ * The damage wasn't "a slightly lower score": the `q` head's teacher is `acc += s_adj`;
+ * accumulating a column of 0s gives a constant target, and that is exactly how the whole
+ * "self-emergent integration frame picker" went mute.
  */
-test('差分量必须真的写进数组：变亮 → s_adj 非零，且与变化幅度同向', () => {
+test('diff features must actually land in the array: brightening → s_adj nonzero, same direction as the change', () => {
   const small = createFeatures({ w: W, h: H });
   small.push(solid(0, 0, 50), 0);
   const a = small.push(solid(0, 0, 60), 0.1);
@@ -109,56 +115,57 @@ test('差分量必须真的写进数组：变亮 → s_adj 非零，且与变化
   big.push(solid(0, 0, 50), 0);
   const b = big.push(solid(0, 0, 200), 0.1);
 
-  assert.ok(get(a, 's_adj') > 0, `小幅变化 s_adj 应 > 0，实际 ${get(a, 's_adj')}`);
+  assert.ok(get(a, 's_adj') > 0, `small change: s_adj should be > 0, got ${get(a, 's_adj')}`);
   assert.ok(get(b, 's_adj') > get(a, 's_adj') * 3,
-    `大幅变化应显著更大：${get(b, 's_adj')} vs ${get(a, 's_adj')}`);
+    `large change should be clearly larger: ${get(b, 's_adj')} vs ${get(a, 's_adj')}`);
 });
 
-test('长时差：渐变在相邻帧上看不见，s_long 才抓得到', () => {
+test('long-lag diff: a gradual ramp is invisible between adjacent frames, s_long catches it', () => {
   const fps = 10;
-  const f = createFeatures({ w: W, h: H, fps, longSec: 0.4 });   // lag = 4 帧
-  // 每帧只加 3 个 V，4 帧累计 12 —— 相邻帧差很小，隔 0.4s 就明显了
+  const f = createFeatures({ w: W, h: H, fps, longSec: 0.4 });   // lag = 4 frames
+  // Each frame adds only 3 V; over 4 frames that's 12 — the adjacent-frame diff is tiny,
+  // while across 0.4s it's obvious
   const seq = [];
   for (let i = 0; i < 8; i += 1) seq.push(solid(0, 0, 60 + i * 3));
   let x = f.push(seq[0], 0);
   for (let i = 1; i < seq.length; i += 1) x = f.push(seq[i], i / fps);
 
-  assert.ok(get(x, 's_adj') > 0, '相邻帧差应可见');
+  assert.ok(get(x, 's_adj') > 0, 'the adjacent-frame diff should be visible');
   assert.ok(get(x, 's_long') > get(x, 's_adj') * 3,
-    `0.4s 的累计变化应远大于单帧：s_long=${get(x, 's_long')} s_adj=${get(x, 's_adj')}`);
+    `accumulated change over 0.4s should far exceed a single frame: s_long=${get(x, 's_long')} s_adj=${get(x, 's_adj')}`);
 });
 
-test('单块变化：blk_max 大但 blk_frac 小 —— 这是"局部换"与"全局闪"的分界', () => {
+test('single-block change: blk_max large but blk_frac small — the boundary between "local swap" and "global flash"', () => {
   const f = createFeatures({ w: W, h: H });
   const base = solid(0, 0, 50);
   f.push(base, 0);
   const x = f.push(patchBlock(base, 2, 1, 250), 0.1);
   assert.ok(get(x, 'blk_max') > 150, `blk_max=${get(x, 'blk_max')}`);
   assert.ok(get(x, 'blk_frac') <= 1 / (BLK_W * BLK_H) + 1e-6, `blk_frac=${get(x, 'blk_frac')}`);
-  assert.ok(get(x, 'blk_std') > 10, '一块突出，方差必然被拉开');
+  assert.ok(get(x, 'blk_std') > 10, 'one block standing out must stretch the variance');
 });
 
-test('同亮度换色：hist_h 抓得到，v_mean 不动', () => {
+test('same brightness, different color: hist_h catches it, v_mean unmoved', () => {
   const f = createFeatures({ w: W, h: H });
   f.push(solid(10, 200, 150), 0);
   const x = f.push(solid(200, 200, 150), 0.1);
   assert.equal(get(x, 'v_mean'), 150);
-  assert.ok(get(x, 'hist_h') > 0.9, `hist_h=${get(x, 'hist_h')}，色相整个换了一边应该是 ~1`);
-  assert.equal(get(x, 'blk_mean'), 0, 'V 没变，块级变化为 0 —— 这正是 scdet 失明的地方');
+  assert.ok(get(x, 'hist_h') > 0.9, `hist_h=${get(x, 'hist_h')}; a full hue flip should be ~1`);
+  assert.equal(get(x, 'blk_mean'), 0, 'V unchanged so block-level change is 0 — exactly where scdet goes blind');
 });
 
-test('同色相换明暗：hist_sv 抓得到，hist_h 不动', () => {
+test('same hue, different lightness: hist_sv catches it, hist_h unmoved', () => {
   const f = createFeatures({ w: W, h: H });
   f.push(solid(90, 200, 40), 0);
   const x = f.push(solid(90, 200, 220), 0.1);
   assert.ok(get(x, 'hist_sv') > 0.5, `hist_sv=${get(x, 'hist_sv')}`);
-  assert.ok(get(x, 'hist_h') < 0.05, `hist_h=${get(x, 'hist_h')}，色相没动`);
+  assert.ok(get(x, 'hist_h') < 0.05, `hist_h=${get(x, 'hist_h')}; hue did not move`);
 });
 
-test('黑边：上下压黑时 bar 接近 1', () => {
+test('black bars: bar approaches 1 when top/bottom are crushed to black', () => {
   const f = createFeatures({ w: W, h: H });
   const a = solid(0, 0, 180);
-  // 上下各 4 行压黑（h=36 时 edge=3，所以 4 行足够）
+  // Crush 4 rows at top and bottom (edge=3 when h=36, so 4 rows is enough)
   for (let y = 0; y < 4; y += 1) {
     for (let x = 0; x < W; x += 1) {
       a[(y * W + x) * 3 + 2] = 0;
@@ -169,72 +176,74 @@ test('黑边：上下压黑时 bar 接近 1', () => {
   assert.equal(get(x, 'bar'), 1);
 });
 
-test('dt 随采样间隔走，并夹在合理范围', () => {
+test('dt tracks the sampling interval and is clamped to a sane range', () => {
   const f = createFeatures({ w: W, h: H, fps: 12 });
   f.push(solid(), 0);
   assert.ok(Math.abs(get(f.push(solid(), 0.5), 'dt') - 0.5) < 1e-6);
-  // 间隔太小时钳到 1/(fps*4)
+  // Too small → clamped to 1/(fps*4)
   assert.ok(Math.abs(get(f.push(solid(), 0.505), 'dt') - 1 / 48) < 1e-6, `dt=${get(f.push(solid(), 0.505), 'dt')}`);
-  // 间隔太大时钳到 1.0
+  // Too large → clamped to 1.0
   assert.ok(Math.abs(get(f.push(solid(), 9), 'dt') - 1.0) < 1e-6);
 });
 
-test('discharge 把 age 归零', () => {
+test('discharge resets age to zero', () => {
   const f = createFeatures({ w: W, h: H });
   f.push(solid(), 0);
   f.push(solid(), 2);
-  assert.ok(Math.abs(get(f.push(solid(), 3), 'age') - 13) < 1e-5, '初始 AGE_INIT=10，3 秒后是 13');
+  assert.ok(Math.abs(get(f.push(solid(), 3), 'age') - 13) < 1e-5, 'initial AGE_INIT=10, so 3s later it is 13');
   f.discharge(3);
   assert.ok(Math.abs(get(f.push(solid(), 3.5), 'age') - 0.5) < 1e-6);
 });
 
-test('返回的是复用缓冲：调用方必须立刻消费', () => {
+test('returns a reused buffer: callers must consume it immediately', () => {
   const f = createFeatures({ w: W, h: H });
   const a = f.push(solid(0, 0, 10), 0);
   const b = f.push(solid(0, 0, 20), 0.1);
-  assert.equal(a, b, '同一个 Float32Array —— 这是刻意的，避免每帧分配');
+  assert.equal(a, b, 'the same Float32Array — intentional, to avoid a per-frame allocation');
 });
 
-test('尺寸不对要抛错，不要静默算出垃圾', () => {
+test('wrong size throws instead of silently producing garbage', () => {
   const f = createFeatures({ w: W, h: H });
-  assert.throws(() => f.push(new Float32Array(100), 0), /帧长度/);
+  assert.throws(() => f.push(new Float32Array(100), 0), /frame length/);
   assert.throws(() => createFeatures({ w: 0, h: 0 }), /w\/h/);
 });
 
-// ---------------------------------------------------------------- s_long 的环形缓冲（v4）
+// ---------------------------------------------------------------- s_long ring buffer (v4)
 
 /**
- * 这一组是**补一个真 bug**：`s_long` 的环形缓冲原来在预热期**跳过写入**，
- * 而 `ringWarm` 一满就立刻开始读 —— 于是第 `lag .. 2lag-2` 帧的 `s_long`
- * 是拿**全 0 缓冲**跟当前帧比出来的（量级 ~50，正常 `s_adj` 只有 5~20）。
+ * This group covers a **real bug**: the `s_long` ring buffer used to **skip writes during
+ * warm-up** while `ringWarm` started reading as soon as it filled — so for frames
+ * `lag .. 2*lag-2` the `s_long` was computed against an **all-zero buffer** (magnitude ~50,
+ * versus 5–20 for normal `s_adj`).
  *
- * 旧单测只检查"跑够久之后"的那一帧（那时 ring 已经写满了），所以全绿却漏了这个 bug。
- * `scan.js` 的同名逻辑一直是无条件写的，没这个问题。
+ * The old unit test only checked a frame "after running long enough" (by then the ring was
+ * full), so everything stayed green while the bug slipped through.
+ * The same logic in `scan.js` always wrote unconditionally and never had this problem.
  */
 
-test('s_long 预热：还没攒够 lag 帧时必须是 0，不许拿没写过的缓冲去比', () => {
+test('s_long warm-up: must be 0 until lag frames accumulate; never compare against an unwritten buffer', () => {
   const fps = 10;
   const lag = 4;                                   // 0.4s × 10fps
   const f = createFeatures({ w: W, h: H, fps, longSec: 0.4 });
-  // 全片同一个纯色：任何"隔 lag 帧"的比较都应该是 0
+  // One solid color throughout: any "lag frames apart" comparison should be 0
   const frame = solid(0, 0, 120);
   const seen = [];
   for (let i = 0; i <= lag; i += 1) seen.push(get(f.push(frame, i / fps), 's_long'));
-  // 前 lag 帧本来就没有"lag 帧之前"，必须是 0
-  for (let i = 0; i < lag; i += 1) assert.equal(seen[i], 0, `第 ${i} 帧 s_long 应为 0，实际 ${seen[i]}`);
-  // 第 lag 帧已经有 lag 帧之前了（同一帧），也必须是 0 —— 旧实现这里是 ~53
-  assert.equal(seen[lag], 0, `第 ${lag} 帧拿的是全 0 缓冲，说明 ring 没写；实际 ${seen[lag]}`);
+  // The first lag frames have no "lag frames ago" yet, so they must be 0
+  for (let i = 0; i < lag; i += 1) assert.equal(seen[i], 0, `frame ${i}: s_long should be 0, got ${seen[i]}`);
+  // Frame lag has a "lag frames ago" (the same frame); it must still be 0 — the old implementation produced ~53 here
+  assert.equal(seen[lag], 0, `frame ${lag} compared against an all-zero buffer, meaning the ring never wrote; got ${seen[lag]}`);
 });
 
-test('s_long 距离：比的是 lag 帧之前那一帧，不是上一帧', () => {
+test('s_long distance: compares against the frame lag steps back, not the previous frame', () => {
   const fps = 10;
   const lag = 4;
   const f = createFeatures({ w: W, h: H, fps, longSec: 0.4 });
-  f.push(solid(0, 0, 50), 0);                      // 帧 0：暗
-  // 帧 1..lag：亮且完全不变
+  f.push(solid(0, 0, 50), 0);                      // frame 0: dark
+  // frames 1..lag: bright and completely unchanged
   let x;
   for (let i = 1; i <= lag; i += 1) x = f.push(solid(0, 0, 200), i / fps);
-  assert.equal(get(x, 's_adj'), 0, '相邻两帧一样，s_adj 必须是 0');
+  assert.equal(get(x, 's_adj'), 0, 'identical adjacent frames: s_adj must be 0');
   assert.ok(get(x, 's_long') > 20,
-    `lag 帧之前是暗的，s_long 应该抓到这次跳变，实际 ${get(x, 's_long')}`);
+    `lag frames ago it was dark; s_long should catch this jump, got ${get(x, 's_long')}`);
 });

@@ -1,19 +1,22 @@
 /**
- * asr-lifecycle.js — 让本地 ASR 服务"用完就走"。
+ * asr-lifecycle.js — a run-and-quit lifecycle for the local ASR service.
  *
- * 背景（2026-10-28，三次死机）：本地 ASR 服务常驻要吃约 6.8 GB 提交额度。
- * 这台 16 GB 的机器上，它和 Premiere / 大项目同时存在就会把提交上限撞穿，
- * 表现为 dwm 崩 0xc00001ad、桌面黑屏、整机卡死。
+ * Background (2026-10-28, three hard freezes): a resident local ASR service eats about 6.8 GB
+ * of commit charge. On this 16 GB machine, coexisting with Premiere / large projects blows
+ * through the commit limit — dwm crashes 0xc00001ad, the desktop goes black, the whole machine
+ * seizes up.
  *
- * 插件**不会**自己去拉起别人的服务 —— 除非用户在 `~/.dsh/asr.json` 里显式写了 `manage.start`。
- * 一旦写了，就按下面的契约办：
+ * The plugin **does not** launch other people's services on its own — unless the user explicitly
+ * wrote `manage.start` in `~/.dsh/asr.json`. Once they did, honor this contract:
  *
- *   1. 转录前：端点活着 → 什么都不做（owned=false，不碰别人的进程）
- *   2. 端点死了 → 跑 manage.start，等它 ready（最多 waitMs）
- *   3. 本次运行结束 → 只有"是我们拉起来的"才安排停止；到点前又有请求就取消停止
+ *   1. Before transcribing: endpoint alive → do nothing (owned=false, leave the foreign process alone)
+ *   2. Endpoint dead → run manage.start and wait for it to become ready (at most waitMs)
+ *   3. This run finishes → schedule a stop only for "the instance we launched"; cancel the stop
+ *      if another request arrives before the deadline
  *
- * 关键设计：**只杀自己拉起来的那个**。别人（另一个插件、你自己开的窗口）启动的实例，
- * 我们无权杀 —— 杀了会把正在用它的任务打断。
+ * Key design: **kill only the one we launched ourselves**. Instances started by others (another
+ * plugin, a window you opened yourself) are not ours to kill — killing them would interrupt
+ * whatever task is using them.
  */
 
 import { spawn } from 'node:child_process';
@@ -25,10 +28,11 @@ const SHELL_EXE = 'cmd.exe';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * `start` 写成 `.py` 时补上解释器。
+ * Attach an interpreter when `start` is written as a `.py` script.
  *
- * 真实事故：`"start": "D:/asr-local/server-sherpa.py"` —— Windows 上直接 spawn 一个 .py 什么也不会发生，
- * 于是每次转写都是 ECONNREFUSED，看起来像"自启没成功"。这里按 <脚本目录>/.venv 找解释器，找不到用 PATH 里的。
+ * Real incident: `"start": "D:/asr-local/server-sherpa.py"` — on Windows, spawning a .py directly
+ * does nothing at all, so every transcription failed with ECONNREFUSED and looked like "autostart
+ * never worked". Look for an interpreter under <script dir>/.venv; fall back to PATH.
  */
 function resolveScriptStart(start) {
   if (typeof start !== 'string' || !/\.py$/i.test(start)) return start;
@@ -42,27 +46,29 @@ function resolveScriptStart(start) {
   return [process.platform === 'win32' ? 'python' : 'python3', start];
 }
 
-/** 从 asr.json 的配置里取出生命周期设置（没有就返回 null，表示不托管） */
+/** Pull the lifecycle settings out of the asr.json config (null when absent, meaning unmanaged) */
 export function lifecycleConfig(config = {}) {
   const m = config?.manage;
   if (!m || typeof m !== 'object' || !m.start) return null;
-  // start 可以是字符串（.cmd/.exe）或数组（[exe, ...args]）。
-  // **数组更干净**：Windows 上起 .cmd 会闪一个控制台窗口，而且批处理对行尾/编码很敏感
-  // （LF 行尾会让 cmd.exe 把注释片段当命令执行 —— 实测弹出一屏 "'wo' 不是内部或外部命令"）。
+  // start can be a string (.cmd/.exe) or an array ([exe, ...args]).
+  // **Arrays are cleaner**: launching a .cmd on Windows flashes a console window, and batch
+  // files are sensitive to line endings/encoding (LF endings make cmd.exe execute comment
+  // fragments as commands — verified: a console full of "'wo' is not recognized" errors).
   const raw = Array.isArray(m.start) ? m.start.map(String) : String(m.start);
   const start = resolveScriptStart(raw);
   return {
     start,
     stop: m.stop ? String(m.stop) : null,
     waitMs: Number.isFinite(m.waitMs) ? m.waitMs : 120_000,
-    // 默认 10 分钟：冷启动要 30 秒，2 分钟就关等于每次都要重付这 30 秒。
-    // 语义是"最后一次运行结束后 10 分钟没有新运行就关"。
+    // Default 10 minutes: a cold start takes 30s; shutting down after only 2 means paying those
+    // 30 seconds again on every run. Semantics: "shut down when no new run happens for 10
+    // minutes after the last one".
     idleMs: Number.isFinite(m.idleMs) ? m.idleMs : 600_000,
     healthPath: typeof m.healthPath === 'string' ? m.healthPath : '/health',
   };
 }
 
-/** 端点是否已经在应答（/health 不通就退到 /v1/models，兼容不支持 /health 的服务） */
+/** Whether the endpoint is already answering (falls back to /v1/models when /health fails, for services without /health) */
 export async function probeEndpoint(baseUrl, { fetchImpl = fetch, timeoutMs = 1500, healthPath = '/health' } = {}) {
   const root = String(baseUrl ?? '').replace(/\/v1\/?$/, '').replace(/\/$/, '');
   if (!root) return false;
@@ -73,11 +79,12 @@ export async function probeEndpoint(baseUrl, { fetchImpl = fetch, timeoutMs = 15
       const res = await fetchImpl(`${root}${path}`, { signal: ctrl.signal });
       if (res.ok) return true;
     } catch {
-      /* 换下一个探测点 */
+      /* try the next probe point */
     } finally {
-      // **必须在 finally 里清**：端点没起来时 fetch 必然 reject（这是常态分支），
-      // 以前 clearTimeout 写在 await 后面那一行，永远轮不到 → 每次探测留一个活动定时器，
-      // 两个 URL 各一个，CLI 退出被白白拖住 1.5~3 秒。
+      // **Must be cleared in finally**: when the endpoint is not up yet, fetch always rejects
+      // (that is the normal branch); clearTimeout used to sit on the line after await and never
+      // ran → every probe leaked one live timer, two per URL pair, stalling CLI exit by 1.5–3s
+      // for nothing.
       clearTimeout(timer);
     }
   }
@@ -85,9 +92,10 @@ export async function probeEndpoint(baseUrl, { fetchImpl = fetch, timeoutMs = 15
 }
 
 /**
- * 让服务自己退出（POST /shutdown）。比按 pid 杀可靠得多 ——
- * Windows 上 start 出来的壳进程会先退出，真正的 pid 谁也拿不到。
- * 服务若不支持这个端点（返回 404），调用方再退回按端口杀。
+ * Ask the service to exit itself (POST /shutdown). Far more reliable than killing by pid —
+ * on Windows, the shell process started via `start` exits immediately and nobody can get the
+ * real pid. If the service does not support this endpoint (404), callers fall back to killing
+ * by port.
  */
 export async function stopViaHttp(baseUrl, { fetchImpl = fetch, timeoutMs = 3000 } = {}) {
   const root = String(baseUrl ?? '').replace(/\/v1\/?$/, '').replace(/\/$/, '');
@@ -104,7 +112,7 @@ export async function stopViaHttp(baseUrl, { fetchImpl = fetch, timeoutMs = 3000
   }
 }
 
-/** 从 baseUrl 里抠出端口（默认 80/443） */
+/** Extract the port from baseUrl (protocol defaults 80/443) */
 export function portOf(baseUrl) {
   try {
     const u = new URL(String(baseUrl).replace(/\/v1\/?$/, ''));
@@ -115,10 +123,11 @@ export function portOf(baseUrl) {
 }
 
 /**
- * 找出监听这个端口的进程号。
+ * Find the pid listening on this port.
  *
- * 为什么需要：Windows 上 `start /b script.cmd` 会**立刻退出**，我们手上那个 pid 是壳的，
- * 壳一退就没了句柄 —— 而真正吃内存的 python 还在。只能按端口反查。
+ * Why: on Windows, `start /b script.cmd` exits **immediately**; the pid we hold belongs to that
+ * shell, and once it exits the handle is gone — while the memory-hungry python underneath is
+ * still alive. The only way back is a reverse lookup by port.
  */
 export async function findPidByPort(port, { execImpl } = {}) {
   const run = execImpl ?? (await import('node:child_process')).execFile;
@@ -139,11 +148,11 @@ export async function findPidByPort(port, { execImpl } = {}) {
   });
 }
 
-/* 只保留一个"待停止"的定时器：连续几次调用应该共用一个实例，而不是起了又杀 */
+/* Keep a single "pending stop" timer: back-to-back calls share one instance instead of starting and killing it repeatedly */
 let pendingStop = null;
 let ownedChild = null;
 
-/** 取消即将发生的停止（同一会话里连续调用时，不该把服务杀了重开） */
+/** Cancel an upcoming stop (back-to-back calls in one session must not kill and restart the service) */
 export function keepAlive() {
   if (pendingStop) {
     clearTimeout(pendingStop);
@@ -152,13 +161,14 @@ export function keepAlive() {
 }
 
 /**
- * 确保 ASR 可用。返回 { owned, started }：
- *  - owned=true 表示**这个进程是我们拉起来的**，运行结束可以停
- *  - owned=false 表示它本来就在跑，不碰
+ * Make sure ASR is available. Returns { owned, started }:
+ *  - owned=true means **this process was launched by us** and may be stopped when the run ends
+ *  - owned=false means it was already running; leave it alone
  */
 export async function ensureAsr({
-  // spawnImpl 以前没有默认值：任何不传它的调用都会在启动时抛 "spawnImpl is not a function"，
-  // 而这个错误只会在"本地服务没起来、需要拉一次"的时候出现 —— 平时测不到。
+  // spawnImpl used to have no default: any call omitting it threw "spawnImpl is not a function"
+  // at startup, and that error only surfaced when the local service was down and needed a launch —
+  // normally untestable.
   baseUrl, config, env = process.env, spawnImpl = spawn, fetchImpl = fetch, log = () => {},
 } = {}) {
   const life = lifecycleConfig(config);
@@ -172,11 +182,12 @@ export async function ensureAsr({
   log(`starting local ASR: ${Array.isArray(life.start) ? life.start.join(' ') : life.start}`);
   let child;
   if (Array.isArray(life.start)) {
-    // 直接起 exe：windowsHide 才会真的不建控制台窗口，也不受批处理编码影响
-    // **不要 detached**：Windows 上 `detached: true` 会创建新的控制台窗口，
-    // 即使同时给了 windowsHide —— 实际表现就是"每拉起一次 ASR 就弹一个黑框挡住画面"。
-    // 不 detached 时子进程挂在 DSH 进程下，同样能跨工具调用存活（服务本来就是长期进程），
-    // 停止仍走 /shutdown 或 taskkill /T。
+    // Launch the exe directly: windowsHide really prevents the console window and avoids batch
+    // encoding quirks. **Never detached**: on Windows `detached: true` creates a new console
+    // window even with windowsHide set — in practice "every ASR launch popped a black box over
+    // the screen". Without detached, the child hangs under the DSH process and still survives
+    // across tool calls (the service is long-running anyway); stopping still goes through
+    // /shutdown or taskkill /T.
     child = spawnImpl(life.start[0], life.start.slice(1), {
       detached: false, stdio: 'ignore', windowsHide: true, env,
     });
@@ -199,7 +210,7 @@ export async function ensureAsr({
     if (await probeEndpoint(baseUrl, { fetchImpl, healthPath: life.healthPath })) {
       log('local ASR is ready');
       keepAlive();
-      // 壳进程可能已经退了，按端口找出真正在听的那个
+      // The shell process may already have exited; find the one actually listening, by port
       const real = await findPidByPort(portOf(baseUrl ?? ''));
       if (real) ownedChild = { pid: real };
       return { owned: true, started: true, pid: real ?? child.pid };
@@ -209,15 +220,16 @@ export async function ensureAsr({
 }
 
 /**
- * 运行结束后安排停止。只有 owned 的实例才会被停。
- * 到点前如果又来了请求（keepAlive），这次停止会被取消。
+ * Schedule a stop after the run finishes. Only owned instances get stopped.
+ * If another request arrives before the deadline (keepAlive), this stop is cancelled.
  */
 export function scheduleStop({ owned, config, killImpl, baseUrl, minIdleMs } = {}) {
   if (!owned) return false;
   const life = lifecycleConfig(config);
   if (!life) return false;
-  // 陪看这类"持续调用"的场景要临时放宽空闲窗口：否则每段之间服务就被关了，
-  // 下一段又要冷启动（实测 5 s，用户感知为"每次都要等"）。
+  // Continuous-call scenarios such as watch-along need a temporarily wider idle window:
+  // otherwise the service shuts down between segments and every next one pays a cold start
+  // (verified: 5s, felt by users as "waiting every single time").
   if (Number.isFinite(minIdleMs) && minIdleMs > life.idleMs) life.idleMs = minIdleMs;
   keepAlive();
   const pid = ownedChild?.pid;
@@ -226,27 +238,29 @@ export function scheduleStop({ owned, config, killImpl, baseUrl, minIdleMs } = {
     try {
       if (killImpl) killImpl(pid, life);
       else if (baseUrl && life.quietShutdown !== false) {
-        // 首选：请它自己退出（服务端 /shutdown）；不支持时再按端口杀
+        // Preferred: ask the service to exit itself (server-side /shutdown); fall back to
+        // killing by port when unsupported
         stopViaHttp(baseUrl).then((ok) => {
           if (ok || !pid) return;
           if (process.platform === 'win32') {
             import('node:child_process')
               .then(({ execFile }) => execFile('taskkill', ['/PID', String(pid), '/T', '/F'], () => {}))
               .catch(() => {});
-          } else { try { process.kill(pid, 'SIGTERM'); } catch { /* 已退出 */ } }
+          } else { try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ } }
         }).catch(() => {});
       } else if (pid) {
         if (process.platform === 'win32') {
-          // 连子树一起杀；start /b 起的 python 不在我们的句柄里，只能靠 /T
+          // Kill the whole subtree; a python started via start /b is not in our handle list,
+          // so /T is the only way
           import('node:child_process')
             .then(({ execFile }) => execFile('taskkill', ['/PID', String(pid), '/T', '/F'], () => {}))
             .catch(() => {});
         } else {
-          try { process.kill(pid, 'SIGTERM'); } catch { /* 已退出 */ }
+          try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
         }
       }
     } catch {
-      /* 已经不在了 */
+      /* already gone anyway */
     }
     ownedChild = null;
   }, life.idleMs);
@@ -254,14 +268,13 @@ export function scheduleStop({ owned, config, killImpl, baseUrl, minIdleMs } = {
   return true;
 }
 
-/** 测试用：清掉内部状态 */
+/** Test helper: clear internal state */
 export function __resetLifecycle() {
   keepAlive();
   ownedChild = null;
 }
 
-/** 当前是否有"我们拉起的"实例还活着（用于运行开始时决定要不要续命） */
+/** Whether an instance "we launched" is still alive (decides whether to extend its life at run start) */
 export function isOwned() {
   return Boolean(ownedChild?.pid);
 }
-

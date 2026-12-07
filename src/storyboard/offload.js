@@ -1,57 +1,63 @@
 /**
- * offload.js — 把会话历史里较早的图"省略"掉，让它们不再被发出去。
+ * offload.js — "omit" images from earlier in the session history so they stop being sent.
  *
- * **和 `dsh-see-now/src/offload.js` 是同一份逻辑**（2026-11-06 起两边都有这张图）。
- * 两个包独立发版、不能互相 import，所以只能各存一份；改这里时**记得同步另一边**，
- * 尤其是 surface 重放的规则和 `image/offload` 的校验口径。
+ * **Same logic as `dsh-see-now/src/offload.js`** (both packages have carried this file since
+ * 2026-11-06). The two packages release independently and cannot import each other, so each
+ * keeps a copy; when changing this one **remember to sync the other**, especially the surface
+ * replay rules and `image/offload`'s validation contract.
  *
- * ## 为什么需要它
+ * ## Why it exists
  *
- * 分镜图进了会话历史就跟着每一轮请求走，直到会话结束。宿主不回收 ——
- * **但宿主有一个正规机制叫 `image/offload`**：往会话日志里追加一条事件，
- * 声明"这几张图以后换成一段占位文本"，之后 `projectOffloadedImages` 会把它们
- * 替换成 `offloadedImageText`，图就不再进请求、也不会被读盘。
+ * Once storyboard sheets enter the session history they ride along with every request until
+ * the session ends. The host does not reclaim them — **but the host has a proper mechanism
+ * called `image/offload`**: append one event to the session log declaring "from now on, these
+ * images are replaced by placeholder text", after which `projectOffloadedImages` swaps them
+ * for `offloadedImageText`; the images no longer enter requests and are never read from disk.
  *
- * 于是图文件可以安全删掉（磁盘下来），会话还能继续聊（占位文本顶上）。
+ * So image files can be safely deleted (disk freed) while the conversation keeps going
+ * (placeholder text stands in).
  *
- * ## 为什么不用"把文件换成一张小图"
+ * ## Why not "swap the file for a tiny image"
  *
- * `dsh-attachment-local` 读盘时三重校验（内容 sha256、bytes、width/height），
- * 换内容直接 `ATTACHMENT_CORRUPT` —— 比删掉更糟（删掉是 `ATTACHMENT_NOT_FOUND`，
- * 至少能看出是"文件没了"）。
+ * `dsh-attachment-local` triple-checks on read (content sha256, byte count, width/height);
+ * changed content is a hard `ATTACHMENT_CORRUPT` — worse than deleting (deletion gives
+ * `ATTACHMENT_NOT_FOUND`, which at least reads as "the file is gone").
  *
- * ## 代价
+ * ## The cost
  *
- * 追加事件会改历史 → 前缀缓存从第一条被省略的消息起失效 → **一次性全量重算**。
- * 所以别频繁调；攒够一批再一次做完。
+ * Appending an event rewrites history → the prefix cache invalidates from the first omitted
+ * message on → **one full recomputation**. So do not call it often; batch a pile and finish
+ * in one go.
  */
 
 /**
- * 「刚交出去图」的回调。`attachSheetImages` 是模块级函数，够不到插件作用域里的
- * 配置和会话 id，所以走这条钩子：`apply` 时挂上，交付后触发自动省略。
+ * Callback for "images just delivered". `attachSheetImages` is a module-level function with
+ * no reach into the plugin scope's config or session id, so it goes through this hook:
+ * attached at `apply` time; after delivery it triggers the automatic omission.
  */
 let afterDelivery = null;
 
-/** 挂上交付后的钩子（插件加载时调一次）。 */
+/** Attach the post-delivery hook (called once when the plugin loads). */
 export function setDeliveryHook(fn) {
   afterDelivery = typeof fn === 'function' ? fn : null;
 }
 
-/** 交付完图之后调一下；**任何异常都不能影响这张图的交付**。 */
+/** Call after images are delivered; **no exception may ever affect that delivery**. */
 export function notifyDelivery() {
-  try { afterDelivery?.(); } catch { /* 省略绝不能影响这一轮的结果 */ }
+  try { afterDelivery?.(); } catch { /* omission must never affect this round's result */ }
 }
 
 
-/** 能承载图片的 surface 事件类型（宿主 `image/offload` 校验就认这两种）。 */
+/** Surface event types that can carry images (the host's `image/offload` validation accepts exactly these two). */
 const IMAGE_CARRYING = new Set(['user/message', 'tool/result']);
 
 /**
- * 把一条消息里的图按 depth-first 顺序摊平（宿主就是这么编号的）。
+ * Flatten a message's images in depth-first order (that is how the host numbers them).
  *
- * 顺带取 `bytes` —— 那是**附件原始字节**，和 `objects/<hash>` 里的文件大小逐字节一致
- * （2026-11-06 对 70 张图核过，70/70 相同）。所以体积门槛可以用它精确算。
- * @param {unknown} content - 消息的 content 数组
+ * `bytes` comes along too — it is the **attachment's raw byte count**, byte-identical with
+ * the file size under `objects/<hash>` (verified against 70 images on 2026-11-06, 70/70
+ * equal). So the size threshold can be computed exactly from it.
+ * @param {unknown} content - The message's content array
  * @returns {Array<{index:number, bytes:number}>}
  */
 function imagesIn(content) {
@@ -74,11 +80,12 @@ function imagesIn(content) {
 }
 
 /**
- * 重放 surface，得到"当前还在模型可见历史里"的节点，按出现顺序。
+ * Replay the surface to get the nodes "currently visible in the model's history", in
+ * appearance order.
  *
- * 和 `attachments-gc.mjs` 用的是同一套规则：`append` 追加，
- * `{op:'replace',startSeq,endSeq}` 遮蔽区间后把自己追加进来。
- * @param {Array} events - 会话事件（按 seq 升序）
+ * Same rules as `attachments-gc.mjs`: `append` adds a node;
+ * `{op:'replace',startSeq,endSeq}` shadows the range and then appends itself.
+ * @param {Array} events - Session events (ascending by seq)
  * @returns {Array<{seq:number, event:object}>}
  */
 function replaySurface(events) {
@@ -101,7 +108,8 @@ function replaySurface(events) {
 }
 
 /**
- * 已经被省略过的 (seq, index)，避免重复标记 —— 宿主会拒绝重复 target。
+ * (seq, index) pairs already offloaded, to avoid duplicate marking — the host rejects
+ * duplicate targets.
  * @param {Array} events
  * @returns {Set<string>} `"seq:index"`
  */
@@ -120,13 +128,13 @@ function alreadyOffloaded(events) {
 }
 
 /**
- * 算出该省略哪些图：**保留最新的 `keep` 张，更早的全部标记**。
+ * Work out which images to offload: **keep the newest `keep`, mark everything earlier**.
  *
- * `keep` 是**省完之后停在哪**，不是"一到就省" —— 什么时候动手由
- * `planOffloadWithTrigger()` 决定（那边有独立的触发阈值）。
+ * `keep` is **where to stop after offloading**, not "offload on arrival" — when to act is
+ * decided by `planOffloadWithTrigger()` (which has its own trigger threshold).
  *
- * @param {Array} events - `session.snapshotEvents()` 的结果
- * @param {{keep?:number}} limits - 保留多少张（0 = 全不留）
+ * @param {Array} events - Result of `session.snapshotEvents()`
+ * @param {{keep?:number}} limits - How many images to keep (0 = keep none)
  * @returns {{targets: Array<{seq:number,imageIndexes:number[]}>, total:number, offloading:number,
  *            kept:number, keptBytes:number, offloadingBytes:number, totalBytes:number}}
  */
@@ -136,7 +144,7 @@ export function planOffload(events, limits = {}) {
   const done = alreadyOffloaded(events);
   const nodes = replaySurface(events);
 
-  // 按模型可见顺序把 (seq, index, bytes) 拉平
+  // Flatten (seq, index, bytes) in the model-visible order
   const occurrences = [];
   let totalBytes = 0;
   for (const node of nodes) {
@@ -156,7 +164,8 @@ export function planOffload(events, limits = {}) {
   const offloadingBytes = picked.reduce((a, o) => a + o.bytes, 0);
   const keptBytes = kept.reduce((a, o) => a + o.bytes, 0);
 
-  // 按 seq 分组（宿主要求同一 seq 的 index 严格递增、且每个 seq 只出现一次）
+  // Group by seq (the host requires strictly increasing indexes within one seq, and each
+  // seq to appear only once)
   const bySeq = new Map();
   for (const { seq, index } of picked) {
     if (!bySeq.has(seq)) bySeq.set(seq, []);
@@ -170,21 +179,25 @@ export function planOffload(events, limits = {}) {
 }
 
 /**
- * 带「触发阈值」的计划：**涨到 `trigger` 张才动手，一次省到只剩 `keep` 张**。
+ * The plan with a **trigger threshold**: **act only once the count grows to `trigger`, and
+ * offload down to just `keep` in one stroke**.
  *
- * ## 为什么要分成两个数
+ * ## Why two numbers
  *
- * 只用 `keep`（一超就省）的话：留 200 张，第 201 张进来省 1 张、第 202 张再省 1 张 ——
- * **每出一张图就改一次历史，前缀缓存每轮全量失效**。省下的那点命中 token
- * 远不够付重算的钱，比不省还贵（2026-11-06 用户指出）。
+ * With `keep` alone (offload as soon as it is exceeded): keep 200, image 201 arrives →
+ * offload 1; image 202 → offload 1 again — **history rewritten on every single new image,
+ * prefix cache fully invalidated every round**. The few hit tokens saved are nowhere near
+ * the recomputation bill; more expensive than not offloading at all (pointed out by a user
+ * on 2026-11-06).
  *
- * 所以拆成「触发线」和「留底」：涨到 300 才动，一次省到 100 —— 攒 200 张才重算一次。
- * 两个数都进设置，用户自己权衡「会话里最多容忍多少张」和「每次重算要省多少」。
+ * So it splits into "trigger line" and "floor": act at 300, offload down to 100 in one go —
+ * 200 images accumulate before one recomputation. Both numbers are settings; the user weighs
+ * "how many images to tolerate in a session" against "how much each recomputation must save".
  *
- * @param {Array} events - `session.snapshotEvents()` 的结果
+ * @param {Array} events - Result of `session.snapshotEvents()`
  * @param {{trigger?:number, keep?:number}} limits
- *   - `trigger`: 涨到多少张才动手（**0 = 关闭**）；必须大于 `keep`
- *   - `keep`: 省完保留几张
+ *   - `trigger`: act only when the count reaches this (**0 = disabled**); must be greater than `keep`
+ *   - `keep`: how many images to keep after offloading
  * @returns {{triggered:boolean, plan:object}}
  */
 export function planOffloadWithTrigger(events, limits = {}) {
@@ -192,20 +205,22 @@ export function planOffloadWithTrigger(events, limits = {}) {
   const keep = Math.max(0, Math.floor(Number(limits?.keep) || 0));
 
   const plan = planOffload(events, { keep });
-  // trigger=0 是"关掉"；keep >= trigger 的配置在写入时就被夹住了，这里再兜一次
+  // trigger=0 means "off"; keep >= trigger configs are clamped at write time — this is a
+  // second safety net
   const triggered = trigger > 0 && trigger > keep && plan.total >= trigger && plan.offloading > 0;
   return { triggered, plan };
 }
 
 /**
- * 把计划写进会话，并确认落盘。
+ * Write the plan into the session and confirm it is persisted.
  *
- * `session.append` 的校验很严（seq 必须是当前 surface 节点、index 严格递增、
- * 不能重复省略），所以**算完立刻写**，中间别 await 别的事情 —— 否则 surface 变了会被拒。
+ * `session.append`'s validation is strict (seq must be a current surface node, indexes
+ * strictly increasing, no duplicate offloads), so **write immediately after computing** and
+ * do not await anything in between — otherwise the surface changed and the append is rejected.
  *
  * @param {object} session - `agent.session`
  * @param {Array<{seq:number,imageIndexes:number[]}>} targets
- * @param {object|null} sessions - 用来 flush 的 sessions 服务（可空）
+ * @param {object|null} sessions - Sessions service used to flush (may be null)
  * @returns {Promise<{ok:boolean, reason?:string}>}
  */
 export async function applyOffload(session, targets, sessions = null) {
@@ -219,7 +234,8 @@ export async function applyOffload(session, targets, sessions = null) {
   try {
     if (sessions?.flush) await sessions.flush(session);
   } catch {
-    /* flush 失败不算失败：事件已经 append 进内存，下一次成功 flush 会带上 */
+    /* a failed flush is not a failure: the event is already appended in memory and rides
+       along with the next successful flush */
   }
   return { ok: true };
 }

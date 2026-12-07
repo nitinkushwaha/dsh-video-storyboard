@@ -1,12 +1,12 @@
 # Install & usage (detailed)
 
-> ⚠️ **本文写于 0.5.x。** 0.6.0 重写了切点之后的整条链路：`cells` / `sheets` / `need` /
-> `maxPerSheet` / `adaptive` / `tileFirst` 已删除，换成 `maxFrames` / `strategy` / `maxSheets` / `tierMap`；
-> 一格现在等于一个镜头，格子大小由切点密度决定（1/1 … 1/8）。
-> 参数与输出格式以 [README](../README.md) 和 [CHANGELOG](../CHANGELOG.md) 为准。
+> ⚠️ **This document was written for 0.5.x.** 0.6.0 rewrote the entire pipeline after cut detection: `cells` / `sheets` / `need` /
+> `maxPerSheet` / `adaptive` / `tileFirst` are gone, replaced by `maxFrames` / `strategy` / `maxSheets` / `tierMap`;
+> a cell now equals one shot, and the grid size is driven by cut density (1/1 … 1/8).
+> For current parameters and output formats, defer to the [README](../README.md) and [CHANGELOG](../CHANGELOG.md).
 
 For a first-time user. Every command is copy-pasteable; brackets explain *why*.
-中文版：[USAGE.zh.md](./USAGE.zh.md)
+Chinese version: [USAGE.zh.md](./USAGE.zh.md)
 
 ---
 
@@ -91,7 +91,7 @@ Step 2 prints something like:
 
 ```
 [probe] 1920x1080 24.00fps 299.41s audio
-[scan] 7186 帧 → 141 个切点（阈值 16，自适应 28 个密集段）
+[scan] 7186 frames → 141 cut points (threshold 16)
 [audio] mean -23.0 LUFS, peak -13.4 LUFS, 1 silence gaps (1.9s of 299s)
 [sheet] sheet.png  1009x623  3x3  cell≈331x184  strip=55px
 
@@ -209,7 +209,7 @@ Env vars, or a file (a desktop host may not inherit your `setx`):
   "baseUrl": "http://127.0.0.1:8000/v1",
   "key": "local",
   "language": "zh",
-  "terms": { "绘插": "彗差" }
+  "terms": { "misheard phrase": "correct term" }
 }
 ```
 

@@ -1,18 +1,21 @@
 /**
- * ytdlp.js — 「怎么调 yt-dlp」：找到它、跑它、读它的配置、翻译它的报错。
+ * ytdlp.js — "how to drive yt-dlp": find it, run it, read its config, translate its errors.
  *
- * 从 fetch.js 拆出来的。这一层只跟 yt-dlp 这个外部程序的**方言**打交道：
- * `-J` 的 JSON 长什么样、`-f` 选择器怎么写、失败时的 stderr 该怎么翻译成中文提示、
- * cookies 从哪儿来。它不知道"扫描清晰度""直链""分镜"这些东西。
+ * Split out of fetch.js. This layer only deals with the **dialect** of yt-dlp as an external
+ * program: what `-J` JSON looks like, how to write a `-f` selector, how failure stderr should
+ * be turned into an understandable message, where cookies come from. It knows nothing about
+ * "resolution scanning", "direct links" or "storyboard sheets".
  *
- * 好处是可替换：将来换成别的下载器，只需要另写一份同样五个函数，fetch.js 不用动。
+ * The payoff is replaceability: swapping in another downloader later only requires writing the
+ * same five functions for it, and fetch.js stays untouched.
  */
 
 import { spawn } from 'node:child_process';
-// `readdir` 必须在这里导入：findPipScript() 用它扫 `%APPDATA%\Python\Python3xx\Scripts`，
-// 少了它 `readdir` 是 undefined → 抛 ReferenceError → 被 `catch { continue }` 吞掉 →
-// 整个函数**静默返回 null**。症状是 Windows 上 pip 装的 yt-dlp 一律"找不到"，
-// 而 PATH 和 DSH_YTDLP_PATH 两条路都能用，所以很难往"代码少了 import"上想（2026-10-30 踩到）。
+// `readdir` must be imported here: findPipScript() uses it to scan `%APPDATA%\Python\Python3xx\Scripts`,
+// and without it `readdir` is undefined → throws a ReferenceError → swallowed by `catch { continue }` →
+// the whole function **silently returns null**. The symptom: pip-installed yt-dlp on Windows is
+// always "not found", while the PATH and DSH_YTDLP_PATH routes both work, so nobody thinks to look
+// for a missing import (hit on 2026-10-30).
 import { readFile, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { fileExists } from './media-store.js';
@@ -20,7 +23,7 @@ import { delimiter, join } from 'node:path';
 
 export const COOKIES_ENV = 'DSH_VIDEO_COOKIES';
 
-/** 与 DSH 默认一致的浏览器 UA —— C站 CDN 对空 UA 直接 403 */
+/** Browser UA matching the DSH default — Bilibili's CDN 403s empty UAs outright */
 export const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -32,9 +35,9 @@ const INSTALL_HINT = [
   'Then either put it on PATH or set DSH_YTDLP_PATH to the executable.',
 ].join('\n');
 
-/* ------------------------------------------------------------------ yt-dlp 发现 */
+/* ------------------------------------------------------------------ yt-dlp discovery */
 
-/** PATH 上找可执行文件（手写一份，避免依赖 which 包） */
+/** Find the executable on PATH (hand-rolled, to avoid depending on a which package) */
 async function findOnPath(name, env = process.env) {
   const dirs = (env.PATH || env.Path || '').split(delimiter).filter(Boolean);
   const exts = process.platform === 'win32'
@@ -49,7 +52,7 @@ async function findOnPath(name, env = process.env) {
   return null;
 }
 
-/** pip 在 Windows 上把脚本放在 %APPDATA%\Python\Python3xx\Scripts，通常不在 PATH 上 */
+/** On Windows pip puts scripts in %APPDATA%\Python\Python3xx\Scripts, usually off PATH */
 export async function findPipScript(env = process.env) {
   const roots = [];
   if (process.platform === 'win32' && env.APPDATA) {
@@ -78,8 +81,9 @@ export async function findPipScript(env = process.env) {
 }
 
 /**
- * 找一个能跑的 yt-dlp，并**真的执行一次 `--version`** —— 存在但跑不起来（残缺安装、
- * 架构不对）比不存在更坑，所以不能只看文件在不在。
+ * Find a yt-dlp that actually runs, and **really execute `--version` once** — one that exists but
+ * cannot run (broken install, wrong architecture) is a worse trap than one that does not exist,
+ * so checking for the file alone is not enough.
  * @returns {Promise<{bin:string, prefix:string[], version:string}>}
  */
 export async function discoverYtdlp({ env = process.env, run = runProcess } = {}) {
@@ -97,7 +101,7 @@ export async function discoverYtdlp({ env = process.env, run = runProcess } = {}
       const version = stdout.trim().split('\n')[0].trim();
       if (version) return { bin: candidate, prefix: [], version };
     } catch {
-      /* 试下一个 */
+      /* try the next candidate */
     }
   }
   const error = new Error(INSTALL_HINT);
@@ -106,10 +110,10 @@ export async function discoverYtdlp({ env = process.env, run = runProcess } = {}
   throw error;
 }
 
-/* ------------------------------------------------------------------ 子进程 */
+/* ------------------------------------------------------------------ subprocess */
 
 /**
- * 跑一个子进程。**argv 数组，永不经过 shell** —— 链接里带 `&&` 也不会被执行。
+ * Run a subprocess. **argv array, never through a shell** — an `&&` inside a link is not executed.
  * @returns {Promise<{stdout:string, stderr:string, code:number}>}
  */
 export function runProcess({ bin, prefix = [] }, args, { timeoutMs = 120_000, signal } = {}) {
@@ -148,16 +152,17 @@ export function runProcess({ bin, prefix = [] }, args, { timeoutMs = 120_000, si
   });
 }
 
-/* ------------------------------------------------------------------ 配置 */
+/* ------------------------------------------------------------------ config */
 
 export const CONFIG_FILE = 'video.json';
 
 /**
- * 读 `~/.dsh/video.json`。
+ * Read `~/.dsh/video.json`.
  *
- * 为什么必须有这个：**DSH 桌面版读不到用户 `setx` 设的环境变量**（ASR 那边已经踩过一次，
- * 所以 asr.json 存在）。只靠 env 的话，用户在终端里配好了、插件里依然是"没有 cookie"。
- * 配置文件是唯一可靠的通道。
+ * Why this must exist: **the DSH desktop app cannot read environment variables the user set via
+ * `setx`** (the ASR plugin was bitten once too, which is why asr.json exists). Env alone means
+ * the user configures everything in a terminal and the plugin still reports "no cookies".
+ * The config file is the only reliable channel.
  */
 export async function loadVideoConfig({ env = process.env } = {}) {
   const home = env.DSH_HOME || join(homedir(), '.dsh');
@@ -169,15 +174,17 @@ export async function loadVideoConfig({ env = process.env } = {}) {
   }
 }
 
-/* ------------------------------------------------------------------ 认证 */
+/* ------------------------------------------------------------------ auth */
 
 /**
- * 认证来源：显式参数 > 环境变量 > `~/.dsh/video.json`。
+ * Auth sources: explicit argument > environment variable > `~/.dsh/video.json`.
  *
- * **没有 cookie 不再阻断。** 早期版本直接抛错，结果在真实使用里被证明是错的：
- * 同一条视频匿名可能已经有 1080P（实测 `BV1BK411Q7ys` 就是这样），硬拦只会让模型
- * 花好几轮去排查一个不存在的问题。现在改成"先探再判断"——
- * 匿名能拿到目标档就照常走，拿不到才在结果里标 `degraded` 并给一条警告。
+ * **Missing cookies no longer blocks.** Earlier versions threw immediately, and real-world use
+ * proved that wrong: anonymously the same video may already have 1080P (`BV1BK411Q7ys` measured
+ * exactly that), and a hard block only makes the model spend several rounds chasing a problem
+ * that does not exist. The flow is now "probe first, decide after" —
+ * if anonymous access reaches the target tier, proceed as usual; only when it does not,
+ * mark the result `degraded` and attach a warning.
  *
  * @returns {{kind:'cookies'|'anonymous', cookiesPath:string|null, warning:string|null}}
  */
@@ -196,14 +203,14 @@ export async function resolveAuth({ cookies, allowAnonymous = false, env = proce
   return {
     kind: 'anonymous',
     cookiesPath: null,
-    // allowAnonymous 现在的含义是"我知道是匿名，别提醒我"，而不是"允许匿名"
+    // allowAnonymous now means "I know this is anonymous, don't remind me", not "allow anonymous"
     warning: allowAnonymous
       ? null
       : 'anonymous: resolution is not guaranteed (no cookies in DSH_VIDEO_COOKIES or ~/.dsh/video.json)',
   };
 }
 
-/** 把 yt-dlp 的 stderr 翻译成人能看懂的结论，不把原始日志倒给用户 */
+/** Turn yt-dlp's stderr into a conclusion a human can read, without dumping raw logs at the user */
 export function explainYtdlpError(stderr, code = 1) {
   const text = String(stderr || '');
   if (/Failed to decrypt|DPAPI|App-Bound/i.test(text)) {
@@ -215,8 +222,8 @@ export function explainYtdlpError(stderr, code = 1) {
       '(or "cookies" in ~/.dsh/video.json) — SESSDATA may also have expired. See docs/SETUP.md.';
   }
   if (/HTTP Error 567/i.test(text)) {
-    return 'C站 refused this request (HTTP 567) — that is their risk control, not a plugin bug. ' +
-      'It usually means the video needs a signed-in session (1080P+, 会员/付费, or a fresh rate-limit). ' +
+    return 'Bilibili refused this request (HTTP 567) — that is their risk control, not a plugin bug. ' +
+      'It usually means the video needs a signed-in session (1080P+, membership/paid content, or a fresh rate-limit). ' +
       'Fix: export cookies.txt (README "needs a signed-in video" / docs/SETUP.md §3) and point ' +
       'DSH_VIDEO_COOKIES at it, or download the file yourself and pass a local path. ' +
       'Anonymous 360P usually still works on ordinary videos.';
@@ -231,7 +238,7 @@ export function explainYtdlpError(stderr, code = 1) {
       'on this link, a video_zoom re-run reuses the cached copy instead of downloading again.';
   }
   if (/Requested format is not available|No video formats found/i.test(text)) {
-    return 'no usable format matched the selector: C站 serves DASH tracks, ' +
+    return 'no usable format matched the selector: Bilibili serves DASH tracks, ' +
       'use "bv*[height<=N]+ba" rather than "b[height<=N]".';
   }
   if (/Unsupported URL/i.test(text)) {
@@ -241,22 +248,23 @@ export function explainYtdlpError(stderr, code = 1) {
   return `yt-dlp exited ${code}${tail ? `: ${tail}` : ''}`;
 }
 
-/* ------------------------------------------------------------------ 解析 */
+/* ------------------------------------------------------------------ parsing */
 
 const HEIGHT_KEYS = ['height'];
 
 /**
- * 一次 `-J` 拿到全部需要的元信息。
- * 为什么不用 `-F`：`-F` 是人读的表格，要正则去啃；`-J` 是结构化 JSON，而且和 `-g`
- * 一样快（实测 2.4s vs 2.6s），顺带把 title/duration 也带回来。
+ * One `-J` call retrieves every piece of metadata we need.
+ * Why not `-F`: `-F` is a human-readable table that needs regex scraping; `-J` is structured JSON,
+ * just as fast (measured 2.4s vs 2.6s), and brings title/duration back for free.
  */
 export function summariseInfo(info) {
   const formats = Array.isArray(info?.formats) ? info.formats : [];
   const video = formats.filter((f) => f && f.vcodec && f.vcodec !== 'none');
   const heights = [...new Set(video.map((f) => Number(f[HEIGHT_KEYS[0]])).filter((h) => Number.isFinite(h) && h > 0))]
     .sort((a, b) => a - b);
-  // 站点自己说了"登录才给"的字段（C站实测会返回 need_login_subtitle / is_upower_*）。
-  // 这些不是"没有"，是"不登录不给" —— 必须区分开，否则清单会把"要登录"说成"这视频没有"。
+  // Fields where the site itself said "login required" (measured: Bilibili returns need_login_subtitle / is_upower_*).
+  // These are not "absent" but "present only when signed in" — the distinction matters, otherwise
+  // the report says "this video doesn't have it" when it really means "sign in to get it".
   const loginGates = [];
   if (info?.need_login_subtitle === true) loginGates.push('subtitle');
   if (info?.is_upower_exclusive === true || info?.is_upower_play === true) loginGates.push('paywalled');
@@ -271,8 +279,9 @@ export function summariseInfo(info) {
 }
 
 /**
- * `-J` 对播放列表会返回 `{_type:'playlist', entries:[...]}`，取第一个条目。
- * 多 P 视频显式带 `p` 参数时 yt-dlp 自己就给单个条目，所以这里只是兜底。
+ * For a playlist, `-J` returns `{_type:'playlist', entries:[...]}`; take the first entry.
+ * Multi-part videos with an explicit `p` argument already yield a single entry from yt-dlp,
+ * so this is only a fallback.
  */
 export function unwrapSingle(info, url) {
   if (!info || info._type !== 'playlist') return info;
@@ -281,19 +290,20 @@ export function unwrapSingle(info, url) {
   return entries[0];
 }
 
-/** 选出"能覆盖到 h 的最省参数"的格式串。C站是 DASH，所以必须是 bv*+ba。 */
+/** Pick the cheapest format selector that still covers height h. Bilibili is DASH, so bv*+ba is mandatory. */
 export function formatSelector(height, { withAudio = true } = {}) {
   const cap = Number.isFinite(height) && height > 0 ? `[height<=${Math.round(height)}]` : '';
-  // **优先渐进式单文件**（C站的 `b`）：一个文件、不用合流，比 `bv*+ba` 快得多，也省一次落盘。
-  // 渐进式最高一般只到 720p，但扫描只用 360p，够；拿不到再退回 DASH。
-  // C站有些版本会把 video-only 的 mp4 也塞进 `b`，所以要求它必须带音轨；
-  // 拿不到就落到 `bv*+ba`（需要 ffmpeg 合流，fetchMedia 会把 DSH 的 ffmpeg 位置传给 yt-dlp）。
-  // 末尾的 /b 是给真正没有音轨的素材留的：bv*+ba 选不到音频时会失败，
-  // 不能因为"要求音轨"连一个无声视频都下不下来。
+  // **Prefer a single progressive file** (Bilibili's `b`): one file, no merging — much faster
+  // than `bv*+ba`, and saves a write to disk. Progressive tops out around 720p, but scanning only
+  // uses 360p, which is enough; fall back to DASH when unavailable.
+  // Some Bilibili builds stuff a video-only mp4 into `b` as well, so require it to carry an audio
+  // track; otherwise fall through to `bv*+ba` (needs ffmpeg to merge — fetchMedia passes DSH's
+  // ffmpeg location to yt-dlp).
+  // The trailing /b exists for material with genuinely no audio: when bv*+ba cannot select an
+  // audio track it fails, and "requires audio" must not prevent downloading a silent video.
   if (!cap) return withAudio ? 'bv*+ba/b[acodec!=none]/b' : 'bv*/b';
   return withAudio
     ? `b${cap}[acodec!=none]/bv*${cap}+ba/b${cap}[acodec!=none]/bv*+ba/b`
     : `b${cap}/bv*${cap}/bv*/b`;
 }
-
 

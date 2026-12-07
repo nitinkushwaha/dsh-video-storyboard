@@ -1,8 +1,8 @@
 /**
- * tools/video-danmaku.js — `video_danmaku` 的 execute。
+ * tools/video-danmaku.js - execute for `video_danmaku`.
  *
- * 取弹幕（`danmaku.js::fetchDanmaku`）→ 合并判型（纯函数）→ 印表。
- * 不出图，所以不碰 attachments。
+ * Fetch danmaku (`danmaku.js::fetchDanmaku`) -> merge and classify (pure functions) -> print
+ * the report. No images are produced, so attachments is never touched.
  */
 
 import { fetchDanmaku, formatDanmaku, summarizeDanmaku } from '../storyboard/danmaku.js';
@@ -15,10 +15,12 @@ export async function execute(ctx, args) {
   const log = (m) => { try { ctx?.logger?.info?.(`[video_danmaku] ${m}`); } catch { /* ignore */ } };
   const got = await fetchDanmaku({ input: args.input, page: args.page ?? 1 });
   if (got.rows.length === 0) {
-    // 空弹幕是**真实存在**的状态（新稿 / 关了弹幕），不是故障 —— 别让它长得像 bug
+    // An empty danmaku pool is a **legitimate** state (fresh upload / danmaku disabled),
+    // not a fault - do not let it look like a bug
     return {
-      text: `${got.bvid} 第 ${got.part.page} 集（cid ${got.part.cid}）没有弹幕`
-        + `（接口返回 0 条）。这可能是新稿、或者 UP 主关了弹幕池 —— 不是工具出错。`,
+      text: `${got.bvid} part ${got.part.page} (cid ${got.part.cid}) has no danmaku`
+        + ` (the API returned 0 rows). This may be a fresh upload, or the uploader disabled`
+        + ` the danmaku pool - not a tool error.`,
     };
   }
 
@@ -28,7 +30,7 @@ export async function execute(ctx, args) {
     maxLong: args.maxLong ?? 60,
     filterAds: args.filterAds ?? true,
   });
-  log(`${got.bvid} p${got.part.page}: ${got.rows.length} 条 → ${report.groupCount} 组，`
-    + `覆盖 ${(report.coverage * 100).toFixed(0)}%`);
+  log(`${got.bvid} p${got.part.page}: ${got.rows.length} rows -> ${report.groupCount} groups,`
+    + ` coverage ${(report.coverage * 100).toFixed(0)}%`);
   return { text: formatDanmaku(report, { stats: got.stats }) };
 }

@@ -1,8 +1,8 @@
-// 跨平台语法检查：`node --check` 的批量版本。
+// Cross-platform syntax check: the batch version of `node --check`.
 //
-// 为什么不用 bash 的 for 循环：Windows 上 npm 用 cmd.exe 跑 scripts，
-// `for f in src/*.js; do ... done` 是 POSIX 语法，在那里会直接失败，
-// 于是 `npm run check` 在 Windows 上等于不可用。
+// Why not a bash for loop: on Windows npm runs scripts through cmd.exe, where the POSIX
+// syntax `for f in src/*.js; do ... done` fails outright, making `npm run check`
+// effectively unusable on Windows.
 import { execFile } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -13,7 +13,8 @@ const run = promisify(execFile);
 const DIRS = ['src', 'lib', 'bin', 'scripts', 'examples'];
 const EXT = /\.(mjs|js)$/;
 
-// **必须递归**：src/tools/ 这种子目录里的文件不扫，等于给自己留了个"语法错了但 check 通过"的洞。
+// **Must recurse**: without scanning subdirectories like src/tools/, you leave yourself a
+// hole where "syntax is broken but check still passes".
 async function walk(dir) {
   let entries = [];
   try {

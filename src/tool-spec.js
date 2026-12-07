@@ -1,14 +1,16 @@
 /**
- * tool-spec.js — **公开入口**：把视频识别工具的契约再导出成一份。
+ * tool-spec.js - the **public entry point**: re-exports the video-recognition tools'
+ * contracts.
  *
- * 真正的定义在 `storyboard/tool-spec.js`
- * （video_storyboard / zoom / probe / locate / subtitles / index / help）。
+ * The real definitions live in `storyboard/tool-spec.js`
+ * (video_storyboard / zoom / probe / locate / subtitles / index / help).
  *
- * 为什么保留这个文件：`dsh-video-storyboard/tool-spec` 是 package.json 里的公开子路径，
- * 外部（CLI、测试、可能的第三方）一直从这里拿 spec。**搬家不能断入口**。
+ * Why this file stays: `dsh-video-storyboard/tool-spec` is a public subpath in package.json,
+ * and external consumers (CLI, tests, possibly third parties) have always taken specs from
+ * here. **Moving the implementation must not break that entry point**.
  *
- * 陪看的契约（`watch_together`）**不在这里** —— 它属于 `dsh-watch-together` 那个包，
- * 从 `dsh-watch-together/tool-spec` 取。
+ * The watch-together contract (`watch_together`) is **not here** - it belongs to the
+ * `dsh-watch-together` package and is imported from `dsh-watch-together/tool-spec`.
  */
 
 export {

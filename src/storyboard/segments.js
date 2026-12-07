@@ -1,13 +1,16 @@
 /**
- * segments.js — 从切点推导内容段，并把它调到目标格数。纯函数。
+ * segments.js - derives content segments from cut points and tunes them to a target cell
+ * count. Pure functions.
  *
- * 三条规则（顺序不能反）：
- *  1. 切点 → 区间，丢掉过短段（闪光/抖动误检）
- *  2. 段数 > 目标：合并最短的一对相邻段（保护长镜头与关键段）
- *  3. 段数 < 目标：对半拆最长的段（单镜头长视频的唯一出路）
+ * Three rules (order matters):
+ *  1. cuts -> intervals, dropping too-short segments (flash / shake false positives)
+ *  2. more segments than target: merge the shortest adjacent pair (protects long takes and
+ *     key segments)
+ *  3. fewer segments than target: split the longest segment in half (the only way out for
+ *     single-take videos)
  */
 
-/** 切点 → 有序、首尾相接的区间（from 用于"只看全片某一段"的场景） */
+/** cuts -> ordered, gap-free intervals (`from` covers the "inspect one span only" case) */
 export function segmentsFromCuts(duration, cuts, minLen = 0.4, from = 0) {
   if (!(duration > 0)) throw new RangeError(`duration must be > 0, got ${duration}`);
   const lo = from + minLen;
@@ -20,14 +23,16 @@ export function segmentsFromCuts(duration, cuts, minLen = 0.4, from = 0) {
   for (let i = 0; i < bounds.length - 1; i++) {
     if (bounds[i + 1] - bounds[i] >= minLen) segs.push([bounds[i], bounds[i + 1]]);
   }
-  // 窗口本身就比 minLen 还短（例如模型要 zoom 看 0.2 秒）：
-  // 所有段都过不了长度门槛 → 这里会返回空数组，下游 fitSegments 解构 undefined 直接崩。
-  // 短窗口本来就只能是一段，原样给它一整段。
+  // The window itself may be shorter than minLen (say, the model zooms into 0.2 s):
+  // every segment then fails the length gate -> an empty array here, and fitSegments
+  // downstream would destructure undefined and crash. A short window is one segment by
+  // definition, so hand back exactly that.
   if (segs.length === 0 && duration > 0) return [[from, from + duration]];
   return mergeTail(segs);
 }
 
-/** 兜底：过滤后若出现空隙（被丢掉的切点），把尾段并回前一段，保证首尾相接 */
+/** Safety net: after filtering, if gaps appear (dropped cuts), fold a tail segment back
+ * into its predecessor so intervals stay contiguous */
 function mergeTail(segs) {
   if (segs.length === 0) return [];
   const out = [segs[0].slice()];
@@ -43,11 +48,12 @@ export const segDur = (seg) => seg[1] - seg[0];
 export const totalDur = (segs) => segs.reduce((s, seg) => s + segDur(seg), 0);
 
 /**
- * 把短于 minGap 的段并进更短的那一侧邻居。
+ * Merge segments shorter than minGap into their shorter neighbor.
  *
- * 为什么需要：快剪处的 0.3s 镜头占一整格毫无意义（它的代表帧和相邻格几乎一样），
- * 而每格的机会成本是固定的。并掉之后，相邻采样点的间隔不会小于 minGap，
- * 等价于给"取帧"加了一个最小间隔。
+ * Why: a 0.3 s shot at a fast cut occupying one full cell is pointless (its representative
+ * frame is nearly identical to the neighbor's), while each cell has a fixed opportunity
+ * cost. After merging, adjacent sampling points are never closer than minGap - equivalent
+ * to a minimum interval for frame extraction.
  */
 function mergeShorterThan(out, minGap) {
   if (!(minGap > 0)) return out;
@@ -68,7 +74,7 @@ function mergeShorterThan(out, minGap) {
   return out;
 }
 
-/** 段长中位数：用来判断"这条片子能给到的最细粒度是多少" */
+/** Median segment duration: judges the finest granularity this footage can offer. */
 function medianDuration(segs) {
   const d = segs.map(segDur).sort((a, b) => a - b);
   if (d.length === 0) return 0;
@@ -77,16 +83,18 @@ function medianDuration(segs) {
 }
 
 /**
- * 把段数调到 k，并保证每段不短于 minGap。
- * 顺序很重要：先并短段（保证采样间隔），再按 k 合并/拆分。
- * - 多于 k：反复合并"合并后最短"的那对相邻段
- * - 少于 k：反复对半拆最长的段（拆到 < minGap 就停）
+ * Tune the segment count to k while keeping every segment at least minGap long.
+ * Order matters: merge short segments first (guarantees sampling interval), then
+ * merge/split toward k.
+ * - above k: repeatedly merge the adjacent pair with the smallest post-merge length
+ * - below k: repeatedly halve the longest segment (stop before any half drops under minGap)
  */
 export function fitSegments(segs, k, { minGap = 0 } = {}) {
   if (!Number.isInteger(k) || k < 1) throw new RangeError(`k must be a positive integer, got ${k}`);
   let out = segs.map((s) => [Number(s[0]), Number(s[1])]);
-  // minGap 是"偏好"，不能超过素材本身能提供的粒度：
-  // 一条全是 1s 短镜头的片子，硬按 1.2s 合并会把 6 段并成 3 段，反而凑不够格数。
+  // minGap is a preference and must not exceed the granularity the material offers:
+  // on footage of nothing but 1 s shots, forcing a 1.2 s merge would collapse 6 segments
+  // into 3 and actually leave the target cell count unreachable.
   const gap = minGap > 0 ? Math.min(minGap, Math.max(0.2, medianDuration(out) * 0.9)) : 0;
 
   out = mergeShorterThan(out, gap);
@@ -108,7 +116,7 @@ export function fitSegments(segs, k, { minGap = 0 } = {}) {
     let idx = 0;
     for (let i = 1; i < out.length; i++) if (segDur(out[i]) > segDur(out[idx])) idx = i;
     const [a, b] = out[idx];
-    const floor = Math.max(0.2, gap);             // 拆完两半都不能比最小间隔还短
+    const floor = Math.max(0.2, gap);             // neither half may end up below minGap
     if (b - a < floor * 2) break;
     const mid = (a + b) / 2;
     out.splice(idx, 1, [a, mid], [mid, b]);

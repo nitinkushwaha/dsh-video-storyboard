@@ -1,17 +1,19 @@
 /**
- * schema-audit.test.mjs — **宿主按 schema 过滤参数**：handler 读了、schema 没声明的参数，
- * 永远到不了 handler，而且**不报错、不告警**，只是安静地退回默认值。
+ * schema-audit.test.mjs — **the host filters parameters by schema**: an argument the handler
+ * reads but the schema does not declare never reaches the handler — **no error, no warning**,
+ * it just quietly falls back to the default.
  *
- * 这一类 bug 在这个仓库反复出现：zoom 的 `transcriptFile`/`detail`、watch 的 `browserPort`、
- * locate 的 `cookies`/`allowAnonymous` —— 四个独立 PR 修的是同一件事。
- * 靠人眼对两张表是挡不住的，所以这里做静态审计：
+ * This class of bug kept recurring in this repo: zoom's `transcriptFile`/`detail`, watch's
+ * `browserPort`, locate's `cookies`/`allowAnonymous` — four independent PRs fixed the same thing.
+ * Eyeballing two tables cannot keep up, so this file performs a static audit:
  *
- *   1. 扫每个工具 handler 模块里的 `args.X` → "它到底读哪些参数"；
- *   2. 断言这些名字都在该工具的 `parameters` 里（否则宿主会吞掉）；
- *   3. 断言 schema 里没有重复键（对象字面量的重复 key，后一个会静默覆盖前一个）；
- *   4. 断言 `dsh.plugin.json` 的版本和 `package.json` 一致。
+ *   1. scan each tool's handler modules for `args.X` → "which parameters it actually reads";
+ *   2. assert those names are all in the tool's `parameters` (otherwise the host swallows them);
+ *   3. assert the schema has no duplicate keys (in an object literal a later key silently
+ *      overwrites the earlier one);
+ *   4. assert the `dsh.plugin.json` version matches `package.json`.
  *
- * 不需要宿主、不需要网络，纯文本审计 —— 所以它在 CI 里一定跑得起来。
+ * No host needed, no network — a pure text audit, so it always runs in CI.
  */
 
 import test from 'node:test';
@@ -26,18 +28,19 @@ import {
 } from '../src/tool-spec.js';
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
-// 读进来先归一换行：这个测试做的是**文本切分**，CRLF 会让所有 `\n` 匹配失效
+// normalize line endings on read: this test does **text slicing**, and CRLF would break every `\n` match
 const read = (p) => readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
 const src = (name) => read(join(ROOT, 'src', name));
 
 /**
- * 每个工具的 handler 由哪些模块组成。
+ * Which modules make up each tool's handler.
  *
- * **必须精确到工具**：一个模块里塞两个 handler，扫出来的就是并集，
- * 审计立刻失效。`storyboard/board.js` 是 storyboard / zoom 共用的参数归一化层，所以两边都算。
+ * **It must be exact per tool**: cram two handlers into one module and the scan yields their
+ * union, instantly invalidating the audit. `storyboard/board.js` is the shared parameter
+ * normalization layer for storyboard / zoom, so it counts for both sides.
  *
- * 路径相对 `src/`；`src/storyboard/` 的划分见 README 的模块表。
- * 陪看的 handler 不在这里 —— 它随 `dsh-watch-together` 走了，那边有同样的审计。
+ * Paths are relative to `src/`; see the module table in the README for how `src/storyboard/` is split.
+ * The watch-together handler is not here — it moved with `dsh-watch-together`, which has the same audit.
  */
 const HANDLER_MODULES = {
   video_storyboard: ['tools/storyboard.js', 'tools/shared.js', 'storyboard/board.js'],
@@ -45,32 +48,35 @@ const HANDLER_MODULES = {
   video_probe: ['tools/probe.js'],
   video_locate: ['tools/locate.js'],
   video_help: ['tools/help.js'],
-  // 这三个工具 0.8.0 之后加的，一直没进审计 —— `times` 那个"声明缺失"就是从这里漏出去的
+  // these three tools were added after 0.8.0 and kept missing from the audit — the `times`
+  // "missing declaration" incident slipped out through here
   video_subtitles: ['tools/subtitles.js'],
   video_index: ['tools/video-index.js'],
   video_danmaku: ['tools/video-danmaku.js'],
 };
 
 /**
- * `board.js` 按 kind 分支读参数，静态扫描分不出分支，于是会给另一侧带上几个名字。
- * 这里逐个说明**为什么这个工具确实不需要它** —— 加新条目必须给出理由，
- * 否则就把这条审计变成了走过场。
+ * `board.js` branches on kind when reading parameters; a static scan cannot tell branches
+ * apart, so it picks up a few names belonging to the other side.
+ * Each entry here explains **why that tool truly does not need it** — a new entry must come
+ * with a reason, otherwise this audit degenerates into box-ticking.
  */
 const SHARED_NOISE = {
   video_storyboard: [
-    'zoomHeight', // fetchOptionsFor 里只有 kind === 'zoom' 才读
+    'zoomHeight', // read in fetchOptionsFor only when kind === 'zoom'
   ],
   video_zoom: [
-    'sheets', 'hotwords', 'textOnly', 'planThresholds', 'adaptive', // boardOptions 的 kind==='board' 分支
-    // dryRun 只接在 kind==='board' 分支上：zoom 本身就是"重看一小段"，先预演一遍
-    // 比直接出图的收益还小（它的窗口最多几十秒，一张图）
+    'sheets', 'hotwords', 'textOnly', 'planThresholds', 'adaptive', // boardOptions' kind==='board' branch
+    // dryRun hangs only off the kind==='board' branch: zoom itself is "re-look at a small span",
+    // and rehearsing it first pays less than just producing the image (its window is a few
+    // dozen seconds and one picture at most)
     'dryRun',
-    // boardGeometry() / segment 只在 kind==='board' 分支里读；zoom 的清晰度走 zoomHeight+quality
+    // boardGeometry() / segment are read only in the kind==='board' branch; zoom's sharpness goes through zoomHeight+quality
     'budget', 'maxPerSheet', 'need', 'segment',
   ],
 };
 
-/** 扫一个模块里所有 `args.X` / `args?.X` —— 这就是 handler 真正会读的参数名 */
+/** Scans a module for every `args.X` / `args?.X` — the parameter names the handler actually reads */
 function readArgNames(source) {
   const names = new Set();
   for (const m of source.matchAll(/\bargs\??\.([A-Za-z_$][\w$]*)/g)) names.add(m[1]);
@@ -88,7 +94,7 @@ const SPECS = {
   video_danmaku: danmakuToolSpec,
 };
 
-test('schema 审计：每个工具 handler 读的 args 都在它的 schema 里', () => {
+test('schema audit: every args name a tool handler reads is declared in its schema', () => {
   const problems = [];
   for (const [tool, modules] of Object.entries(HANDLER_MODULES)) {
     const declared = new Set(Object.keys(SPECS[tool]().parameters ?? {}));
@@ -101,59 +107,59 @@ test('schema 审计：每个工具 handler 读的 args 都在它的 schema 里',
       }
     }
     if (read.size > 0) {
-      problems.push(`${tool}: handler 读了但 schema 没声明 [${[...read].sort().join(', ')}] `
-        + `（宿主会静默丢掉它们，见 ${modules.join(' / ')}）`);
+      problems.push(`${tool}: handler reads but schema does not declare [${[...read].sort().join(', ')}] `
+        + `(the host would silently drop them; see ${modules.join(' / ')})`);
     }
   }
   assert.deepEqual(problems, [], `\n${problems.join('\n')}\n`);
 });
 
-test('schema 审计：parameters 里没有重复键（后者会静默覆盖前者）', () => {
-  // 从 `parameters:` 到 `output:` 之间的 `^      name: ` 就是参数表的直接子键
+test('schema audit: parameters has no duplicate keys (a later one silently overwrites the earlier)', () => {
+  // between `parameters:` and `output:`, a `^      name: ` line is a direct child key of the parameter table
   const regions = {
     video_storyboard: storyboardToolSpec, video_zoom: zoomToolSpec, video_probe: probeToolSpec,
     video_locate: locateToolSpec,
   };
-  // 每个工具读它那个 spec 文件；切片口径对不上时会切到空字符串，所以下面断言 keys 非空。
+  // each tool reads its own spec file; if the slicing convention drifts it slices to an empty
+  // string, which is why keys being non-empty is asserted below.
   const FILES = {
     video_storyboard: 'src/storyboard/tool-spec.js', video_zoom: 'src/storyboard/tool-spec.js',
     video_probe: 'src/storyboard/tool-spec.js', video_locate: 'src/storyboard/tool-spec.js',
   };
   const problems = [];
   for (const tool of Object.keys(regions)) {
-    // 每个 spec 函数体单独切：一个文件里几个函数，不能整体扫
+    // slice each spec function body separately: one file holds several functions, so no whole-file scan
     const all = read(join(ROOT, FILES[tool]));
     const fn = all.slice(all.indexOf(`export function ${regions[tool].name}(`) === -1
       ? 0 : all.indexOf(`export function ${regions[tool].name}(`));
     const body = fn.slice(0, fn.indexOf('\n}\n') + 1);
     const from = body.indexOf('parameters: {');
     const to = body.indexOf('\n    output: {');
-    assert.ok(from > 0 && to > from, `${tool}: 找不到 parameters → output 区间`);
+    assert.ok(from > 0 && to > from, `${tool}: could not locate the parameters → output span`);
     const keys = [...body.slice(from, to).matchAll(/\n {6}([A-Za-z_$][\w$]*): /g)].map((m) => m[1]);
-    assert.ok(keys.length > 0, `${tool}: parameters 一个键都没切到 —— 切片口径已经和代码对不上了`);
+    assert.ok(keys.length > 0, `${tool}: sliced out zero parameter keys — the slicing convention no longer matches the code`);
     const seen = new Set();
     for (const k of keys) {
-      if (seen.has(k)) problems.push(`${tool}: 参数 ${k} 定义了两次`);
+      if (seen.has(k)) problems.push(`${tool}: parameter ${k} is defined twice`);
       seen.add(k);
     }
   }
   assert.deepEqual(problems, [], `\n${problems.join('\n')}\n`);
 });
 
-test('schema 审计：dsh.plugin.json 的版本和 package.json 一致', () => {
+test('schema audit: dsh.plugin.json version matches package.json', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   const plugin = JSON.parse(readFileSync(join(ROOT, 'dsh.plugin.json'), 'utf8'));
   assert.equal(plugin.version, pkg.version,
-    'dsh.plugin.json 的 version 落后会让人装到"看起来是旧版"的插件');
+    'a stale dsh.plugin.json version makes people install a plugin that "looks like the old release"');
 });
 
-test('schema 审计：四个工具的 name 和注册入口的一致', () => {
-  // storyboard 的注册在 storyboard/register.js，index.js 只做编排 —— 所以看那个文件。
+test('schema audit: the tool names match their registration entry points', () => {
+  // storyboard registers in storyboard/register.js; index.js only orchestrates — hence that file.
   const sb = src('storyboard/register.js');
   for (const [tool, makeSpec] of Object.entries(SPECS)) {
     assert.equal(makeSpec().name, tool);
     assert.ok(sb.includes('ToolSpec()'),
-      `${tool} 的注册应该在自己的 register.js 里（用 ...xxxToolSpec() 展开）`);
+      `${tool} should be registered in its own register.js (spread via ...xxxToolSpec())`);
   }
 });
-

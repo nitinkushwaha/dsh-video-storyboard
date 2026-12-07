@@ -1,8 +1,9 @@
 /**
- * tools/subtitles.js — `video_subtitles` 的 execute。
+ * tools/subtitles.js - execute for `video_subtitles`.
  *
- * 什么都不算，只做三件事：把输入解析成本地文件 → 让库层裁+拼 → 交图和时间码。
- * 判据、裁剪、拼接全在 `storyboard/subtitle-strip.js` 里，这里不重复一遍。
+ * No math here, just three steps: resolve the input to a local file -> let the library layer
+ * crop + stack -> deliver the image and timecodes. Detection, cropping, and stacking all live
+ * in `storyboard/subtitle-strip.js`; this file does not repeat any of it.
  */
 
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -43,36 +44,39 @@ export async function execute(ctx, args) {
     });
 
     const jpg = await readFile(out);
-    // 同 shared.js：宿主没有 attachments 服务时给出可读的错误，而不是 TypeError。
-    // **必须走 `serviceOf`**：`ctx?.attachments` 在 cordis 的 Proxy 上会直接抛
-    // "without inject"，`?.` 挡不住（见 shared.js 里那段说明）。
+    // As in shared.js: produce a readable error when the host has no attachments service,
+    // instead of a TypeError.
+    // **Must go through `serviceOf`**: on cordis's Proxy, `ctx?.attachments` throws
+    // outright with "without inject", and `?.` cannot guard that (see the note in shared.js).
     const attachments = serviceOf(ctx, 'attachments');
     const saveImage = attachments?.saveImage;
     if (typeof saveImage !== 'function') {
       throw new Error('this DSH build has no `attachments` service; the subtitle image cannot be '
         + 'shown. The text locations above are still valid.');
     }
-    // 同 shared.js：`.call(attachments, ...)` 保住 this（新宿主内部读 `this.compression`）
+    // As in shared.js: `.call(attachments, ...)` preserves this (the newer host reads
+    // `this.compression` internally)
     const image = await saveImage.call(attachments, {
       data: jpg, mediaType: 'image/jpeg', name: 'subtitle-strip.jpg',
     });
 
-    // 时间码必须交出去：没有它，模型只能按"第几条"数，数错一个就全歪。
+    // Timecodes must be handed over: without them the model can only count "the Nth strip",
+    // and one miscount shifts everything.
     const bandText = r.bandSource === 'explicit'
-      ? `explicit ${(r.band[0] * 100).toFixed(0)}%–${(r.band[1] * 100).toFixed(0)}%`
+      ? `explicit ${(r.band[0] * 100).toFixed(0)}%-${(r.band[1] * 100).toFixed(0)}%`
       : r.bandSource === 'detected'
-        ? `detected ${(r.band[0] * 100).toFixed(0)}%–${(r.band[1] * 100).toFixed(0)}%`
-        : `bottom ${(DEFAULT_BAND[0] * 100).toFixed(0)}%–${(DEFAULT_BAND[1] * 100).toFixed(0)}% ` +
-          '(fallback: no subtitle band detected — pass band:[y0,y1] if the subtitles sit higher)';
+        ? `detected ${(r.band[0] * 100).toFixed(0)}%-${(r.band[1] * 100).toFixed(0)}%`
+        : `bottom ${(DEFAULT_BAND[0] * 100).toFixed(0)}%-${(DEFAULT_BAND[1] * 100).toFixed(0)}% ` +
+          '(fallback: no subtitle band detected - pass band:[y0,y1] if the subtitles sit higher)';
     const every = r.strips.length > 1
       ? (r.strips[1].t - r.strips[0].t).toFixed(1)
-      : '—';
+      : '-';
     const text = [
-      `subtitle strip: ${r.strips.length} strips, top to bottom, ~${every}s apart · ` +
-        `${tc(r.strips[0]?.t ?? 0)}–${tc(r.to)} · band = ${bandText}`,
+      `subtitle strip: ${r.strips.length} strips, top to bottom, ~${every}s apart - ` +
+        `${tc(r.strips[0]?.t ?? 0)}-${tc(r.to)} - band = ${bandText}`,
       `timeline: ${r.strips.map((s) => tc(s.t)).join(' ')}`,
       'Read them in order: strip i (1-based) = the i-th time above. ' +
-        'Blank strips mean no on-screen subtitle at that moment — that is information too, not a failure.',
+        'Blank strips mean no on-screen subtitle at that moment - that is information too, not a failure.',
     ].join('\n');
 
     return { images: [image], text };

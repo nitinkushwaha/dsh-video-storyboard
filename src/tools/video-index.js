@@ -1,8 +1,9 @@
 /**
- * tools/video-index.js — `video_index` 的 execute。
+ * tools/video-index.js - execute for `video_index`.
  *
- * 只有三件事：校验参数 → 取索引（`sprite-index.js`）→ 把雪碧图交成附件 + 印映射表。
- * **不碰解码、不碰 ffmpeg、不碰缓存** —— 这条路的全部价值就是"不用碰它们"。
+ * Three steps only: validate args -> fetch the index (`sprite-index.js`) -> attach the sprite
+ * sheets + print the mapping table. **No decoding, no ffmpeg, no cache** - this path's whole
+ * value is that it never needs any of them.
  */
 
 import { fetchSpriteIndex, formatIndex } from '../storyboard/sprite-index.js';
@@ -16,15 +17,17 @@ export async function execute(ctx, args) {
   const log = (m) => { try { ctx?.logger?.info?.(`[video_index] ${m}`); } catch { /* ignore */ } };
   const idx = await fetchSpriteIndex({
     input: args.input,
-    // `allParts` 与 `page` 两种说法：前者优先（显式"全要"比默认值更强）
+    // `allParts` vs `page`: two spellings; allParts wins (an explicit "everything" beats
+    // the default)
     page: args.allParts ? 'all' : (args.page ?? 1),
     maxGapSec: args.maxGapSec ?? 10,
     log,
   });
 
   /**
-   * 每张雪碧图都交成附件。**不重编码**（#95 里定过的形态）：原图已经是 JPEG，
-   * 重编码一次只会损失细节、还多一次 CPU。
+   * Attach every sprite sheet as-is. **No re-encoding** (the shape settled in #95): the
+   * originals are already JPEG, and re-encoding would only lose detail plus burn one more
+   * CPU pass.
    */
   const items = [];
   for (const part of idx.parts) {

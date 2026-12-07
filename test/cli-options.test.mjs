@@ -20,7 +20,7 @@ const baseOpt = {
 };
 const geom = { budget: 640_000, maxCanvasSide: 800 };
 
-test('CLI: --detail high 必须把 ocr=true 交给 runStoryboard（#44）', () => {
+test('CLI: --detail high must hand ocr=true to runStoryboard (#44)', () => {
   const o = runOptionsFromCli({
     opt: { ...baseOpt, detail: 'high' },
     geom,
@@ -28,7 +28,7 @@ test('CLI: --detail high 必须把 ocr=true 交给 runStoryboard（#44）', () =
     fetchOptions: { cookies: 'cookies.txt' },
     textOnly: true,
   });
-  assert.equal(o.ocr, true, '旧实现这里没有 ocr，pipeline 永远走 ocr=false');
+  assert.equal(o.ocr, true, 'the old implementation lacked ocr here; the pipeline always ran with ocr=false');
   assert.equal(o.budget, 640_000);
   assert.equal(o.maxCanvasSide, 800);
   assert.equal(o.transcriptFile, 'subs.srt');
@@ -39,13 +39,13 @@ test('CLI: --detail high 必须把 ocr=true 交给 runStoryboard（#44）', () =
   assert.equal(o.textOnly, true);
 });
 
-test('CLI: 默认 med 与 low 不自动开 OCR', () => {
+test('CLI: default med and low do not auto-enable OCR', () => {
   assert.equal(cliOcr({ ...baseOpt, detail: 'med' }), false);
   assert.equal(cliOcr({ ...baseOpt, detail: 'low' }), false);
   assert.equal(cliOcr({ ...baseOpt, detail: 'high' }), true);
 });
 
-test('CLI: manifest 保留 fixed=0 的 OCR 结果（正文仍可省 token）', () => {
+test('CLI: manifest keeps the fixed=0 OCR result (the text index can still save tokens)', () => {
   const r = {
     window: { from: 0, to: 10 },
     threshold: 'auto',
@@ -58,7 +58,7 @@ test('CLI: manifest 保留 fixed=0 的 OCR 结果（正文仍可省 token）', (
     sheets: [{ sheet: 1, width: 100, height: 100, stripH: null, cells: [] }],
   };
   const m = manifestFromCli({ input: 'video.mp4', r });
-  assert.equal(m.ocr.fixed, 0, '机器可读文件要能区分"跑过但 0 条"和"没跑"');
+  assert.equal(m.ocr.fixed, 0, 'the machine-readable file must distinguish "ran but fixed 0" from "not run"');
   assert.equal(m.audio.mean, -20);
   assert.equal(m.sheets[0].stripH, null);
 });
